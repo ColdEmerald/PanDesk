@@ -1,0 +1,1285 @@
+//! 系统设置页面（Antigravity 风格双栏布局：左侧二级分类导航 + 右侧左对齐聚焦内容区）。
+
+use std::path::PathBuf;
+
+use gpui_kit::AnyElement;
+use gpui_kit::App;
+use gpui_kit::Context;
+use gpui_kit::FontWeight;
+use gpui_kit::InteractiveElement;
+use gpui_kit::IntoElement;
+use gpui_kit::ParentElement;
+use gpui_kit::StatefulInteractiveElement;
+use gpui_kit::Styled;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::Disableable;
+use gpui_kit::component::Icon;
+use gpui_kit::component::IconName;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::div;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::px;
+use gpui_kit::relative;
+use pandesk_core::EncryptionAlgorithm;
+use pandesk_core::NavSection;
+use pandesk_core::ThemePreference;
+
+use crate::theme::MiniPreviewPalette;
+use crate::theme::PanDeskTokens;
+use crate::theme::font_size;
+use crate::theme::format_bytes;
+use crate::theme::icon_size;
+use crate::theme::layout;
+use crate::theme::radius;
+use crate::theme::spacing;
+use crate::ui::common::outline_button;
+use crate::ui::common::segmented_control;
+use crate::ui::common::segmented_item;
+use crate::ui::common::semantic_badge;
+use crate::ui::common::setting_group;
+use crate::ui::common::setting_group_row;
+use crate::ui::shell::PanDeskShell;
+
+/// 系统设置页二级分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    /// 外观与主题。
+    #[default]
+    Appearance,
+    /// 下载与传输。
+    Transfer,
+    /// 存储与缓存。
+    Storage,
+    /// 安全与备份。
+    Security,
+    /// 关于与配置。
+    About,
+}
+
+fn format_cache_limit(max_mb: u64) -> String {
+    if max_mb >= 1024 && max_mb.is_multiple_of(1024) {
+        format!("{} GB", max_mb / 1024)
+    } else {
+        format!("{max_mb} MB")
+    }
+}
+
+fn render_path_slot(path_text: String, cx: &App) -> AnyElement {
+    div()
+        .px(spacing::S)
+        .py(px(3.0))
+        .rounded(radius::S)
+        .bg(cx.theme().muted)
+        .border_1()
+        .border_color(cx.theme().border)
+        .max_w(px(360.0))
+        .truncate()
+        .text_size(font_size::MICRO)
+        .text_color(cx.theme().muted_foreground)
+        .child(path_text)
+        .into_any_element()
+}
+
+fn render_section_header(title: &'static str, description: &'static str, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(spacing::XS)
+        .child(
+            div()
+                .text_size(font_size::TITLE_1)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(font_size::BODY)
+                .text_color(cx.theme().muted_foreground)
+                .child(description),
+        )
+        .into_any_element()
+}
+
+fn render_nav_group_label(label: &'static str, cx: &App) -> AnyElement {
+    div()
+        .px(spacing::M)
+        .pt(spacing::M)
+        .pb(spacing::XS)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+        .into_any_element()
+}
+
+fn render_nav_item(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    section: SettingsSection,
+    active: SettingsSection,
+    cx: &mut Context<PanDeskShell>,
+) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let is_active = section == active;
+    let icon_color = if is_active {
+        cx.theme().primary
+    } else {
+        cx.theme().muted_foreground
+    };
+    let text_color = if is_active {
+        cx.theme().foreground
+    } else {
+        cx.theme().muted_foreground
+    };
+
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(px(34.0))
+        .items_center()
+        .gap(px(10.0))
+        .px(spacing::M)
+        .rounded(radius::M)
+        .border_1()
+        .border_color(if is_active {
+            tokens.row_selected_border
+        } else {
+            cx.theme().transparent
+        })
+        .bg(if is_active {
+            tokens.row_selected_bg
+        } else {
+            cx.theme().transparent
+        })
+        .hover(move |style| {
+            if is_active {
+                style
+                    .bg(tokens.row_selected_hover_bg)
+                    .border_color(tokens.row_selected_hover_border)
+            } else {
+                style.bg(tokens.row_hover_bg)
+            }
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_settings_section(section, cx);
+        }))
+        .child(Icon::new(icon).size(px(15.0)).text_color(icon_color))
+        .child(
+            div()
+                .text_size(font_size::BODY)
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(text_color)
+                .child(label),
+        )
+        .into_any_element()
+}
+
+/// 渲染纯 GPUI `div` 迷你窗口线框（用于主题预览卡）。
+fn render_mini_window(palette: MiniPreviewPalette) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .size_full()
+        .bg(palette.canvas)
+        .child(
+            // 迷你左侧导航栏（约 28% 宽度）。
+            div()
+                .flex()
+                .flex_col()
+                .w(relative(0.28))
+                .h_full()
+                .bg(palette.sidebar)
+                .border_r_1()
+                .border_color(palette.divider)
+                .p(px(7.0))
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(4.0))
+                        .rounded(radius::PILL)
+                        .bg(palette.accent),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(radius::PILL)
+                        .bg(palette.bar_muted),
+                )
+                .child(
+                    div()
+                        .w(relative(0.75))
+                        .h(px(4.0))
+                        .rounded(radius::PILL)
+                        .bg(palette.bar_muted),
+                ),
+        )
+        .child(
+            // 迷你右侧主画布与内容卡。
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .h_full()
+                .p(px(8.0))
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .h(px(5.0))
+                                .rounded(radius::PILL)
+                                .bg(palette.bar_strong),
+                        )
+                        .child(div().size(px(7.0)).rounded(radius::PILL).bg(palette.accent)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .rounded(radius::S)
+                        .bg(palette.card)
+                        .border_1()
+                        .border_color(palette.divider)
+                        .p(px(7.0))
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(relative(0.78))
+                                .h(px(4.0))
+                                .rounded(radius::PILL)
+                                .bg(palette.bar_strong),
+                        )
+                        .child(
+                            div()
+                                .w(relative(0.56))
+                                .h(px(4.0))
+                                .rounded(radius::PILL)
+                                .bg(palette.bar_muted),
+                        )
+                        .child(
+                            div()
+                                .w(relative(0.66))
+                                .h(px(4.0))
+                                .rounded(radius::PILL)
+                                .bg(palette.bar_muted),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染单张可视化主题预览卡片（固定 `border_2()` 消除切换时 1px 抖动）。
+fn render_theme_card(
+    id: &'static str,
+    pref: ThemePreference,
+    label: &'static str,
+    selected: bool,
+    cx: &mut Context<PanDeskShell>,
+) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let primary = cx.theme().primary;
+    let border_color = if selected { primary } else { cx.theme().border };
+    let preview: AnyElement = match pref {
+        ThemePreference::Light => render_mini_window(MiniPreviewPalette::light()),
+        ThemePreference::Dark => render_mini_window(MiniPreviewPalette::dark()),
+        ThemePreference::System => div()
+            .flex()
+            .flex_row()
+            .size_full()
+            .child(
+                div()
+                    .w(relative(0.5))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(render_mini_window(MiniPreviewPalette::light())),
+            )
+            .child(div().w(px(1.0)).h_full().bg(tokens.secondary_border))
+            .child(
+                div()
+                    .w(relative(0.5))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(render_mini_window(MiniPreviewPalette::dark())),
+            )
+            .into_any_element(),
+    };
+
+    let radio_dot = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded(radius::PILL)
+        .border_1()
+        .border_color(if selected {
+            primary
+        } else {
+            tokens.secondary_border
+        })
+        .bg(if selected {
+            primary
+        } else {
+            cx.theme().transparent
+        })
+        .when(selected, |el| {
+            el.child(
+                div()
+                    .size(px(6.0))
+                    .rounded(radius::PILL)
+                    .bg(cx.theme().primary_foreground),
+            )
+        });
+
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .rounded(radius::L)
+        .border_2()
+        .border_color(border_color)
+        .bg(tokens.card_bg)
+        .overflow_hidden()
+        .cursor_pointer()
+        .hover(move |style| {
+            if selected {
+                style
+            } else {
+                style.border_color(tokens.secondary_border)
+            }
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.set_theme_preference(pref, window, cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .h(px(92.0))
+                .border_b_1()
+                .border_color(tokens.border_subtle)
+                .overflow_hidden()
+                .child(preview),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(px(38.0))
+                .items_center()
+                .justify_between()
+                .px(spacing::M)
+                .child(
+                    div()
+                        .text_size(font_size::BODY)
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(cx.theme().foreground)
+                        .child(label),
+                )
+                .child(radio_dot),
+        )
+        .into_any_element()
+}
+
+fn render_appearance_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let theme_pref = shell.snapshot.config.theme;
+    let mica_enabled = shell.snapshot.config.enable_mica;
+
+    let theme_cards = div()
+        .flex()
+        .flex_col()
+        .gap(spacing::S)
+        .child(
+            div()
+                .px(spacing::XS)
+                .text_size(font_size::MICRO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().muted_foreground)
+                .child("界面主题"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(14.0))
+                .child(render_theme_card(
+                    "theme-card-light",
+                    ThemePreference::Light,
+                    "浅色",
+                    theme_pref == ThemePreference::Light,
+                    cx,
+                ))
+                .child(render_theme_card(
+                    "theme-card-dark",
+                    ThemePreference::Dark,
+                    "深色",
+                    theme_pref == ThemePreference::Dark,
+                    cx,
+                ))
+                .child(render_theme_card(
+                    "theme-card-system",
+                    ThemePreference::System,
+                    "跟随系统",
+                    theme_pref == ThemePreference::System,
+                    cx,
+                )),
+        );
+
+    let material_group = setting_group(
+        "窗口材质",
+        vec![setting_group_row(
+            "Windows 11 Mica 材质",
+            "重启后生效；仅 Windows 11 22H2 及以上支持，其他环境自动回退纯色底板。",
+            Switch::new("switch-mica")
+                .checked(mica_enabled)
+                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_enable_mica(*checked, cx);
+                }))
+                .into_any_element(),
+            true,
+            cx,
+        )],
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "外观",
+            "自定义 PanDesk 的主题配色与窗口材质，修改立即生效。",
+            cx,
+        ))
+        .child(theme_cards)
+        .child(material_group)
+        .into_any_element()
+}
+
+fn render_transfer_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let config = &shell.snapshot.config;
+    let threads = config.download.threads_per_task;
+    let max_dl = config.download.max_concurrent_tasks;
+    let auto_resume = config.download.auto_resume_on_restart;
+    let rapid_upload = config.upload.enable_rapid_upload;
+    let download_dir_custom = !config.download.download_dir.trim().is_empty();
+    let download_dir_display = shell.effective_download_dir().display().to_string();
+
+    let download_dir_controls = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(spacing::XS)
+        .child(render_path_slot(download_dir_display, cx))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::XS)
+                .child(
+                    outline_button("download-pick-dir")
+                        .label("选择目录")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_download_dir(cx);
+                        })),
+                )
+                .child(
+                    outline_button("download-open-dir")
+                        .label("打开目录")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_download_dir(cx);
+                        })),
+                )
+                .when(download_dir_custom, |this| {
+                    this.child(
+                        outline_button("download-reset-dir")
+                            .label("恢复默认")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_download_dir(cx);
+                            })),
+                    )
+                }),
+        );
+
+    let thread_controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(spacing::S)
+        .child(
+            outline_button("threads-dec")
+                .icon(IconName::Minus)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adjust_download_threads(-2, cx);
+                })),
+        )
+        .child(
+            div()
+                .w(px(64.0))
+                .text_center()
+                .text_size(font_size::MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child(format!("{threads} 线程")),
+        )
+        .child(
+            outline_button("threads-inc")
+                .icon(IconName::Plus)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adjust_download_threads(2, cx);
+                })),
+        );
+
+    let max_dl_controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(spacing::S)
+        .child(
+            outline_button("max-dl-dec")
+                .icon(IconName::Minus)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adjust_max_downloads(-1, cx);
+                })),
+        )
+        .child(
+            div()
+                .w(px(64.0))
+                .text_center()
+                .text_size(font_size::MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child(format!("{max_dl} 任务")),
+        )
+        .child(
+            outline_button("max-dl-inc")
+                .icon(IconName::Plus)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adjust_max_downloads(1, cx);
+                })),
+        );
+
+    let path_and_concurrency = setting_group(
+        "路径与并发",
+        vec![
+            setting_group_row(
+                "默认下载目录",
+                "新下载任务默认保存位置，支持随时更改或打开文件夹。",
+                download_dir_controls.into_any_element(),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "单任务并发线程数",
+                "范围 2～32，更高线程数可提升大文件分片吞吐。",
+                thread_controls.into_any_element(),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "最大同时下载任务数",
+                "范围 1～10，控制队列并发活跃任务上限。",
+                max_dl_controls.into_any_element(),
+                true,
+                cx,
+            ),
+        ],
+        cx,
+    );
+
+    let policy_group = setting_group(
+        "传输策略",
+        vec![
+            setting_group_row(
+                "重启后自动恢复任务",
+                "下次启动 PanDesk 时自动继续未完成的上传/下载。",
+                Switch::new("switch-auto-resume")
+                    .checked(auto_resume)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_auto_resume(*checked, cx);
+                    }))
+                    .into_any_element(),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "启用秒传检测",
+                "上传前计算特征值以跳过云端已存在的文件。",
+                Switch::new("switch-rapid-upload")
+                    .checked(rapid_upload)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_rapid_upload(*checked, cx);
+                    }))
+                    .into_any_element(),
+                true,
+                cx,
+            ),
+        ],
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "下载与传输",
+            "管理默认下载目录、多线程并发上限与断点续传策略。",
+            cx,
+        ))
+        .child(path_and_concurrency)
+        .child(policy_group)
+        .into_any_element()
+}
+
+fn render_storage_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let config = &shell.snapshot.config;
+    let cache_enabled = config.cache.enabled;
+    let cache_max_mb = config.cache.max_size_mb;
+    let cache_stats = shell.cache_stats;
+    let cache_clearing = shell.clearing_cache;
+    let cache_dir_label = shell.cache_dir.display().to_string();
+    let cache_dir_custom = !config.cache.cache_dir.trim().is_empty();
+    let cache_size_label = format_cache_limit(cache_max_mb);
+    let limit_bytes = cache_max_mb.saturating_mul(1024 * 1024);
+    let usage_ratio = if limit_bytes == 0 {
+        0.0
+    } else {
+        (cache_stats.total_bytes as f32 / limit_bytes as f32).clamp(0.0, 1.0)
+    };
+    let bar_color = tokens.quota_color(usage_ratio);
+
+    let overview_card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(radius::L)
+        .bg(tokens.card_bg)
+        .border_1()
+        .border_color(cx.theme().border)
+        .p(spacing::L)
+        .gap(spacing::M)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(spacing::L)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(font_size::BODY)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .child(format!(
+                                    "已用 {} / 上限 {}",
+                                    format_bytes(cache_stats.total_bytes),
+                                    cache_size_label
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(font_size::MICRO)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "共 {} 个缓存文件（不含端侧加密文件）",
+                                    cache_stats.file_count
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(spacing::S)
+                        .child(
+                            outline_button("cache-overview-open")
+                                .label("打开目录")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_preview_cache_dir(cx);
+                                })),
+                        )
+                        .child(
+                            outline_button("cache-clear-btn")
+                                .label(if cache_clearing {
+                                    "清理中…"
+                                } else {
+                                    "清理缓存"
+                                })
+                                .disabled(cache_clearing)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_preview_cache(cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(6.0))
+                .rounded(radius::PILL)
+                .bg(cx.theme().muted)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(usage_ratio))
+                        .rounded(radius::PILL)
+                        .bg(bar_color),
+                ),
+        );
+
+    let cache_limit_controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(spacing::S)
+        .child(
+            outline_button("cache-limit-dec")
+                .icon(IconName::Minus)
+                .disabled(!cache_enabled || cache_max_mb <= 128)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adjust_preview_cache_max_mb(false, cx);
+                })),
+        )
+        .child(
+            div()
+                .w(px(72.0))
+                .text_center()
+                .text_size(font_size::MONO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child(cache_size_label),
+        )
+        .child(
+            outline_button("cache-limit-inc")
+                .icon(IconName::Plus)
+                .disabled(!cache_enabled || cache_max_mb >= 4096)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.adjust_preview_cache_max_mb(true, cx);
+                })),
+        );
+
+    let cache_dir_controls =
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(spacing::XS)
+            .child(render_path_slot(cache_dir_label, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(spacing::XS)
+                    .child(
+                        outline_button("cache-pick-dir")
+                            .label("选择目录")
+                            .disabled(!cache_enabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_preview_cache_dir(cx);
+                            })),
+                    )
+                    .child(outline_button("cache-open-dir").label("打开目录").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.open_preview_cache_dir(cx);
+                        }),
+                    ))
+                    .when(cache_dir_custom, |this| {
+                        this.child(
+                            outline_button("cache-reset-dir")
+                                .label("恢复默认")
+                                .disabled(!cache_enabled)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_preview_cache_dir(cx);
+                                })),
+                        )
+                    }),
+            );
+
+    let limit_row = div()
+        .when(!cache_enabled, |el| el.opacity(0.55))
+        .child(setting_group_row(
+            "缓存容量上限",
+            "超限后自动按最近最少使用顺序淘汰旧缓存（128 MB～4 GB）。",
+            cache_limit_controls.into_any_element(),
+            false,
+            cx,
+        ))
+        .into_any_element();
+
+    let dir_row = div()
+        .when(!cache_enabled, |el| el.opacity(0.55))
+        .child(setting_group_row(
+            "缓存存储目录",
+            "默认位于应用安装目录旁 cache\\preview，可自定义路径。",
+            cache_dir_controls.into_any_element(),
+            true,
+            cx,
+        ))
+        .into_any_element();
+
+    let cache_settings_group = setting_group(
+        "预览缓存",
+        vec![
+            setting_group_row(
+                "启用本地预览缓存",
+                "已浏览过的缩略图与原图存入本机，二次查看秒开。",
+                Switch::new("switch-preview-cache")
+                    .checked(cache_enabled)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_preview_cache_enabled(*checked, cx);
+                    }))
+                    .into_any_element(),
+                false,
+                cx,
+            ),
+            limit_row,
+            dir_row,
+        ],
+        cx,
+    );
+
+    let index_stats = shell.index_stats;
+    let index_clearing = shell.clearing_index;
+    let index_dir_label = shell.index_dir.display().to_string();
+    let index_controls =
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(spacing::XS)
+            .child(render_path_slot(index_dir_label, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(spacing::S)
+                    .child(
+                        div()
+                            .text_size(font_size::MICRO)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "已索引 {} 个文件夹（{}）",
+                                index_stats.entry_count,
+                                format_bytes(index_stats.total_bytes_on_disk)
+                            )),
+                    )
+                    .child(outline_button("index-open-dir").label("打开目录").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.open_folder_index_dir(cx);
+                        }),
+                    ))
+                    .child(
+                        outline_button("index-clear-btn")
+                            .label(if index_clearing {
+                                "清空中…"
+                            } else {
+                                "清空索引"
+                            })
+                            .disabled(index_clearing)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_folder_index(cx);
+                            })),
+                    ),
+            );
+
+    let folder_index_group = setting_group(
+        "文件夹大小索引",
+        vec![setting_group_row(
+            "本地目录树大小缓存",
+            "一次递归同步缓存整棵子树大小，打开目录秒显并按修改时间静默增量更新。",
+            index_controls.into_any_element(),
+            true,
+            cx,
+        )],
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "存储与缓存",
+            "控制本地预览缓存与文件夹大小索引的容量、位置与清理。",
+            cx,
+        ))
+        .child(overview_card)
+        .child(cache_settings_group)
+        .child(folder_index_group)
+        .into_any_element()
+}
+
+fn render_security_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let config = &shell.snapshot.config;
+    let enc_enabled = config.encryption.enabled;
+    let enc_algo = config.encryption.algorithm;
+    let backup_enabled = config.backup.enabled;
+
+    let algo_items = [
+        (EncryptionAlgorithm::Aes256Gcm, "AES-256-GCM", "enc-aes"),
+        (
+            EncryptionAlgorithm::ChaCha20Poly1305,
+            "ChaCha20",
+            "enc-chacha",
+        ),
+    ]
+    .into_iter()
+    .map(|(algo, label, id)| {
+        segmented_item(
+            id,
+            label,
+            enc_algo == algo,
+            move |this: &mut PanDeskShell, _, cx| {
+                if this.snapshot.config.encryption.enabled {
+                    this.set_encryption_algorithm(algo, cx);
+                }
+            },
+            cx,
+        )
+    })
+    .collect();
+    let algo_controls = segmented_control(algo_items, cx);
+
+    let algo_row = div()
+        .when(!enc_enabled, |el| el.opacity(0.55))
+        .child(setting_group_row(
+            "端侧加密算法",
+            "支持 AES-256-GCM 与 ChaCha20-Poly1305。",
+            algo_controls,
+            true,
+            cx,
+        ))
+        .into_any_element();
+
+    let encryption_group = setting_group(
+        "端侧加密",
+        vec![
+            setting_group_row(
+                "默认端侧加密上传",
+                "本地分块加密后再上传，保护隐私数据。",
+                Switch::new("switch-encryption")
+                    .checked(enc_enabled)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_encryption_enabled(*checked, cx);
+                    }))
+                    .into_any_element(),
+                false,
+                cx,
+            ),
+            algo_row,
+        ],
+        cx,
+    );
+
+    let backup_group = setting_group(
+        "自动备份",
+        vec![
+            setting_group_row(
+                "后台自动备份调度",
+                "开启后按规则监听本地变更并自动同步到云端。",
+                Switch::new("switch-backup")
+                    .checked(backup_enabled)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_backup_enabled(*checked, cx);
+                    }))
+                    .into_any_element(),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "备份规则管理",
+                "配置需要监听的本地目录与对应云端目标路径。",
+                outline_button("settings-goto-backup")
+                    .label("前往管理备份规则")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_to(NavSection::AutoBackup, cx);
+                    }))
+                    .into_any_element(),
+                true,
+                cx,
+            ),
+        ],
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "安全与备份",
+            "配置默认端侧加密算法以及后台自动备份调度。",
+            cx,
+        ))
+        .child(encryption_group)
+        .child(backup_group)
+        .into_any_element()
+}
+
+fn render_about_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let config_path_label = shell.config_path.display().to_string();
+    let config_dir: PathBuf = shell
+        .config_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| shell.config_path.clone());
+
+    let brand_card = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(spacing::L)
+        .rounded(radius::L)
+        .bg(tokens.card_bg)
+        .border_1()
+        .border_color(cx.theme().border)
+        .p(spacing::L)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::M)
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .size(px(44.0))
+                        .rounded(radius::L)
+                        .bg(cx.theme().primary)
+                        .child(
+                            Icon::new(IconName::HardDrive)
+                                .size(icon_size::TITLE)
+                                .text_color(cx.theme().primary_foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(spacing::S)
+                                .child(
+                                    div()
+                                        .text_size(font_size::SUBHEAD)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child("PanDesk"),
+                                )
+                                .child(semantic_badge("v0.1.0", tokens.badge_vip, false)),
+                        )
+                        .child(
+                            div()
+                                .text_size(font_size::MICRO)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("基于 Rust 与 GPUI 构建的原生百度网盘桌面客户端。"),
+                        ),
+                ),
+        );
+
+    let config_controls = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(spacing::XS)
+        .child(render_path_slot(config_path_label, cx))
+        .child(
+            outline_button("config-open-dir")
+                .label("打开目录")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_local_directory(config_dir.clone(), cx);
+                })),
+        );
+
+    let config_group = setting_group(
+        "配置文件",
+        vec![setting_group_row(
+            "config.toml",
+            "所有设置变更会自动原子保存到本机 TOML 配置文件。",
+            config_controls.into_any_element(),
+            true,
+            cx,
+        )],
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "关于",
+            "查看 PanDesk 版本信息与本机配置文件位置。",
+            cx,
+        ))
+        .child(brand_card)
+        .child(config_group)
+        .into_any_element()
+}
+
+/// 渲染「系统设置」页面（双栏：左侧二级分类导航 + 右侧聚焦内容区）。
+pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let active = shell.active_settings_section;
+
+    let subnav = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w(layout::SETTINGS_SUBNAV_WIDTH)
+        .h_full()
+        .border_r_1()
+        .border_color(tokens.border_subtle)
+        .px(spacing::M)
+        .py(spacing::XL)
+        .gap(px(2.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .px(spacing::M)
+                .pb(spacing::S)
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(font_size::TITLE_2)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child("系统设置"),
+                )
+                .child(
+                    div()
+                        .text_size(font_size::MICRO)
+                        .text_color(cx.theme().muted_foreground)
+                        .child("修改后即时生效"),
+                ),
+        )
+        .child(render_nav_group_label("常规", cx))
+        .child(render_nav_item(
+            "settings-nav-appearance",
+            IconName::Palette,
+            "外观",
+            SettingsSection::Appearance,
+            active,
+            cx,
+        ))
+        .child(render_nav_item(
+            "settings-nav-transfer",
+            IconName::ArrowDown,
+            "下载与传输",
+            SettingsSection::Transfer,
+            active,
+            cx,
+        ))
+        .child(render_nav_group_label("数据与安全", cx))
+        .child(render_nav_item(
+            "settings-nav-storage",
+            IconName::HardDrive,
+            "存储与缓存",
+            SettingsSection::Storage,
+            active,
+            cx,
+        ))
+        .child(render_nav_item(
+            "settings-nav-security",
+            IconName::RefreshCw,
+            "安全与备份",
+            SettingsSection::Security,
+            active,
+            cx,
+        ))
+        .child(render_nav_group_label("系统", cx))
+        .child(render_nav_item(
+            "settings-nav-about",
+            IconName::Info,
+            "关于",
+            SettingsSection::About,
+            active,
+            cx,
+        ));
+
+    let content = match active {
+        SettingsSection::Appearance => render_appearance_section(shell, cx),
+        SettingsSection::Transfer => render_transfer_section(shell, cx),
+        SettingsSection::Storage => render_storage_section(shell, cx),
+        SettingsSection::Security => render_security_section(shell, cx),
+        SettingsSection::About => render_about_section(shell, cx),
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .size_full()
+        .overflow_hidden()
+        .child(subnav)
+        .child(
+            div()
+                .id("settings-content-scroll")
+                .flex_1()
+                .h_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(layout::SETTINGS_CONTENT_MAX_WIDTH)
+                        .px(px(36.0))
+                        .py(px(28.0))
+                        .child(content),
+                ),
+        )
+        .into_any_element()
+}

@@ -1,0 +1,16 @@
+[package]
+name = "pandesk-ffi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "PanDesk Flutter Rust Bridge 薄适配占位层"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+pandesk-core.workspace = true
+serde.workspace = true

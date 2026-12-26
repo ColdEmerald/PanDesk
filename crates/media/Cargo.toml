@@ -1,0 +1,15 @@
+[package]
+name = "pandesk-media"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "PanDesk 纯 Rust 原生图片解码与 SIMD 缩放热路径（零 UI 依赖，跨桌面与移动端复用）"
+
+[lints]
+workspace = true
+
+[dependencies]
+fast_image_resize.workspace = true
+image.workspace = true
+pandesk-core.workspace = true
+zune-jpeg.workspace = true

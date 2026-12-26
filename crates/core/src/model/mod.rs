@@ -1,0 +1,40 @@
+//! 业务领域模型模块。
+
+mod account;
+mod backup;
+mod cloud_dl;
+mod file;
+mod selection;
+mod share;
+mod transfer;
+mod undo;
+
+pub use account::AccountHealth;
+pub use account::AccountId;
+pub use account::AccountSummary;
+pub use account::QuotaInfo;
+pub use account::VipLevel;
+pub use backup::BackupMode;
+pub use backup::BackupRule;
+pub use backup::BackupRuleId;
+pub use backup::BackupStatus;
+pub use cloud_dl::CloudDownloadStatus;
+pub use cloud_dl::CloudDownloadTask;
+pub use file::FileCategory;
+pub use file::FileEntry;
+pub use file::FsId;
+pub use file::RemotePath;
+pub use file::SortField;
+pub use file::SortOrder;
+pub use selection::SelectionState;
+pub use selection::rename_stem_byte_len;
+pub use share::ShareRecord;
+pub use share::TransferLinkRequest;
+pub use transfer::TaskId;
+pub use transfer::TransferDirection;
+pub use transfer::TransferStatus;
+pub use transfer::TransferSummary;
+pub use transfer::TransferTask;
+pub use undo::MAX_UNDO_STACK_PER_ACCOUNT;
+pub use undo::UndoStack;
+pub use undo::UndoableFileOp;

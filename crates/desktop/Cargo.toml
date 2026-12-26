@@ -1,0 +1,22 @@
+[package]
+name = "pandesk-desktop"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "PanDesk Windows 原生桌面客户端（Rust + GPUI / gpui-kit）"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+directories.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+pandesk-core.workspace = true
+pandesk-media.workspace = true
+rust-embed.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

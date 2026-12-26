@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/media",
+    "crates/ffi",
+    "crates/desktop",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+pandesk-core = { path = "crates/core" }
+pandesk-media = { path = "crates/media" }
+gpui-kit = "1"
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+directories = "6"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "gzip", "charset"] }
+tokio = { version = "1", features = ["macros", "sync", "time", "rt"] }
+zeroize = { version = "1", features = ["derive"] }
+async-channel = "2"
+async-trait = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+zune-jpeg = "0.5"
+fast_image_resize = "6"
+rust-embed = { version = "8", features = ["debug-embed"] }
+encoding_rs = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+# 调试模式下工作区主 crate 使用 opt-level = 0，显著降低日常修改桌面 UI 时的 LLVM CPU 负载与风扇噪音；
+# 仅对独立图片解码/SIMD 缩放热路径 crate 与第三方依赖开启 opt-level = 3，保证 18ms 缩放体验不退化。
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package.pandesk-media]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

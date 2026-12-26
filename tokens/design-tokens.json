@@ -1,0 +1,183 @@
+{
+  "$schema": "https://tr.designtokens.org/format/",
+  "$description": "双端统一视觉与动效 Token 唯一事实源（Windows GPUI + Android Flutter）",
+  "meta": {
+    "version": "5.0.0",
+    "colorSpace": "sRGB",
+    "dynamicColorSpace": "OKLCH"
+  },
+  "color": {
+    "dark": {
+      "canvas": { "$value": "#0F1114", "$type": "color", "$description": "页面最底层（禁止纯黑 #000000）" },
+      "panel": { "$value": "#15181C", "$type": "color", "$description": "一级工作区域/侧边栏" },
+      "surface": { "$value": "#1D2127", "$type": "color", "$description": "卡片/输入框/按钮默认面" },
+      "surfaceHover": { "$value": "#262B33", "$type": "color", "$description": "悬停态（桌面端）" },
+      "surfaceActive": { "$value": "#2F353F", "$type": "color", "$description": "按下/激活态" },
+      "overlay": { "$value": "#22272E", "$type": "color", "$description": "浮层/Toast/Popover/BottomSheet" },
+      "border": { "$value": "#2A3038", "$type": "color", "$description": "基础结构边框" },
+      "borderSubtle": { "$value": "rgba(255, 255, 255, 0.05)", "$type": "color", "$description": "极弱分割线" }
+    },
+    "light": {
+      "canvas": { "$value": "#F8F9FB", "$type": "color", "$description": "页面最底层（禁止大面积纯白堆叠）" },
+      "panel": { "$value": "#FFFFFF", "$type": "color", "$description": "一级工作区域" },
+      "surface": { "$value": "#EEF0F3", "$type": "color", "$description": "卡片/输入框/按钮默认面" },
+      "surfaceHover": { "$value": "#E3E6EB", "$type": "color", "$description": "悬停态（桌面端）" },
+      "surfaceActive": { "$value": "#D7DBE1", "$type": "color", "$description": "按下/激活态" },
+      "overlay": { "$value": "#FFFFFF", "$type": "color", "$description": "浮层/Toast/Popover/BottomSheet" },
+      "border": { "$value": "#DDE1E6", "$type": "color", "$description": "基础结构边框" },
+      "borderSubtle": { "$value": "rgba(0, 0, 0, 0.06)", "$type": "color", "$description": "极弱分割线" }
+    },
+    "text": {
+      "dark": {
+        "primary": { "$value": "#F2F4F6", "$type": "color", "$description": "标题/核心信息/关键数值（非纯白）" },
+        "secondary": { "$value": "#A9B1BC", "$type": "color", "$description": "常规说明/导航/次级信息" },
+        "dim": { "$value": "#76808E", "$type": "color", "$description": "时间/辅助说明/低优先级信息" }
+      },
+      "light": {
+        "primary": { "$value": "#16191D", "$type": "color", "$description": "标题/核心信息/关键数值" },
+        "secondary": { "$value": "#4B5563", "$type": "color", "$description": "常规说明/导航/次级信息" },
+        "dim": { "$value": "#6B7280", "$type": "color", "$description": "时间/辅助说明/低优先级信息" }
+      }
+    },
+    "semantic": {
+      "$description": "项目可通过 PROJECT.md 覆写 brand/accent，其余语义色保持高辨识与低刺激",
+      "brand": { "$value": "#4F8EF7", "$type": "color" },
+      "accent": { "$value": "#4F8EF7", "$type": "color" },
+      "onAccent": { "$value": "#0F1114", "$type": "color" },
+      "success": { "$value": "#22C55E", "$type": "color" },
+      "warning": { "$value": "#F59E0B", "$type": "color" },
+      "danger": { "$value": "#EF4444", "$type": "color" },
+      "info": { "$value": "#38BDF8", "$type": "color" }
+    },
+    "examples": {
+      "fastpotify": {
+        "darkAccent": { "$value": "#1ED760", "$type": "color" },
+        "lightAccent": { "$value": "#15A64A", "$type": "color" }
+      },
+      "tva": {
+        "accent": { "$value": "#A78BFA", "$type": "color" }
+      }
+    }
+  },
+  "spacing": {
+    "xs": { "$value": "4px", "$type": "dimension" },
+    "s": { "$value": "8px", "$type": "dimension" },
+    "m": { "$value": "12px", "$type": "dimension" },
+    "l": { "$value": "16px", "$type": "dimension" },
+    "xl": { "$value": "24px", "$type": "dimension" },
+    "xxl": { "$value": "32px", "$type": "dimension" },
+    "xxxl": { "$value": "48px", "$type": "dimension" }
+  },
+  "radius": {
+    "xs": { "$value": "4px", "$type": "dimension", "$description": "Tag / 徽标小圆角" },
+    "s": { "$value": "6px", "$type": "dimension", "$description": "Input / 紧凑按钮" },
+    "m": { "$value": "8px", "$type": "dimension", "$description": "Card / 标准容器" },
+    "l": { "$value": "12px", "$type": "dimension", "$description": "Panel / Dialog" },
+    "xl": { "$value": "16px", "$type": "dimension", "$description": "Large Container / BottomSheet / Primary CTA" },
+    "pill": { "$value": "999px", "$type": "dimension", "$description": "Pill / 状态胶囊" }
+  },
+  "typography": {
+    "fontFamily": {
+      "sans": { "$value": ["Inter", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI"], "$type": "fontFamily" },
+      "mono": { "$value": ["JetBrains Mono", "Cascadia Mono", "monospace"], "$type": "fontFamily" }
+    },
+    "scale": {
+      "display": { "fontSize": "32px", "fontWeight": 700, "lineHeight": "40px", "$type": "typography" },
+      "title-1": { "fontSize": "22px", "fontWeight": 700, "lineHeight": "28px", "$type": "typography" },
+      "title-2": { "fontSize": "18px", "fontWeight": 600, "lineHeight": "24px", "$type": "typography" },
+      "subhead": { "fontSize": "16px", "fontWeight": 500, "lineHeight": "22px", "$type": "typography" },
+      "body": { "fontSize": "14px", "fontWeight": 400, "lineHeight": "20px", "$type": "typography" },
+      "mono": { "fontSize": "13px", "fontWeight": 400, "lineHeight": "18px", "$type": "typography" },
+      "micro": { "fontSize": "11.5px", "fontWeight": 400, "lineHeight": "16px", "$type": "typography" }
+    }
+  },
+  "elevation": {
+    "1": { "$value": "0 2px 8px rgba(0, 0, 0, 0.16)", "$type": "shadow", "$description": "Card / Hover" },
+    "2": { "$value": "0 6px 20px rgba(0, 0, 0, 0.24)", "$type": "shadow", "$description": "Menu / Popover / Panel" },
+    "3": { "$value": "0 12px 36px rgba(0, 0, 0, 0.34)", "$type": "shadow", "$description": "Dialog / Overlay / Sheet" }
+  },
+  "border": {
+    "widthHairline": { "$value": "1px", "$type": "dimension" },
+    "focusWidth": { "$value": "2px", "$type": "dimension" },
+    "focusOffset": { "$value": "2px", "$type": "dimension" }
+  },
+  "icon": {
+    "family": { "$value": "Lucide", "$type": "string" },
+    "strokeWidth": { "$value": "2px", "$type": "dimension" },
+    "size": {
+      "micro": { "$value": "14px", "$type": "dimension" },
+      "standard": { "$value": "16px", "$type": "dimension" },
+      "title": { "$value": "20px", "$type": "dimension" },
+      "large": { "$value": "24px", "$type": "dimension" },
+      "emptyState": { "$value": "44px", "$type": "dimension" }
+    }
+  },
+  "touchTarget": {
+    "desktopMin": { "$value": "28px", "$type": "dimension", "$description": "桌面紧凑工具栏最小点击热区" },
+    "mobileMin": { "$value": "48px", "$type": "dimension", "$description": "Android 无障碍最小触控热区（48×48dp）" }
+  },
+  "motion": {
+    "duration": {
+      "instant": { "$value": "100ms", "$type": "duration", "$description": "悬停/按压/微状态切换" },
+      "fast": { "$value": "160ms", "$type": "duration", "$description": "Tooltip/Fade/开关/选中指示" },
+      "normal": { "$value": "280ms", "$type": "duration", "$description": "展开收起/Dialog/侧栏/常规转场" },
+      "slow": { "$value": "380ms", "$type": "duration", "$description": "BottomSheet/跨页共享轴/大面积布局变化" },
+      "dramatic": { "$value": "500ms", "$type": "duration", "$description": "罕见的全屏状态切换/首次引导" }
+    },
+    "easing": {
+      "standard": { "$value": [0.2, 0.0, 0.0, 1.0], "$type": "cubicBezier", "$description": "默认通用曲线：快速响应、自然减速" },
+      "decelerate": { "$value": [0.0, 0.0, 0.2, 1.0], "$type": "cubicBezier", "$description": "元素进入屏幕" },
+      "accelerate": { "$value": [0.4, 0.0, 1.0, 1.0], "$type": "cubicBezier", "$description": "元素离开屏幕" },
+      "emphasized": { "$value": [0.2, 0.0, 0.0, 1.0], "$type": "cubicBezier", "$description": "强调型转场（无回弹）" }
+    },
+    "spring": {
+      "snappy": {
+        "$type": "spring",
+        "$value": { "stiffness": 500, "damping": 38, "mass": 1.0 },
+        "$description": "微交互、开关滑块、Tab 指示器（接近临界阻尼，无明显过冲）"
+      },
+      "gentle": {
+        "$type": "spring",
+        "$value": { "stiffness": 300, "damping": 30, "mass": 1.0 },
+        "$description": "BottomSheet、抽屉、浮层展开与手势回弹"
+      },
+      "settle": {
+        "$type": "spring",
+        "$value": { "stiffness": 220, "damping": 26, "mass": 1.0 },
+        "$description": "大型共享元素/Hero 过渡与惯性落位"
+      }
+    },
+    "stagger": {
+      "stepDelay": { "$value": "30ms", "$type": "duration", "$description": "列表错峰单步延迟（建议 25~40ms）" },
+      "maxTotal": { "$value": "200ms", "$type": "duration", "$description": "错峰总时长上限，防止长列表拖沓" }
+    }
+  },
+  "layout": {
+    "desktop": {
+      "headerMin": { "$value": "48px", "$type": "dimension" },
+      "headerMax": { "$value": "64px", "$type": "dimension" },
+      "navigationMin": { "$value": "200px", "$type": "dimension" },
+      "navigationMax": { "$value": "280px", "$type": "dimension" },
+      "inspectorMin": { "$value": "240px", "$type": "dimension" },
+      "inspectorMax": { "$value": "320px", "$type": "dimension" },
+      "footerMin": { "$value": "64px", "$type": "dimension" },
+      "footerMax": { "$value": "96px", "$type": "dimension" }
+    },
+    "mobile": {
+      "topAppBar": { "$value": "56px", "$type": "dimension" },
+      "bottomNavHeight": { "$value": "64px", "$type": "dimension" },
+      "horizontalMargin": { "$value": "16px", "$type": "dimension" },
+      "compactBreakpoint": { "$value": "600px", "$type": "dimension" },
+      "mediumBreakpoint": { "$value": "840px", "$type": "dimension" }
+    }
+  },
+  "viewer": {
+    "zoomMin": { "$value": 0.25, "$type": "number" },
+    "zoomMax": { "$value": 4.0, "$type": "number" }
+  },
+  "toast": {
+    "lifetime": { "$value": "3200ms", "$type": "duration" },
+    "fadeIn": { "$value": "150ms", "$type": "duration" },
+    "fadeOut": { "$value": "350ms", "$type": "duration" }
+  }
+}
