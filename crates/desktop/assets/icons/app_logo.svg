@@ -1,53 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
-  <defs>
-    <linearGradient id="bgMain" x1="488" y1="488" x2="24" y2="24" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E3A8A"/>
-      <stop offset="52%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#0EA5E9"/>
-    </linearGradient>
-    <linearGradient id="bgGlow" x1="488" y1="24" x2="24" y2="488" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
-      <stop offset="50%" stop-color="#2563EB" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.22"/>
-    </linearGradient>
-    <linearGradient id="rimGrad" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.36"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-    </linearGradient>
-    <linearGradient id="cloudMain" x1="256" y1="122" x2="256" y2="298" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#E4F1FF"/>
-    </linearGradient>
-    <linearGradient id="cloudLeft" x1="226" y1="244" x2="136" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.26"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="cloudRight" x1="266" y1="246" x2="376" y2="246" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="deskGrad" x1="256" y1="332" x2="256" y2="386" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#D8ECFF" stop-opacity="0.88"/>
-    </linearGradient>
-    <linearGradient id="flowGrad" x1="142" y1="359" x2="290" y2="359" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#06B6D4"/>
-    </linearGradient>
-  </defs>
-
-  <path d="M 168 24 L 344 24 C 448 24 488 64 488 168 L 488 344 C 488 448 448 488 344 488 L 168 488 C 64 488 24 448 24 344 L 24 168 C 24 64 64 24 168 24 Z" fill="url(#bgMain)"/>
-  <path d="M 168 24 L 344 24 C 448 24 488 64 488 168 L 488 344 C 488 448 448 488 344 488 L 168 488 C 64 488 24 448 24 344 L 24 168 C 24 64 64 24 168 24 Z" fill="url(#bgGlow)"/>
-  <path d="M 168 25 L 344 25 C 447.2 25 487 64.8 487 168 L 487 344 C 487 447.2 447.2 487 344 487 L 168 487 C 64.8 487 25 447.2 25 344 L 25 168 C 25 64.8 64.8 25 168 25 Z" stroke="#0F172A" stroke-opacity="0.14" stroke-width="2"/>
-  <path d="M 169 27 L 343 27 C 445.2 27 485 66.8 485 169 L 485 343 C 485 445.2 445.2 485 343 485 L 169 485 C 66.8 485 27 445.2 27 343 L 27 169 C 27 66.8 66.8 27 169 27 Z" stroke="url(#rimGrad)" stroke-width="3"/>
-
-  <rect x="140" y="300" width="232" height="12" rx="6" fill="#0F172A" fill-opacity="0.18"/>
-  <path d="M 163 298 A 56 56 0 1 1 177.66 187.96 A 76 76 0 0 1 328.93 194.72 A 54 54 0 1 1 351 298 Z" fill="url(#cloudMain)"/>
-  <path d="M 163 298 A 56 56 0 1 1 177.66 187.96 C 202 216 218 254 226 298 Z" fill="url(#cloudLeft)"/>
-  <path d="M 328.93 194.72 A 54 54 0 1 1 351 298 L 266 298 C 280 256 300 222 328.93 194.72 Z" fill="url(#cloudRight)"/>
-
-  <rect x="148" y="388" width="216" height="10" rx="5" fill="#0F172A" fill-opacity="0.18"/>
-  <rect x="124" y="332" width="264" height="54" rx="27" fill="url(#deskGrad)"/>
-  <rect x="142" y="347" width="148" height="24" rx="12" fill="url(#flowGrad)"/>
-  <circle cx="360" cy="359" r="10" fill="#0EA5E9" fill-opacity="0.48"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <path d="M 156 307 A 76 76 0 0 1 154.8 155 A 104 104 0 0 1 357.2 155 A 76 76 0 0 1 356 307 Z" fill="#06A7FF"/>
+  <path d="M 160 285 A 48 48 0 1 1 180.76 193.73 A 76 76 0 1 1 331.24 193.73 A 48 48 0 1 1 352 285 Z" fill="#FFFFFF"/>
+  <rect x="60" y="283" width="392" height="154" rx="32" fill="#1D4BE0"/>
+  <rect x="116" y="340" width="184" height="40" rx="20" fill="#FFFFFF"/>
+  <circle cx="372" cy="360" r="26" fill="#EE2E2A"/>
 </svg>
