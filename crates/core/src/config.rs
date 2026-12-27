@@ -170,6 +170,105 @@ impl Default for CacheConfig {
     }
 }
 
+/// 每日签到与成长值任务配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckinConfig {
+    /// 打开 PanDesk 时是否自动执行每日签到。
+    pub auto_checkin_on_startup: bool,
+    /// 自动签到时是否同步尝试完成每日答题任务。
+    pub auto_daily_question: bool,
+}
+
+impl Default for CheckinConfig {
+    fn default() -> Self {
+        Self {
+            auto_checkin_on_startup: true,
+            auto_daily_question: false,
+        }
+    }
+}
+
+/// 分享链接文案格式配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareConfig {
+    /// 复制分享链接时是否在首行附带「通过百度网盘分享的文件：文件名」。
+    pub include_title_header: bool,
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        Self {
+            include_title_header: true,
+        }
+    }
+}
+
+/// 日志输出级别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    /// 仅记录错误。
+    Error,
+    /// 记录警告与错误。
+    Warn,
+    /// 记录常规信息、警告与错误（默认）。
+    #[default]
+    Info,
+    /// 记录详细调试日志（用于排障）。
+    Debug,
+}
+
+impl LogLevel {
+    /// 返回面向 `tracing_subscriber::EnvFilter` 的级别关键字。
+    #[must_use]
+    pub const fn as_filter_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+
+    /// 返回面向界面的短标签。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+        }
+    }
+
+    /// 返回所有可选日志级别。
+    #[must_use]
+    pub const fn all() -> [Self; 4] {
+        [Self::Error, Self::Warn, Self::Info, Self::Debug]
+    }
+}
+
+/// 本地日志记录配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// 是否将脱敏运行日志写入本地按日轮转文件。
+    pub enabled: bool,
+    /// 日志输出级别（修改后重启生效）。
+    pub level: LogLevel,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            level: LogLevel::Info,
+        }
+    }
+}
+
 /// 应用主配置（明文 TOML 持久化，带 `schema_version`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,6 +291,12 @@ pub struct AppConfig {
     pub proxy: ProxyConfig,
     /// 本地预览磁盘缓存配置。
     pub cache: CacheConfig,
+    /// 每日签到与成长值任务配置。
+    pub checkin: CheckinConfig,
+    /// 分享链接文案格式配置。
+    pub share: ShareConfig,
+    /// 本地日志记录配置。
+    pub logging: LoggingConfig,
 }
 
 impl Default for AppConfig {
@@ -206,6 +311,9 @@ impl Default for AppConfig {
             backup: BackupConfig::default(),
             proxy: ProxyConfig::default(),
             cache: CacheConfig::default(),
+            checkin: CheckinConfig::default(),
+            share: ShareConfig::default(),
+            logging: LoggingConfig::default(),
         }
     }
 }
@@ -352,5 +460,37 @@ mod tests {
 
         let err = AppConfig::load_from_path(&path).expect_err("must reject future schema");
         assert!(matches!(err, CoreError::Config(_)));
+    }
+
+    #[test]
+    fn checkin_config_defaults_and_roundtrips() {
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("checkin.toml");
+        let default_cfg = AppConfig::default();
+        assert!(default_cfg.checkin.auto_checkin_on_startup);
+        assert!(!default_cfg.checkin.auto_daily_question);
+        assert!(default_cfg.share.include_title_header);
+        assert!(default_cfg.logging.enabled);
+        assert_eq!(default_cfg.logging.level, LogLevel::Info);
+
+        let custom = AppConfig {
+            checkin: CheckinConfig {
+                auto_checkin_on_startup: false,
+                auto_daily_question: true,
+            },
+            share: ShareConfig {
+                include_title_header: false,
+            },
+            logging: LoggingConfig {
+                enabled: false,
+                level: LogLevel::Debug,
+            },
+            ..Default::default()
+        };
+        custom.save_to_path(&path).expect("save checkin config");
+        let loaded = AppConfig::load_from_path(&path).expect("load checkin config");
+        assert_eq!(loaded.checkin, custom.checkin);
+        assert_eq!(loaded.share, custom.share);
+        assert_eq!(loaded.logging, custom.logging);
     }
 }

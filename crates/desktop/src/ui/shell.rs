@@ -12,6 +12,7 @@ use gpui_kit::App;
 use gpui_kit::AppContext;
 use gpui_kit::AsyncApp;
 use gpui_kit::ClickEvent;
+use gpui_kit::ClipboardItem;
 use gpui_kit::Context;
 use gpui_kit::Entity;
 use gpui_kit::FocusHandle;
@@ -29,6 +30,7 @@ use gpui_kit::Pixels;
 use gpui_kit::Point;
 use gpui_kit::Render;
 use gpui_kit::RenderImage;
+use gpui_kit::ScrollHandle;
 use gpui_kit::ScrollStrategy;
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::Styled;
@@ -45,6 +47,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::resizable::h_resizable;
 use gpui_kit::component::resizable::resizable_panel;
@@ -55,12 +58,16 @@ use gpui_kit::px;
 use pandesk_core::AccountId;
 use pandesk_core::AppConfig;
 use pandesk_core::AppSnapshot;
+use pandesk_core::CreatedShare;
+use pandesk_core::DailyQuestionOutcome;
+use pandesk_core::DailyTasksSummary;
 use pandesk_core::EncryptionAlgorithm;
 use pandesk_core::FileCategory;
 use pandesk_core::FileEntry;
 use pandesk_core::FolderIndexStats;
 use pandesk_core::FolderSizeSummary;
 use pandesk_core::FsId;
+use pandesk_core::LogLevel;
 use pandesk_core::MAX_ORIGINAL_IMAGE_PREVIEW_BYTES;
 use pandesk_core::NavSection;
 use pandesk_core::PreviewCacheStats;
@@ -68,8 +75,12 @@ use pandesk_core::PreviewFit;
 use pandesk_core::PreviewMode;
 use pandesk_core::QrPollState;
 use pandesk_core::RemotePath;
+use pandesk_core::ResolvedShare;
 use pandesk_core::SecretString;
 use pandesk_core::SelectionState;
+use pandesk_core::ShareExpiry;
+use pandesk_core::ShareRecord;
+use pandesk_core::SharedFileEntry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::TaskId;
@@ -116,6 +127,8 @@ use crate::backend::BackendCmd;
 use crate::backend::BackendEvent;
 use crate::backend::FileOpPatch;
 use crate::backend::ReadyPreview;
+use crate::logging::LogEntry;
+use crate::logging::LogStore;
 use crate::theme::PanDeskTokens;
 use crate::theme::apply_theme_preference;
 use crate::theme::font_size;
@@ -138,6 +151,7 @@ use crate::ui::pages::cloud_dl::render_cloud_dl_page;
 use crate::ui::pages::files::render_files_page;
 use crate::ui::pages::settings::SettingsSection;
 use crate::ui::pages::settings::render_settings_page;
+use crate::ui::pages::shares::ShareTab;
 use crate::ui::pages::shares::render_shares_page;
 use crate::ui::pages::transfers::TransferTab;
 use crate::ui::pages::transfers::render_transfers_page;
@@ -257,8 +271,66 @@ pub struct PanDeskShell {
     lightbox_open: bool,
     /// 传输队列当前 Tab。
     pub transfer_tab: TransferTab,
+    /// 分享页当前视图标签。
+    pub share_tab: ShareTab,
+    /// 分享链接输入框（多行，完整保留百度网盘分享文案）。
+    pub share_link_input: Entity<TextareaState>,
+    /// 分享提取码输入框。
+    pub share_code_input: Entity<InputState>,
+    /// 转存目标目录输入框。
+    pub share_target_dir_input: Entity<InputState>,
+    /// 「我的分享」记录列表。
+    pub share_records: Vec<ShareRecord>,
+    /// 「我的分享」当前页码。
+    pub share_page: u32,
+    /// 「我的分享」是否存在下一页。
+    pub share_has_more: bool,
+    /// 是否正在加载分享记录。
+    pub shares_loading: bool,
+    /// 当前账号是否已完成至少一次分享记录加载。
+    pub shares_loaded_once: bool,
+    /// 已解析完成的外部份额上下文。
+    pub resolved_share: Option<ResolvedShare>,
+    /// 当前浏览的分享子目录（`None` 表示分享根目录）。
+    pub share_current_dir: Option<String>,
+    /// 当前分享视图下的条目列表。
+    pub share_dir_files: Vec<SharedFileEntry>,
+    /// 当前分享视图下已勾选的 `FsId`。
+    pub share_selected_fs_ids: HashSet<FsId>,
+    /// 是否正在解析链接或加载子目录。
+    pub share_resolving: bool,
+    /// 是否正在提交转存请求。
+    pub share_saving: bool,
+    /// 文件页行内创建分享的目标路径列表。
+    pub creating_share_paths: Option<Vec<RemotePath>>,
+    /// 创建分享选择的有效期。
+    pub create_share_period: ShareExpiry,
+    /// 创建分享可选自定义提取码输入框。
+    pub create_share_code_input: Entity<InputState>,
+    /// 是否正在提交创建分享请求。
+    pub create_share_submitting: bool,
+    /// 最近一次创建的分享结果横幅。
+    pub last_created_share: Option<CreatedShare>,
+    /// 本次启动已触发自动签到的账号集合（避免重复请求）。
+    auto_checked_in_accounts: HashSet<AccountId>,
+    /// 是否正在执行每日签到。
+    pub checkin_running: bool,
+    /// 是否正在执行每日答题成长任务。
+    pub daily_question_running: bool,
+    /// 最近一次签到与任务汇总结果。
+    pub last_checkin_summary: Option<DailyTasksSummary>,
+    /// 最近一次单独执行的每日答题结果。
+    pub last_question_outcome: Option<DailyQuestionOutcome>,
     /// 系统设置页当前选中的二级分类。
     pub active_settings_section: SettingsSection,
+    /// 进程级日志存储（文件 + 内存环形缓冲）。
+    pub log_store: Arc<LogStore>,
+    /// 当前日志页展示的近期日志行快照。
+    pub recent_logs: Vec<LogEntry>,
+    /// 日志页视图级级别筛选（`None` 表示全部）。
+    pub log_filter: Option<LogLevel>,
+    /// 日志列表滚动句柄（用于自动跟随最新日志）。
+    pub logs_scroll: ScrollHandle,
     /// 根视图焦点句柄（用于全局快捷键路由）。
     pub focus_handle: FocusHandle,
     /// 文件列表虚拟化滚动句柄（用于键盘上下切换自动滚入视口）。
@@ -350,6 +422,7 @@ impl PanDeskShell {
     pub fn new(
         config: AppConfig,
         paths: ShellPaths,
+        log_store: Arc<LogStore>,
         backend: BackendClient,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -361,6 +434,19 @@ impl PanDeskShell {
         let cookie_input = Self::build_cookie_input(window, cx);
         let search_input = Self::build_search_input(window, cx);
         let inline_edit_input = Self::build_inline_edit_input(window, cx);
+        let share_link_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("粘贴百度网盘分享链接（支持整段含提取码的多行文案）")
+        });
+        let share_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("4 位提取码（可选）"));
+        let share_target_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 / 或 /我的资源")
+                .default_value("/")
+        });
+        let create_share_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("4 位提取码（留空自动生成）"));
         cx.subscribe_in(
             &inline_edit_input,
             window,
@@ -378,6 +464,7 @@ impl PanDeskShell {
         let event_loop = Self::spawn_event_loop(event_rx, cx);
         let _ = backend.send(BackendCmd::LoadCached);
         let _ = backend.send(BackendCmd::RefreshCacheStats);
+        Self::spawn_log_poll(cx);
 
         Self {
             snapshot,
@@ -399,7 +486,36 @@ impl PanDeskShell {
             preview_cache: VecDeque::with_capacity(PREVIEW_CACHE_CAPACITY),
             lightbox_open: false,
             transfer_tab: TransferTab::default(),
+            share_tab: ShareTab::default(),
+            share_link_input,
+            share_code_input,
+            share_target_dir_input,
+            share_records: Vec::new(),
+            share_page: 1,
+            share_has_more: false,
+            shares_loading: false,
+            shares_loaded_once: false,
+            resolved_share: None,
+            share_current_dir: None,
+            share_dir_files: Vec::new(),
+            share_selected_fs_ids: HashSet::new(),
+            share_resolving: false,
+            share_saving: false,
+            creating_share_paths: None,
+            create_share_period: ShareExpiry::Days7,
+            create_share_code_input,
+            create_share_submitting: false,
+            last_created_share: None,
+            auto_checked_in_accounts: HashSet::new(),
+            checkin_running: false,
+            daily_question_running: false,
+            last_checkin_summary: None,
+            last_question_outcome: None,
             active_settings_section: SettingsSection::default(),
+            log_store,
+            recent_logs: Vec::new(),
+            log_filter: None,
+            logs_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             files_scroll_handle: UniformListScrollHandle::new(),
             backend,
@@ -451,6 +567,39 @@ impl PanDeskShell {
                 .placeholder("粘贴完整 Cookie（包含 BDUSS / STOKEN）")
                 .masked(true)
         })
+    }
+
+    /// 日志页打开时每秒同步一次内存日志；用户停在底部附近时自动跟随最新日志。
+    fn spawn_log_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1000))
+                    .await;
+                let alive = this.update(cx, |shell, cx| {
+                    let on_logs = shell.snapshot.active_section == NavSection::Settings
+                        && shell.active_settings_section == SettingsSection::Logs;
+                    if !on_logs {
+                        return;
+                    }
+                    let latest = shell.log_store.recent_entries();
+                    if latest != shell.recent_logs {
+                        let max = shell.logs_scroll.max_offset().y;
+                        let off = shell.logs_scroll.offset().y;
+                        let near_bottom = max + off <= px(24.0);
+                        shell.recent_logs = latest;
+                        if near_bottom {
+                            shell.logs_scroll.scroll_to_bottom();
+                        }
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn spawn_event_loop(
@@ -535,17 +684,46 @@ impl PanDeskShell {
                     self.reset_preview_state();
                     self.active_search_keyword = None;
                     self.files_error = None;
+                    self.share_records.clear();
+                    self.share_page = 1;
+                    self.share_has_more = false;
+                    self.shares_loading = false;
+                    self.shares_loaded_once = false;
+                    self.resolved_share = None;
+                    self.share_current_dir = None;
+                    self.share_dir_files.clear();
+                    self.share_selected_fs_ids.clear();
+                    self.share_resolving = false;
+                    self.share_saving = false;
+                    self.creating_share_paths = None;
+                    self.create_share_submitting = false;
+                    self.last_created_share = None;
+                    self.last_checkin_summary = None;
+                    self.last_question_outcome = None;
+                    self.checkin_running = false;
+                    self.daily_question_running = false;
                     self.snapshot.current_path = RemotePath::root();
                     if let Some(acc_id) = new_active_id {
                         self.snapshot.files.clear();
                         self.files_loading = true;
-                        let _ = self.backend.send(BackendCmd::LoadFolderIndex(acc_id));
+                        let _ = self
+                            .backend
+                            .send(BackendCmd::LoadFolderIndex(acc_id.clone()));
                         let _ = self.backend.send(BackendCmd::ListDirectory {
                             path: RemotePath::root(),
                             sort_field: self.snapshot.sort_field,
                             sort_order: self.snapshot.sort_order,
                             silent: false,
                         });
+                        if self.snapshot.config.checkin.auto_checkin_on_startup
+                            && self.auto_checked_in_accounts.insert(acc_id)
+                        {
+                            self.checkin_running = true;
+                            let _ = self.backend.send(BackendCmd::RunDailyCheckin {
+                                include_question: self.snapshot.config.checkin.auto_daily_question,
+                                automatic: true,
+                            });
+                        }
                     } else {
                         self.snapshot.files.clear();
                         self.files_loading = false;
@@ -1002,6 +1180,115 @@ impl PanDeskShell {
                     format_bytes(freed_bytes)
                 ));
             }
+            BackendEvent::SharesLoaded(page) => {
+                self.shares_loading = false;
+                self.shares_loaded_once = true;
+                self.share_page = page.page;
+                self.share_has_more = page.has_more;
+                self.share_records = page.records;
+            }
+            BackendEvent::SharesFailed { message } => {
+                self.shares_loading = false;
+                self.notice = Some(message);
+            }
+            BackendEvent::ShareCreated(created) => {
+                self.create_share_submitting = false;
+                self.creating_share_paths = None;
+                self.notice = Some(format!(
+                    "分享链接已生成（提取码：{}）",
+                    created.extract_code
+                ));
+                self.last_created_share = Some(created);
+                self.shares_loaded_once = false;
+                if self.snapshot.active_section == NavSection::Shares {
+                    let _ = self.backend.send(BackendCmd::ListShares { page: 1 });
+                }
+            }
+            BackendEvent::ShareCreateFailed { message } => {
+                self.create_share_submitting = false;
+                self.notice = Some(message);
+            }
+            BackendEvent::SharesCancelled { count } => {
+                self.notice = Some(format!("已取消 {count} 条分享记录"));
+                self.shares_loading = true;
+                let page = self.share_page;
+                let _ = self.backend.send(BackendCmd::ListShares { page });
+            }
+            BackendEvent::ShareResolved(resolved) => {
+                self.share_resolving = false;
+                self.share_current_dir = None;
+                self.share_dir_files = resolved.files.clone();
+                self.share_selected_fs_ids.clear();
+                let count = self.share_dir_files.len();
+                self.resolved_share = Some(resolved);
+                self.notice = Some(format!("分享解析成功，共 {count} 项"));
+            }
+            BackendEvent::ShareSubdirLoaded { dir, files } => {
+                self.share_resolving = false;
+                self.share_current_dir = Some(dir);
+                self.share_dir_files = files;
+                self.share_selected_fs_ids.clear();
+            }
+            BackendEvent::ShareResolveFailed { message } => {
+                self.share_resolving = false;
+                self.notice = Some(message);
+            }
+            BackendEvent::ShareSaved {
+                outcome,
+                target_dir,
+            } => {
+                self.share_saving = false;
+                self.notice = Some(format!(
+                    "已转存 {} 项至「{}」",
+                    outcome.saved_count,
+                    target_dir.as_str()
+                ));
+                if target_dir == self.snapshot.current_path {
+                    let _ = self.backend.send(BackendCmd::ListDirectory {
+                        path: target_dir,
+                        sort_field: self.snapshot.sort_field,
+                        sort_order: self.snapshot.sort_order,
+                        silent: true,
+                    });
+                }
+            }
+            BackendEvent::ShareSaveFailed { message } => {
+                self.share_saving = false;
+                self.notice = Some(message);
+            }
+            BackendEvent::DailyCheckinCompleted { summary, automatic } => {
+                self.checkin_running = false;
+                let notice_msg = match &summary.question {
+                    Some(q) => format!("{} · {}", summary.checkin.message, q.message),
+                    None => summary.checkin.message.clone(),
+                };
+                if automatic {
+                    self.notice = Some(format!("自动签到：{notice_msg}"));
+                } else {
+                    self.notice = Some(notice_msg);
+                }
+                if let Some(q) = summary.question.clone() {
+                    self.last_question_outcome = Some(q);
+                }
+                self.last_checkin_summary = Some(summary);
+            }
+            BackendEvent::DailyCheckinFailed { message, automatic } => {
+                self.checkin_running = false;
+                if !automatic {
+                    self.notice = Some(message);
+                } else {
+                    self.notice = Some(format!("自动签到未完成：{message}"));
+                }
+            }
+            BackendEvent::DailyQuestionCompleted(outcome) => {
+                self.daily_question_running = false;
+                self.notice = Some(outcome.message.clone());
+                self.last_question_outcome = Some(outcome);
+            }
+            BackendEvent::DailyQuestionFailed { message } => {
+                self.daily_question_running = false;
+                self.notice = Some(message);
+            }
             BackendEvent::Error(message) => {
                 self.clearing_cache = false;
                 self.notice = Some(message);
@@ -1101,9 +1388,373 @@ impl PanDeskShell {
             self.notice = None;
             if section == NavSection::Settings {
                 let _ = self.backend.send(BackendCmd::RefreshCacheStats);
+                if self.active_settings_section == SettingsSection::Logs {
+                    self.recent_logs = self.log_store.recent_entries();
+                    self.logs_scroll.scroll_to_bottom();
+                }
+            }
+            if section == NavSection::Shares
+                && !self.shares_loaded_once
+                && !self.shares_loading
+                && self.last_active_account_id.is_some()
+            {
+                self.load_shares_page(1, cx);
             }
             cx.notify();
         }
+    }
+
+    /// 将文本写入系统剪贴板并提示状态。
+    pub fn copy_text_with_notice(&mut self, text: String, notice: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.notice = Some(notice.to_owned());
+        cx.notify();
+    }
+
+    /// 加载「我的分享」指定页码。
+    pub fn load_shares_page(&mut self, page: u32, cx: &mut Context<Self>) {
+        if self.last_active_account_id.is_none() {
+            return;
+        }
+        let target = page.max(1);
+        match self.backend.send(BackendCmd::ListShares { page: target }) {
+            Ok(()) => {
+                self.shares_loading = true;
+                self.share_page = target;
+            }
+            Err(msg) => {
+                self.shares_loading = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消一条已创建的分享记录。
+    pub fn cancel_share_record(&mut self, share_id: u64, cx: &mut Context<Self>) {
+        if let Err(msg) = self.backend.send(BackendCmd::CancelShares {
+            share_ids: vec![share_id],
+        }) {
+            self.notice = Some(msg.to_owned());
+        } else {
+            self.notice = Some("正在取消分享…".to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 一键读取剪贴板中的分享文案并立即解析。
+    pub fn paste_and_resolve_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            self.notice = Some("剪贴板中未读取到文本内容".to_owned());
+            cx.notify();
+            return;
+        };
+        self.share_link_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+        });
+        self.submit_resolve_share(cx);
+    }
+
+    /// 提交外部股份链接解析请求。
+    pub fn submit_resolve_share(&mut self, cx: &mut Context<Self>) {
+        let input = self.share_link_input.read(cx).value().to_string();
+        if input.trim().is_empty() {
+            self.notice = Some("请先粘贴百度网盘分享链接".to_owned());
+            cx.notify();
+            return;
+        }
+        let raw_code = self.share_code_input.read(cx).value().to_string();
+        let extract_code = if raw_code.trim().is_empty() {
+            None
+        } else {
+            Some(raw_code.trim().to_owned())
+        };
+        match self.backend.send(BackendCmd::ResolveShare {
+            input,
+            extract_code,
+        }) {
+            Ok(()) => {
+                self.share_resolving = true;
+                self.notice = Some("正在解析分享链接…".to_owned());
+            }
+            Err(msg) => {
+                self.share_resolving = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 进入分享内的子目录。
+    pub fn open_share_subdir(&mut self, dir: String, cx: &mut Context<Self>) {
+        let Some(resolved) = self.resolved_share.clone() else {
+            return;
+        };
+        match self
+            .backend
+            .send(BackendCmd::ListShareSubdir { resolved, dir })
+        {
+            Ok(()) => {
+                self.share_resolving = true;
+            }
+            Err(msg) => {
+                self.share_resolving = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 返回已解析分享的根目录列表。
+    pub fn reset_share_to_root(&mut self, cx: &mut Context<Self>) {
+        if let Some(resolved) = self.resolved_share.as_ref() {
+            self.share_current_dir = None;
+            self.share_dir_files = resolved.files.clone();
+            self.share_selected_fs_ids.clear();
+            cx.notify();
+        }
+    }
+
+    /// 切换分享条目的勾选状态。
+    pub fn toggle_share_entry_selected(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
+        if !self.share_selected_fs_ids.remove(&fs_id) {
+            self.share_selected_fs_ids.insert(fs_id);
+        }
+        cx.notify();
+    }
+
+    /// 切换分享当前目录的全选/清空。
+    pub fn toggle_share_select_all(&mut self, cx: &mut Context<Self>) {
+        if self.share_dir_files.is_empty() {
+            return;
+        }
+        if self.share_selected_fs_ids.len() == self.share_dir_files.len() {
+            self.share_selected_fs_ids.clear();
+        } else {
+            self.share_selected_fs_ids = self
+                .share_dir_files
+                .iter()
+                .map(|entry| entry.fs_id)
+                .collect();
+        }
+        cx.notify();
+    }
+
+    /// 提交转存所选（未勾选则转存当前目录全部）分享条目。
+    pub fn submit_save_share(&mut self, cx: &mut Context<Self>) {
+        let Some(resolved) = self.resolved_share.clone() else {
+            return;
+        };
+        let raw_target = self.share_target_dir_input.read(cx).value().to_string();
+        let target_str = if raw_target.trim().is_empty() {
+            "/"
+        } else {
+            raw_target.trim()
+        };
+        let target_dir = match RemotePath::try_new(target_str) {
+            Ok(path) => path,
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let fs_ids: Vec<FsId> = if self.share_selected_fs_ids.is_empty() {
+            self.share_dir_files.iter().map(|e| e.fs_id).collect()
+        } else {
+            self.share_selected_fs_ids.iter().copied().collect()
+        };
+        if fs_ids.is_empty() {
+            self.notice = Some("当前没有可转存的文件".to_owned());
+            cx.notify();
+            return;
+        }
+        match self.backend.send(BackendCmd::SaveShareFiles {
+            resolved,
+            fs_ids,
+            target_dir,
+        }) {
+            Ok(()) => {
+                self.share_saving = true;
+                self.notice = Some("正在转存至网盘…".to_owned());
+            }
+            Err(msg) => {
+                self.share_saving = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开文件页行内创建分享条。
+    pub fn open_create_share_bar(&mut self, paths: Vec<RemotePath>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.creating_share_paths = Some(paths);
+        self.create_share_submitting = false;
+        self.last_created_share = None;
+        cx.notify();
+    }
+
+    /// 取消行内创建分享条。
+    pub fn cancel_create_share_bar(&mut self, cx: &mut Context<Self>) {
+        self.creating_share_paths = None;
+        self.create_share_submitting = false;
+        cx.notify();
+    }
+
+    /// 提交行内创建分享请求。
+    pub fn submit_create_share(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = self.creating_share_paths.clone() else {
+            return;
+        };
+        let raw_code = self.create_share_code_input.read(cx).value().to_string();
+        let extract_code = if raw_code.trim().is_empty() {
+            None
+        } else {
+            Some(raw_code.trim().to_owned())
+        };
+        match self.backend.send(BackendCmd::CreateShare {
+            paths,
+            period: self.create_share_period,
+            extract_code,
+        }) {
+            Ok(()) => {
+                self.create_share_submitting = true;
+                self.notice = Some("正在生成分享链接…".to_owned());
+            }
+            Err(msg) => {
+                self.create_share_submitting = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 关闭最近创建分享结果横幅。
+    pub fn dismiss_created_share_banner(&mut self, cx: &mut Context<Self>) {
+        self.last_created_share = None;
+        cx.notify();
+    }
+
+    /// 手动触发当前活跃账号每日签到。
+    pub fn trigger_daily_checkin(&mut self, cx: &mut Context<Self>) {
+        if self.checkin_running || self.last_active_account_id.is_none() {
+            return;
+        }
+        let include_question = self.snapshot.config.checkin.auto_daily_question;
+        match self.backend.send(BackendCmd::RunDailyCheckin {
+            include_question,
+            automatic: false,
+        }) {
+            Ok(()) => {
+                self.checkin_running = true;
+                self.notice = Some("正在执行每日签到…".to_owned());
+            }
+            Err(msg) => {
+                self.checkin_running = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 手动触发当前活跃账号每日答题成长任务。
+    pub fn trigger_daily_question(&mut self, cx: &mut Context<Self>) {
+        if self.daily_question_running || self.last_active_account_id.is_none() {
+            return;
+        }
+        match self.backend.send(BackendCmd::RunDailyQuestion) {
+            Ok(()) => {
+                self.daily_question_running = true;
+                self.notice = Some("正在执行每日答题任务…".to_owned());
+            }
+            Err(msg) => {
+                self.daily_question_running = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 切换启动时自动签到开关并原子持久化配置。
+    pub fn set_auto_checkin(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.checkin.auto_checkin_on_startup = enabled;
+        let msg = if enabled {
+            "已开启启动时自动签到"
+        } else {
+            "已关闭启动时自动签到"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 切换自动签到同步执行每日答题开关并原子持久化配置。
+    pub fn set_auto_daily_question(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.checkin.auto_daily_question = enabled;
+        let msg = if enabled {
+            "已开启每日答题联动"
+        } else {
+            "已关闭每日答题联动"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 切换复制分享链接时是否附带「通过百度网盘分享的文件：文件名」首行并持久化。
+    pub fn set_share_include_title_header(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.share.include_title_header = enabled;
+        let msg = if enabled {
+            "已开启分享链接附带文件名标题行"
+        } else {
+            "已关闭分享链接附带文件名标题行"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 刷新内存日志快照（供设置页日志查看器使用）。
+    pub fn refresh_recent_logs(&mut self, cx: &mut Context<Self>) {
+        self.recent_logs = self.log_store.recent_entries();
+        cx.notify();
+    }
+
+    /// 清空本地日志文件与内存日志缓冲区。
+    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        let (removed, freed) = self.log_store.clear_logs();
+        self.recent_logs.clear();
+        self.notice = Some(format!(
+            "已清理日志：删除 {removed} 个文件（{}）",
+            format_bytes(freed)
+        ));
+        cx.notify();
+    }
+
+    /// 开关本地日志文件记录并原子持久化配置。
+    pub fn set_logging_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.logging.enabled = enabled;
+        self.log_store.set_file_enabled(enabled);
+        let msg = if enabled {
+            "已开启本地日志文件记录"
+        } else {
+            "已关闭本地日志文件记录"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 切换日志输出级别（热生效）并原子持久化配置。
+    pub fn set_logging_level(&mut self, level: LogLevel, cx: &mut Context<Self>) {
+        self.snapshot.config.logging.level = level;
+        self.log_store.set_level(level);
+        self.persist_config("日志级别已切换，立即生效", cx);
+    }
+
+    /// 设置日志页视图级级别筛选。
+    pub fn set_log_filter(&mut self, filter: Option<LogLevel>, cx: &mut Context<Self>) {
+        self.log_filter = filter;
+        cx.notify();
     }
 
     /// 将键盘焦点交还主窗口壳（使方向键/Enter/Backspace 导航立刻生效）。
@@ -1115,6 +1766,16 @@ impl PanDeskShell {
         self.search_input.focus_handle(cx).is_focused(window)
             || self.cookie_input.focus_handle(cx).is_focused(window)
             || self.inline_edit_input.focus_handle(cx).is_focused(window)
+            || self.share_link_input.focus_handle(cx).is_focused(window)
+            || self.share_code_input.focus_handle(cx).is_focused(window)
+            || self
+                .share_target_dir_input
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .create_share_code_input
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     fn sort_file_entries(entries: &mut [FileEntry], field: SortField, order: SortOrder) {
@@ -2417,6 +3078,10 @@ impl PanDeskShell {
     pub fn set_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if self.active_settings_section != section {
             self.active_settings_section = section;
+            if section == SettingsSection::Logs {
+                self.recent_logs = self.log_store.recent_entries();
+                self.logs_scroll.scroll_to_bottom();
+            }
             cx.notify();
         }
     }

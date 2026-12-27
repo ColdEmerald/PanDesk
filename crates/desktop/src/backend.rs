@@ -18,6 +18,9 @@ use pandesk_core::AccountId;
 use pandesk_core::AuthService;
 use pandesk_core::AuthSnapshot;
 use pandesk_core::CoreError;
+use pandesk_core::CreatedShare;
+use pandesk_core::DailyQuestionOutcome;
+use pandesk_core::DailyTasksSummary;
 use pandesk_core::DirectoryListing;
 use pandesk_core::DownloadConfig;
 use pandesk_core::DownloadManager;
@@ -33,7 +36,12 @@ use pandesk_core::PreviewMode;
 use pandesk_core::QrImageBytes;
 use pandesk_core::QrPollState;
 use pandesk_core::RemotePath;
+use pandesk_core::ResolvedShare;
+use pandesk_core::SaveShareOutcome;
 use pandesk_core::SecretString;
+use pandesk_core::ShareExpiry;
+use pandesk_core::ShareListPage;
+use pandesk_core::SharedFileEntry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::TaskId;
@@ -222,6 +230,57 @@ pub enum BackendCmd {
         /// 目标路径列表。
         paths: Vec<RemotePath>,
     },
+    /// 拉取当前账号「我的分享」分页列表。
+    ListShares {
+        /// 目标页码（从 1 开始）。
+        page: u32,
+    },
+    /// 为指定网盘路径创建分享链接。
+    CreateShare {
+        /// 目标路径列表。
+        paths: Vec<RemotePath>,
+        /// 有效期。
+        period: ShareExpiry,
+        /// 可选自定义 4 位提取码。
+        extract_code: Option<String>,
+    },
+    /// 批量取消分享记录。
+    CancelShares {
+        /// 分享 ID 列表。
+        share_ids: Vec<u64>,
+    },
+    /// 解析外部百度网盘分享链接。
+    ResolveShare {
+        /// 原始分享链接或含提取码文案。
+        input: String,
+        /// 可选覆盖提取码。
+        extract_code: Option<String>,
+    },
+    /// 浏览已解析分享的指定子目录。
+    ListShareSubdir {
+        /// 已解析分享上下文。
+        resolved: ResolvedShare,
+        /// 远端分享内目录路径。
+        dir: String,
+    },
+    /// 转存分享中的指定文件到当前账号目录。
+    SaveShareFiles {
+        /// 已解析分享上下文。
+        resolved: ResolvedShare,
+        /// 待转存的 `fs_id` 列表。
+        fs_ids: Vec<FsId>,
+        /// 目标保存目录。
+        target_dir: RemotePath,
+    },
+    /// 执行每日签到（可选同步执行每日答题任务）。
+    RunDailyCheckin {
+        /// 是否同步尝试完成每日答题任务。
+        include_question: bool,
+        /// 是否由启动自动签到触发。
+        automatic: bool,
+    },
+    /// 单独执行每日答题成长任务。
+    RunDailyQuestion,
 }
 
 /// 已在后台线程池预解码完成的 UI 就绪预览数据（零 UI 线程解码阻塞）。
@@ -473,6 +532,72 @@ pub enum BackendEvent {
         freed_files: usize,
         /// 释放的字节总数。
         freed_bytes: u64,
+    },
+    /// 「我的分享」列表加载成功。
+    SharesLoaded(ShareListPage),
+    /// 「我的分享」列表加载失败。
+    SharesFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
+    /// 创建分享成功。
+    ShareCreated(CreatedShare),
+    /// 创建分享失败。
+    ShareCreateFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
+    /// 取消分享成功。
+    SharesCancelled {
+        /// 已取消的分享数量。
+        count: usize,
+    },
+    /// 分享链接解析成功。
+    ShareResolved(ResolvedShare),
+    /// 分享子目录加载成功。
+    ShareSubdirLoaded {
+        /// 子目录路径。
+        dir: String,
+        /// 子目录条目。
+        files: Vec<SharedFileEntry>,
+    },
+    /// 分享链接解析或浏览失败。
+    ShareResolveFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
+    /// 分享文件转存成功。
+    ShareSaved {
+        /// 转存结果。
+        outcome: SaveShareOutcome,
+        /// 保存目标目录。
+        target_dir: RemotePath,
+    },
+    /// 分享文件转存失败。
+    ShareSaveFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
+    /// 每日签到（及可选答题任务）执行完成。
+    DailyCheckinCompleted {
+        /// 汇总结果。
+        summary: DailyTasksSummary,
+        /// 是否为启动自动签到触发。
+        automatic: bool,
+    },
+    /// 每日签到执行失败。
+    DailyCheckinFailed {
+        /// 脱敏错误消息。
+        message: String,
+        /// 是否为启动自动签到触发。
+        automatic: bool,
+    },
+    /// 每日答题成长任务执行完成。
+    DailyQuestionCompleted(DailyQuestionOutcome),
+    /// 每日答题成长任务执行失败。
+    DailyQuestionFailed {
+        /// 脱敏错误消息。
+        message: String,
     },
     /// 常规后台错误提示（不含敏感信息）。
     Error(String),
@@ -1713,6 +1838,197 @@ impl BackendRuntime {
                                         Err(err) => {
                                             let _ = tx
                                                 .send(BackendEvent::FileOpFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ListShares { page } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.list_active_shares(page).await {
+                                        Ok(result) => {
+                                            let _ = tx.send(BackendEvent::SharesLoaded(result)).await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::SharesFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::CreateShare {
+                                paths,
+                                period,
+                                extract_code,
+                            } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc
+                                        .create_active_share(&paths, period, extract_code.as_deref())
+                                        .await
+                                    {
+                                        Ok(created) => {
+                                            let _ =
+                                                tx.send(BackendEvent::ShareCreated(created)).await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareCreateFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::CancelShares { share_ids } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let count = share_ids.len();
+                                    match svc.cancel_active_shares(&share_ids).await {
+                                        Ok(()) => {
+                                            let _ = tx
+                                                .send(BackendEvent::SharesCancelled { count })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::SharesFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ResolveShare {
+                                input,
+                                extract_code,
+                            } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc
+                                        .resolve_active_share(&input, extract_code.as_deref())
+                                        .await
+                                    {
+                                        Ok(resolved) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareResolved(resolved))
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareResolveFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ListShareSubdir { resolved, dir } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.list_active_share_subdir(&resolved, &dir).await {
+                                        Ok(files) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareSubdirLoaded {
+                                                    dir,
+                                                    files,
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareResolveFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::SaveShareFiles {
+                                resolved,
+                                fs_ids,
+                                target_dir,
+                            } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc
+                                        .save_active_share(&resolved, &fs_ids, &target_dir)
+                                        .await
+                                    {
+                                        Ok(outcome) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareSaved {
+                                                    outcome,
+                                                    target_dir,
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::ShareSaveFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::RunDailyCheckin {
+                                include_question,
+                                automatic,
+                            } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.run_active_daily_tasks(include_question).await {
+                                        Ok(summary) => {
+                                            let _ = tx
+                                                .send(BackendEvent::DailyCheckinCompleted {
+                                                    summary,
+                                                    automatic,
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::DailyCheckinFailed {
+                                                    message: err.to_string(),
+                                                    automatic,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::RunDailyQuestion => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.run_active_daily_question().await {
+                                        Ok(outcome) => {
+                                            let _ = tx
+                                                .send(BackendEvent::DailyQuestionCompleted(outcome))
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::DailyQuestionFailed {
                                                     message: err.to_string(),
                                                 })
                                                 .await;

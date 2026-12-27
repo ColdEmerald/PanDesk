@@ -70,6 +70,28 @@ pub struct BaiduEndpoints {
     pub precreate: String,
     /// PCS 分片上传接口（`superfile2` multipart/form-data）。
     pub superfile2: String,
+    /// 我的分享记录列表接口。
+    pub share_record: String,
+    /// 创建分享链接接口。
+    pub share_set: String,
+    /// 取消分享接口。
+    pub share_cancel: String,
+    /// 个人版分享页基址（形如 `https://pan.baidu.com/s`）。
+    pub share_page_base: String,
+    /// 分享提取码验证接口。
+    pub share_verify: String,
+    /// 分享内文件列表接口。
+    pub share_list: String,
+    /// 分享转存接口。
+    pub share_transfer: String,
+    /// 会员等级与每日签到接口。
+    pub membership_level: String,
+    /// 会员成长值查询接口。
+    pub membership_growth: String,
+    /// 每日答题题目获取接口。
+    pub daily_question: String,
+    /// 每日答题提交接口。
+    pub answer_question: String,
 }
 
 impl Default for BaiduEndpoints {
@@ -92,6 +114,17 @@ impl Default for BaiduEndpoints {
             rapid_upload: "https://pan.baidu.com/api/rapidupload".to_owned(),
             precreate: "https://pan.baidu.com/api/precreate".to_owned(),
             superfile2: "https://c.pcs.baidu.com/rest/2.0/pcs/superfile2".to_owned(),
+            share_record: "https://pan.baidu.com/share/record".to_owned(),
+            share_set: "https://pan.baidu.com/share/pset".to_owned(),
+            share_cancel: "https://pan.baidu.com/share/cancel".to_owned(),
+            share_page_base: "https://pan.baidu.com/s".to_owned(),
+            share_verify: "https://pan.baidu.com/share/verify".to_owned(),
+            share_list: "https://pan.baidu.com/share/list".to_owned(),
+            share_transfer: "https://pan.baidu.com/share/transfer".to_owned(),
+            membership_level: "https://pan.baidu.com/rest/2.0/membership/level".to_owned(),
+            membership_growth: "https://pan.baidu.com/rest/2.0/membership/user".to_owned(),
+            daily_question: "https://pan.baidu.com/act/v2/membergrowv2/getdailyquestion".to_owned(),
+            answer_question: "https://pan.baidu.com/act/v2/membergrowv2/answerquestion".to_owned(),
         }
     }
 }
@@ -119,6 +152,17 @@ impl BaiduEndpoints {
             rapid_upload: format!("{base}/api/rapidupload"),
             precreate: format!("{base}/api/precreate"),
             superfile2: format!("{base}/rest/2.0/pcs/superfile2"),
+            share_record: format!("{base}/share/record"),
+            share_set: format!("{base}/share/pset"),
+            share_cancel: format!("{base}/share/cancel"),
+            share_page_base: format!("{base}/s"),
+            share_verify: format!("{base}/share/verify"),
+            share_list: format!("{base}/share/list"),
+            share_transfer: format!("{base}/share/transfer"),
+            membership_level: format!("{base}/rest/2.0/membership/level"),
+            membership_growth: format!("{base}/rest/2.0/membership/user"),
+            daily_question: format!("{base}/act/v2/membergrowv2/getdailyquestion"),
+            answer_question: format!("{base}/act/v2/membergrowv2/answerquestion"),
         }
     }
 }

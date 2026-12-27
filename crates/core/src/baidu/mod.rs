@@ -1,5 +1,6 @@
 //! 百度网盘开放/Web 接口协议封装模块。
 
+mod checkin;
 mod client;
 mod endpoints;
 mod files;
@@ -7,8 +8,12 @@ mod locate;
 mod ops;
 mod preview;
 mod profile;
+mod share;
 mod upload;
 
+pub use checkin::fetch_growth_info;
+pub use checkin::perform_daily_checkin;
+pub use checkin::run_daily_question_task;
 pub use client::build_http_client;
 pub use client::build_http1_client;
 pub use client::build_sensitive_cookie_header;
@@ -70,6 +75,12 @@ pub use profile::WarmedPanSession;
 pub use profile::fetch_quota;
 pub use profile::fetch_user_profile;
 pub use profile::warmup_pan_session;
+pub use share::cancel_shares;
+pub use share::create_share;
+pub use share::list_share_records;
+pub use share::list_share_subdir;
+pub use share::resolve_share_link;
+pub use share::save_share_files;
 pub use upload::ChunkUploadTarget;
 pub use upload::EMPTY_FILE_MD5;
 pub use upload::PrecreateOutcome;

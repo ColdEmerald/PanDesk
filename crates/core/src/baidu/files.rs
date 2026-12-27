@@ -632,7 +632,7 @@ fn mark_listall_restricted_if_applicable(endpoints: &BaiduEndpoints, err: &CoreE
     if (msg.contains("errno=31034") || msg.contains("errno=20020"))
         && !LISTALL_UNSUPPORTED_HTTPS.swap(true, Ordering::Relaxed)
     {
-        tracing::info!(
+        tracing::warn!(
             "当前会话下 listall 接口受限（{msg}），本会话后续目录统计与整文件夹下载将直接使用有界 BFS 模式"
         );
     }

@@ -116,6 +116,8 @@ pub mod layout {
     pub const SETTINGS_SUBNAV_WIDTH: Pixels = px(204.0);
     /// 系统设置页右侧内容区最大阅读宽度。
     pub const SETTINGS_CONTENT_MAX_WIDTH: Pixels = px(740.0);
+    /// 运行日志页最大宽度（日志行较长，需更宽的阅读区）。
+    pub const SETTINGS_LOGS_MAX_WIDTH: Pixels = px(1080.0);
     /// 账号管理页最大宽度。
     pub const ACCOUNTS_MAX_WIDTH: Pixels = px(880.0);
 }

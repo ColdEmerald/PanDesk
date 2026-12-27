@@ -15,15 +15,18 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::Icon;
 use gpui_kit::component::IconName;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::div;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::px;
 use gpui_kit::relative;
 use pandesk_core::EncryptionAlgorithm;
+use pandesk_core::LogLevel;
 use pandesk_core::NavSection;
 use pandesk_core::ThemePreference;
 
+use crate::logging::LogEntry;
 use crate::theme::MiniPreviewPalette;
 use crate::theme::PanDeskTokens;
 use crate::theme::font_size;
@@ -43,6 +46,8 @@ use crate::ui::shell::PanDeskShell;
 /// 系统设置页二级分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
+    /// 通用（自动签到与分享格式）。
+    General,
     /// 外观与主题。
     #[default]
     Appearance,
@@ -52,6 +57,8 @@ pub enum SettingsSection {
     Storage,
     /// 安全与备份。
     Security,
+    /// 运行日志。
+    Logs,
     /// 关于与配置。
     About,
 }
@@ -479,6 +486,112 @@ fn render_appearance_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell
         ))
         .child(theme_cards)
         .child(material_group)
+        .into_any_element()
+}
+
+fn render_switch_with_state(
+    id: &'static str,
+    checked: bool,
+    on_change: impl Fn(&mut PanDeskShell, &bool, &mut gpui_kit::Window, &mut Context<PanDeskShell>)
+    + 'static,
+    cx: &mut Context<PanDeskShell>,
+) -> AnyElement {
+    let state_label = if checked { "已开启" } else { "已关闭" };
+    let state_color = if checked {
+        cx.theme().primary
+    } else {
+        cx.theme().muted_foreground
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(spacing::S)
+        .child(
+            div()
+                .text_size(font_size::MICRO)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(state_color)
+                .child(state_label),
+        )
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .on_change(cx.listener(on_change)),
+        )
+        .into_any_element()
+}
+
+fn render_general_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let auto_checkin = shell.snapshot.config.checkin.auto_checkin_on_startup;
+    let auto_question = shell.snapshot.config.checkin.auto_daily_question;
+    let checkin_group = setting_group(
+        "每日签到与成长任务",
+        vec![
+            setting_group_row(
+                "启动时自动签到",
+                "每次打开 PanDesk 并检测到活跃账号后，自动在后台执行今日签到（不重复打扰）。",
+                render_switch_with_state(
+                    "switch-auto-checkin",
+                    auto_checkin,
+                    |this, checked: &bool, _, cx| {
+                        this.set_auto_checkin(*checked, cx);
+                    },
+                    cx,
+                ),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "自动签到时同步完成每日答题",
+                "开启后，在自动或手动签到时一并尝试完成百度网盘每日答题任务。",
+                render_switch_with_state(
+                    "switch-auto-daily-question",
+                    auto_question,
+                    |this, checked: &bool, _, cx| {
+                        this.set_auto_daily_question(*checked, cx);
+                    },
+                    cx,
+                ),
+                true,
+                cx,
+            ),
+        ],
+        cx,
+    );
+
+    let include_title_header = shell.snapshot.config.share.include_title_header;
+    let share_format_group = setting_group(
+        "分享链接格式",
+        vec![setting_group_row(
+            "分享时附带文件名标题行",
+            "复制分享链接时在首行添加「通过百度网盘分享的文件：文件名」。",
+            render_switch_with_state(
+                "switch-share-title-header",
+                include_title_header,
+                |this, checked: &bool, _, cx| {
+                    this.set_share_include_title_header(*checked, cx);
+                },
+                cx,
+            ),
+            true,
+            cx,
+        )],
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "通用",
+            "管理启动自动签到、每日成长任务与分享链接复制格式。",
+            cx,
+        ))
+        .child(checkin_group)
+        .child(share_format_group)
         .into_any_element()
 }
 
@@ -1057,6 +1170,298 @@ fn render_security_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
         .into_any_element()
 }
 
+fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let file_enabled = shell.snapshot.config.logging.enabled;
+    let current_level = shell.snapshot.config.logging.level;
+    let log_dir: PathBuf = shell.log_store.log_dir().to_path_buf();
+    let log_dir_label = log_dir.display().to_string();
+    let line_count = shell.recent_logs.len();
+
+    let level_items = LogLevel::all()
+        .into_iter()
+        .map(|level| {
+            segmented_item(
+                match level {
+                    LogLevel::Error => "log-level-error",
+                    LogLevel::Warn => "log-level-warn",
+                    LogLevel::Info => "log-level-info",
+                    LogLevel::Debug => "log-level-debug",
+                },
+                level.label(),
+                current_level == level,
+                move |this: &mut PanDeskShell, _, cx: &mut Context<PanDeskShell>| {
+                    this.set_logging_level(level, cx);
+                },
+                cx,
+            )
+        })
+        .collect();
+
+    let dir_controls =
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(spacing::XS)
+            .child(render_path_slot(log_dir_label, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(spacing::XS)
+                    .child(outline_button("logs-open-dir").label("打开目录").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_local_directory(log_dir.clone(), cx);
+                        }),
+                    )),
+            );
+
+    let config_group = setting_group(
+        "日志记录",
+        vec![
+            setting_group_row(
+                "写入本地日志文件",
+                "按自然日自动轮转保存（保留最近 7 天），所有凭据信息均已脱敏。",
+                render_switch_with_state(
+                    "switch-log-enabled",
+                    file_enabled,
+                    |this, checked: &bool, _, cx| {
+                        this.set_logging_enabled(*checked, cx);
+                    },
+                    cx,
+                ),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "日志输出级别",
+                "排障时可切换至 DEBUG，切换后立即生效，无需重启。",
+                segmented_control(level_items, cx),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "日志文件目录",
+                "便携模式下默认保存在程序目录旁的 logs 文件夹。",
+                dir_controls.into_any_element(),
+                true,
+                cx,
+            ),
+        ],
+        cx,
+    );
+
+    let log_filter = shell.log_filter;
+    let visible: Vec<&LogEntry> = shell
+        .recent_logs
+        .iter()
+        .filter(|e| log_filter.is_none_or(|lv| e.level == lv))
+        .collect();
+    let visible_count = visible.len();
+    let all_logs_text = visible
+        .iter()
+        .map(|e| e.raw.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let count_of = |lv: LogLevel| shell.recent_logs.iter().filter(|e| e.level == lv).count();
+    let filter_items: Vec<AnyElement> = [
+        (None, "全部".to_owned(), "log-filter-all"),
+        (
+            Some(LogLevel::Error),
+            format!("错误 {}", count_of(LogLevel::Error)),
+            "log-filter-error",
+        ),
+        (
+            Some(LogLevel::Warn),
+            format!("警告 {}", count_of(LogLevel::Warn)),
+            "log-filter-warn",
+        ),
+        (
+            Some(LogLevel::Info),
+            format!("信息 {}", count_of(LogLevel::Info)),
+            "log-filter-info",
+        ),
+        (
+            Some(LogLevel::Debug),
+            format!("调试 {}", count_of(LogLevel::Debug)),
+            "log-filter-debug",
+        ),
+    ]
+    .into_iter()
+    .map(|(filter, label, id)| {
+        segmented_item(
+            id,
+            &label,
+            log_filter == filter,
+            move |this: &mut PanDeskShell, _, cx: &mut Context<PanDeskShell>| {
+                this.set_log_filter(filter, cx);
+            },
+            cx,
+        )
+    })
+    .collect();
+    let mono_family = cx.theme().mono_font_family.clone();
+
+    let viewer_card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(radius::L)
+        .bg(tokens.card_bg)
+        .border_1()
+        .border_color(cx.theme().border)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px(spacing::M)
+                .py(spacing::S)
+                .bg(cx.theme().table_head)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .text_size(font_size::MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(format!(
+                            "近期日志 {visible_count} / {line_count} 条（最多保留 500 条）"
+                        )),
+                )
+                .child(segmented_control(filter_items, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(spacing::XS)
+                        .child(
+                            outline_button("logs-refresh")
+                                .icon(IconName::RefreshCw)
+                                .label("刷新")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_recent_logs(cx);
+                                })),
+                        )
+                        .child(
+                            outline_button("logs-copy-all")
+                                .icon(IconName::Copy)
+                                .label("复制全部")
+                                .disabled(visible_count == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_with_notice(
+                                        all_logs_text.clone(),
+                                        "已复制当前显示的日志到剪贴板",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            outline_button("logs-clear")
+                                .icon(IconName::Delete)
+                                .label("清空日志")
+                                .danger()
+                                .tooltip("同时清空当前预览与本地全部历史日志文件")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_logs(cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(if line_count == 0 {
+            div()
+                .flex()
+                .w_full()
+                .h(px(160.0))
+                .items_center()
+                .justify_center()
+                .text_size(font_size::BODY)
+                .text_color(cx.theme().muted_foreground)
+                .child("暂无日志记录")
+                .into_any_element()
+        } else {
+            let line_els: Vec<AnyElement> = visible
+                .iter()
+                .map(|entry| {
+                    let colors = match entry.level {
+                        LogLevel::Error => tokens.badge_danger,
+                        LogLevel::Warn => tokens.badge_warning,
+                        LogLevel::Info => tokens.badge_vip,
+                        LogLevel::Debug => tokens.badge_neutral,
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .w_full()
+                        .gap(spacing::M)
+                        .py(px(4.0))
+                        .border_b_1()
+                        .border_color(tokens.border_subtle)
+                        .child(
+                            div()
+                                .w(px(92.0))
+                                .flex_shrink_0()
+                                .pt(px(2.0))
+                                .font_family(mono_family.clone())
+                                .text_size(font_size::MICRO)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(entry.time.clone()),
+                        )
+                        .child(div().w(px(64.0)).flex_shrink_0().child(semantic_badge(
+                            entry.level.label(),
+                            colors,
+                            false,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono_family.clone())
+                                .text_size(font_size::MONO)
+                                .text_color(cx.theme().foreground)
+                                .child(entry.message.clone()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .id("settings-logs-scroll")
+                .flex()
+                .flex_col()
+                .w_full()
+                .h(px(440.0))
+                .px(spacing::M)
+                .pt(spacing::S)
+                .pb(spacing::L)
+                .bg(cx.theme().muted)
+                .track_scroll(&shell.logs_scroll)
+                .overflow_y_scroll()
+                .children(line_els)
+                .into_any_element()
+        });
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::XL)
+        .child(render_section_header(
+            "运行日志",
+            "每秒自动同步最新运行日志（本地时间），管理本地日志文件与输出级别，所有日志均已脱敏。",
+            cx,
+        ))
+        .child(config_group)
+        .child(viewer_card)
+        .into_any_element()
+}
+
 fn render_about_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
     let tokens = PanDeskTokens::from_app(cx);
     let config_path_label = shell.config_path.display().to_string();
@@ -1208,6 +1613,14 @@ pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
         )
         .child(render_nav_group_label("常规", cx))
         .child(render_nav_item(
+            "settings-nav-general",
+            IconName::Settings,
+            "通用",
+            SettingsSection::General,
+            active,
+            cx,
+        ))
+        .child(render_nav_item(
             "settings-nav-appearance",
             IconName::Palette,
             "外观",
@@ -1242,6 +1655,14 @@ pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
         ))
         .child(render_nav_group_label("系统", cx))
         .child(render_nav_item(
+            "settings-nav-logs",
+            IconName::SquareTerminal,
+            "日志",
+            SettingsSection::Logs,
+            active,
+            cx,
+        ))
+        .child(render_nav_item(
             "settings-nav-about",
             IconName::Info,
             "关于",
@@ -1251,10 +1672,12 @@ pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
         ));
 
     let content = match active {
+        SettingsSection::General => render_general_section(shell, cx),
         SettingsSection::Appearance => render_appearance_section(shell, cx),
         SettingsSection::Transfer => render_transfer_section(shell, cx),
         SettingsSection::Storage => render_storage_section(shell, cx),
         SettingsSection::Security => render_security_section(shell, cx),
+        SettingsSection::Logs => render_logs_section(shell, cx),
         SettingsSection::About => render_about_section(shell, cx),
     };
 
@@ -1275,7 +1698,11 @@ pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
                         .flex()
                         .flex_col()
                         .w_full()
-                        .max_w(layout::SETTINGS_CONTENT_MAX_WIDTH)
+                        .max_w(if active == SettingsSection::Logs {
+                            layout::SETTINGS_LOGS_MAX_WIDTH
+                        } else {
+                            layout::SETTINGS_CONTENT_MAX_WIDTH
+                        })
                         .px(px(36.0))
                         .py(px(28.0))
                         .child(content),

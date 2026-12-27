@@ -5,6 +5,7 @@
 # 运行期本地缓存、索引、配置与敏感账号凭据（严禁提交）
 cache/
 index/
+logs/
 accounts.json
 transfers.json
 uploads.json

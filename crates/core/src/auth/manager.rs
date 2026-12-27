@@ -33,20 +33,29 @@ use crate::baidu::WarmedPanSession;
 use crate::baidu::build_http_client;
 use crate::baidu::build_http1_client;
 use crate::baidu::calculate_folder_subtree_stats;
+use crate::baidu::cancel_shares;
 use crate::baidu::collect_folder_files;
 use crate::baidu::create_folder;
+use crate::baidu::create_share;
 use crate::baidu::delete_entries;
 use crate::baidu::detect_image_format;
 use crate::baidu::fetch_file_list;
 use crate::baidu::fetch_file_preview_with_tracker;
+use crate::baidu::fetch_growth_info;
 use crate::baidu::fetch_locate_download_urls;
 use crate::baidu::fetch_quota;
 use crate::baidu::fetch_user_profile;
 use crate::baidu::is_text_previewable;
 use crate::baidu::is_zip_previewable;
+use crate::baidu::list_share_records;
+use crate::baidu::list_share_subdir;
 use crate::baidu::move_or_copy_entries;
 use crate::baidu::parse_image_dimensions;
+use crate::baidu::perform_daily_checkin;
 use crate::baidu::rename_entry;
+use crate::baidu::resolve_share_link;
+use crate::baidu::run_daily_question_task;
+use crate::baidu::save_share_files;
 use crate::baidu::search_files;
 use crate::baidu::should_sniff_legacy_doc;
 use crate::baidu::warmup_pan_session;
@@ -57,8 +66,18 @@ use crate::error::CoreError;
 use crate::model::AccountHealth;
 use crate::model::AccountId;
 use crate::model::AccountSummary;
+use crate::model::CheckinOutcome;
+use crate::model::CreatedShare;
+use crate::model::DailyQuestionOutcome;
+use crate::model::DailyTasksSummary;
 use crate::model::FileEntry;
+use crate::model::FsId;
 use crate::model::RemotePath;
+use crate::model::ResolvedShare;
+use crate::model::SaveShareOutcome;
+use crate::model::ShareExpiry;
+use crate::model::ShareListPage;
+use crate::model::SharedFileEntry;
 use crate::model::SortField;
 use crate::model::SortOrder;
 use crate::secret::SecretString;
@@ -1223,6 +1242,244 @@ impl AuthService {
             .await;
         }
         first
+    }
+
+    /// 拉取当前活跃账号「我的分享」分页列表（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效、风控或网络错误时返回对应 `CoreError`。
+    pub async fn list_active_shares(&self, page: u32) -> Result<ShareListPage, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = list_share_records(&client, &self.endpoints, &creds, Some(&warm), page).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return list_share_records(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                page,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 使用当前活跃账号为指定网盘路径创建分享链接（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 无活跃账号、参数非法、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn create_active_share(
+        &self,
+        paths: &[RemotePath],
+        period: ShareExpiry,
+        extract_code: Option<&str>,
+    ) -> Result<CreatedShare, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = create_share(
+            &client,
+            &self.endpoints,
+            &creds,
+            Some(&warm),
+            paths,
+            period,
+            extract_code,
+        )
+        .await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return create_share(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                paths,
+                period,
+                extract_code,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 批量取消当前活跃账号已创建的分享记录（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 无活跃账号、ID 列表为空、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn cancel_active_shares(&self, share_ids: &[u64]) -> Result<(), CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = cancel_shares(&client, &self.endpoints, &creds, Some(&warm), share_ids).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return cancel_shares(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                share_ids,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 解析外部百度网盘分享链接并拉取根目录条目。
+    ///
+    /// # Errors
+    /// 无活跃账号、链接非法、需要提取码、提取码错误或网络错误时返回对应 `CoreError`。
+    pub async fn resolve_active_share(
+        &self,
+        share_input: &str,
+        extract_code: Option<&str>,
+    ) -> Result<ResolvedShare, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let fallback_bdstoken = warm
+            .bdstoken
+            .as_ref()
+            .or(creds.bdstoken.as_ref())
+            .map(|s| s.expose_secret().to_owned())
+            .unwrap_or_default();
+        resolve_share_link(
+            &client,
+            &self.endpoints,
+            &creds,
+            Some(&warm),
+            &fallback_bdstoken,
+            share_input,
+            extract_code,
+        )
+        .await
+    }
+
+    /// 列出已解析分享内指定子目录的条目。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn list_active_share_subdir(
+        &self,
+        resolved: &ResolvedShare,
+        dir: &str,
+    ) -> Result<Vec<SharedFileEntry>, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        list_share_subdir(&client, &self.endpoints, &creds, Some(&warm), resolved, dir).await
+    }
+
+    /// 将已解析分享中的指定文件转存至当前活跃账号目标目录。
+    ///
+    /// # Errors
+    /// 无活跃账号、空间不足、同名冲突、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn save_active_share(
+        &self,
+        resolved: &ResolvedShare,
+        fs_ids: &[FsId],
+        target_dir: &RemotePath,
+    ) -> Result<SaveShareOutcome, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = save_share_files(
+            &client,
+            &self.endpoints,
+            &creds,
+            Some(&warm),
+            resolved,
+            fs_ids,
+            target_dir,
+        )
+        .await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return save_share_files(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                resolved,
+                fs_ids,
+                target_dir,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 执行当前活跃账号的每日签到（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn checkin_active_account(&self) -> Result<CheckinOutcome, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = perform_daily_checkin(&client, &self.endpoints, &creds, Some(&warm)).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return perform_daily_checkin(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 执行当前活跃账号的每日答题成长任务（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn run_active_daily_question(&self) -> Result<DailyQuestionOutcome, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = run_daily_question_task(&client, &self.endpoints, &creds, Some(&warm)).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return run_daily_question_task(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 顺序执行每日签到与可选的每日答题成长任务。
+    ///
+    /// # Errors
+    /// 无活跃账号、签到接口会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn run_active_daily_tasks(
+        &self,
+        include_question: bool,
+    ) -> Result<DailyTasksSummary, CoreError> {
+        let checkin = self.checkin_active_account().await?;
+        let mut growth = checkin.growth.clone();
+        let question = if include_question {
+            let outcome = self.run_active_daily_question().await.ok();
+            if outcome.is_some()
+                && let (Ok(client), Ok((_, creds, warm))) = (
+                    self.http_client(),
+                    self.ensure_active_pan_web_session(false).await,
+                )
+                && let Ok(fresh) =
+                    fetch_growth_info(&client, &self.endpoints, &creds, Some(&warm)).await
+            {
+                growth = Some(fresh);
+            }
+            outcome
+        } else {
+            None
+        };
+        Ok(DailyTasksSummary {
+            checkin,
+            question,
+            growth,
+        })
     }
 
     async fn upsert_and_persist(

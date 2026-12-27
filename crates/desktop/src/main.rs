@@ -4,6 +4,7 @@ mod actions;
 mod assets;
 mod backend;
 mod image_decode;
+mod logging;
 mod theme;
 mod ui;
 
@@ -28,11 +29,16 @@ use pandesk_core::FileCredentialStore;
 use pandesk_core::FolderIndexStore;
 use pandesk_core::PreviewDiskCache;
 use pandesk_core::UploadManager;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::reload;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::actions::register_keybindings;
 use crate::assets::PanDeskAssets;
 use crate::backend::BackendRuntime;
+use crate::logging::LogStore;
+use crate::logging::PanDeskLogWriter;
+use crate::logging::build_env_filter;
 use crate::theme::apply_theme_preference;
 use crate::theme::install_themes;
 use crate::theme::layout;
@@ -148,29 +154,57 @@ fn resolve_default_download_dir() -> PathBuf {
     PathBuf::from("downloads")
 }
 
-fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "info,pandesk_desktop=debug,pandesk_core=debug,reqwest=warn,hyper_util=warn,h2=warn",
-        )
-    });
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+fn resolve_default_log_dir() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        let app_log_dir = exe_dir.join("logs");
+        if dir_is_writable(&app_log_dir) {
+            return app_log_dir;
+        }
+    }
+    if let Some(dirs) = ProjectDirs::from("com", "pandesk", "PanDesk") {
+        dirs.data_local_dir().join("logs")
+    } else {
+        PathBuf::from("logs")
+    }
+}
+
+fn init_logging(config: &AppConfig) -> Arc<LogStore> {
+    let log_dir = resolve_default_log_dir();
+    let store = LogStore::new(log_dir, config.logging.enabled);
+    let (filter_layer, handle) = reload::Layer::new(build_env_filter(config.logging.level));
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
         .with_target(false)
+        .with_writer(PanDeskLogWriter::new(Arc::clone(&store)));
+    let _ = tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(fmt_layer)
         .try_init();
+    store.attach_reload(handle);
+    store
 }
 
 fn main() {
-    init_logging();
-
     let config_path = resolve_config_path();
-    let config = match AppConfig::load_from_path(&config_path) {
+    let config_load_result = AppConfig::load_from_path(&config_path);
+    let config = match config_load_result {
         Ok(cfg) => cfg,
-        Err(err) => {
+        Err(ref err) => {
+            let fallback = AppConfig::default();
+            let _ = init_logging(&fallback);
             tracing::warn!("加载配置失败，回退默认配置：{err}");
-            AppConfig::default()
+            fallback
         }
     };
+    let log_store = init_logging(&config);
+    tracing::info!(
+        log_dir = %log_store.log_dir().display(),
+        file_enabled = config.logging.enabled,
+        level = config.logging.level.label(),
+        "PanDesk 启动日志系统已就绪"
+    );
     let initial_theme = config.theme;
     let enable_mica = config.enable_mica;
 
@@ -248,6 +282,7 @@ fn main() {
             let cache_dir_for_window = cache_dir.clone();
             let index_dir_for_window = index_dir.clone();
             let default_download_dir_for_window = default_download_dir.clone();
+            let log_store_for_window = Arc::clone(&log_store);
             let backend_for_window = backend_client.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 apply_theme_preference(initial_theme, Some(window), cx);
@@ -261,6 +296,7 @@ fn main() {
                             index_dir: index_dir_for_window,
                             default_download_dir: default_download_dir_for_window,
                         },
+                        log_store_for_window,
                         backend_for_window,
                         window,
                         cx,

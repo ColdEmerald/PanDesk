@@ -29,8 +29,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::px;
 use gpui_kit::uniform_list;
 use pandesk_core::NavSection;
+use pandesk_core::ShareExpiry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
+use pandesk_core::format_share_copy_text;
 
 use crate::theme::FileVisualKind;
 use crate::theme::PanDeskTokens;
@@ -329,6 +331,8 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
     let command_bar: Option<AnyElement> = if can_mkdir || selected_count > 0 {
         let multi_bar: Option<AnyElement> = if selected_count > 1 {
             let dl_batch = selected_entries.clone();
+            let share_batch_paths: Vec<_> =
+                selected_entries.iter().map(|e| e.path.clone()).collect();
             let cut_batch = selected_entries.clone();
             let copy_batch = selected_entries.clone();
             let del_batch = selected_entries.clone();
@@ -376,6 +380,15 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                             })),
                     )
                     .child(
+                        outline_button("files-toolbar-batch-share")
+                            .icon(IconName::ExternalLink)
+                            .label("分享")
+                            .tooltip("为所选项目创建分享链接")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_create_share_bar(share_batch_paths.clone(), cx);
+                            })),
+                    )
+                    .child(
                         outline_button("files-toolbar-batch-copy")
                             .label("复制")
                             .tooltip("复制所选项目 (Ctrl+C)")
@@ -398,6 +411,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
             selected_entries.first().cloned().map(|entry| {
                 let dl_entry = entry.clone();
                 let dl_pick_entry = entry.clone();
+                let share_path = entry.path.clone();
                 let rename_entry = entry.clone();
                 let move_entry = entry.clone();
                 let copy_entry = entry.clone();
@@ -449,6 +463,15 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                             .tooltip("原地重命名 (F2)")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_inline_rename(rename_entry.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        outline_button("files-toolbar-share")
+                            .icon(IconName::ExternalLink)
+                            .label("分享")
+                            .tooltip("创建百度网盘分享链接")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_create_share_bar(vec![share_path.clone()], cx);
                             })),
                     )
                     .child(
@@ -597,6 +620,136 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
     };
 
     let action_banner = render_file_action_banner(shell, cx);
+    let create_share_banner: Option<AnyElement> =
+        shell.creating_share_paths.as_ref().map(|paths| {
+            let count = paths.len();
+            let busy = shell.create_share_submitting;
+            let current_period = shell.create_share_period;
+            let period_chips = ShareExpiry::all().into_iter().map(|period| {
+                let active = period == current_period;
+                Button::new(format!("create-share-period-{}", period.as_period()))
+                    .label(period.label())
+                    .when(active, Button::primary)
+                    .when(!active, Button::ghost)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.create_share_period = period;
+                        cx.notify();
+                    }))
+            });
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .w_full()
+                .items_center()
+                .gap(spacing::S)
+                .mb(spacing::S)
+                .px(spacing::M)
+                .py(spacing::S)
+                .rounded(radius::M)
+                .bg(tokens.card_bg)
+                .border_1()
+                .border_color(cx.theme().primary)
+                .child(
+                    div()
+                        .text_size(font_size::MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(format!("分享 {count} 项")),
+                )
+                .children(period_chips)
+                .child(
+                    div()
+                        .w(px(190.0))
+                        .child(Input::new(&shell.create_share_code_input)),
+                )
+                .child(
+                    Button::new("create-share-submit")
+                        .primary()
+                        .label(if busy { "生成中…" } else { "生成链接" })
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_create_share(cx);
+                        })),
+                )
+                .child(
+                    outline_button("create-share-cancel")
+                        .label("取消")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_create_share_bar(cx);
+                        })),
+                )
+                .into_any_element()
+        });
+    let include_share_title = shell.snapshot.config.share.include_title_header;
+    let created_share_banner: Option<AnyElement> =
+        shell.last_created_share.as_ref().map(|created| {
+            let copy_text = format_share_copy_text(
+                &created.title,
+                &created.link,
+                Some(&created.extract_code),
+                include_share_title,
+            );
+            let summary = format!(
+                "已创建分享（{}）：{}  提取码：{}",
+                created.period.label(),
+                created.link,
+                created.extract_code
+            );
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(spacing::S)
+                .mb(spacing::S)
+                .px(spacing::M)
+                .py(spacing::S)
+                .rounded(radius::M)
+                .bg(tokens.row_selected_bg)
+                .border_1()
+                .border_color(cx.theme().primary)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(font_size::MICRO)
+                        .text_color(cx.theme().foreground)
+                        .child(summary),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(spacing::XS)
+                        .child(
+                            Button::new("created-share-copy")
+                                .primary()
+                                .icon(IconName::Copy)
+                                .label("复制链接")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_with_notice(
+                                        copy_text.clone(),
+                                        "已复制分享链接与提取码",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            outline_button("created-share-dismiss")
+                                .label("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_created_share_banner(cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        });
 
     let body: AnyElement = if !has_account {
         empty_state(
@@ -1109,6 +1262,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                     let s_open = menu_shell.clone();
                                     let s_dl = menu_shell.clone();
                                     let s_dl_to = menu_shell.clone();
+                                    let s_share = menu_shell.clone();
                                     let s_rename = menu_shell.clone();
                                     let s_cut = menu_shell.clone();
                                     let s_copy = menu_shell.clone();
@@ -1117,6 +1271,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                     let e_open = single.clone();
                                     let e_dl = single.clone();
                                     let e_dl_to = single.clone();
+                                    let e_share_path = single.path.clone();
                                     let e_rename = single.clone();
                                     let e_cut = single.clone();
                                     let e_copy = single.clone();
@@ -1167,6 +1322,16 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                                 });
                                             },
                                         ))
+                                        .item(
+                                            PopupMenuItem::new("创建分享")
+                                                .icon(IconName::ExternalLink)
+                                                .on_click(move |_, _, cx| {
+                                                    let path = e_share_path.clone();
+                                                    s_share.update(cx, |this, cx| {
+                                                        this.open_create_share_bar(vec![path], cx);
+                                                    });
+                                                }),
+                                        )
                                         .separator()
                                         .item(PopupMenuItem::new("重命名 (F2)").on_click(
                                             move |_, window, cx| {
@@ -1327,6 +1492,8 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
         .overflow_hidden()
         .child(header_nav_bar)
         .when_some(command_bar, |this, bar| this.child(bar))
+        .when_some(create_share_banner, |this, banner| this.child(banner))
+        .when_some(created_share_banner, |this, banner| this.child(banner))
         .when_some(action_banner, |this, banner| this.child(banner))
         .child(body)
         .into_any_element()

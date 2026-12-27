@@ -500,6 +500,175 @@ pub fn render_accounts_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
                 ),
         );
 
+    let has_active_account = shell.snapshot.accounts.iter().any(|acc| acc.is_active);
+    let checkin_card: Option<AnyElement> = if has_active_account {
+        let auto_on = shell.snapshot.config.checkin.auto_checkin_on_startup;
+        let checkin_busy = shell.checkin_running;
+        let question_busy = shell.daily_question_running;
+        let (status_text, status_colors, status_dot) = if checkin_busy {
+            ("签到中…", tokens.badge_vip, true)
+        } else if let Some(summary) = shell.last_checkin_summary.as_ref() {
+            if summary.checkin.signed_in {
+                ("今日已签到", tokens.badge_success, true)
+            } else {
+                ("待完成", tokens.badge_warning, false)
+            }
+        } else {
+            ("未签到", tokens.badge_neutral, false)
+        };
+        let (question_badge_text, question_badge_colors, question_badge_dot) = if question_busy {
+            ("答题中…".to_owned(), tokens.badge_vip, true)
+        } else if let Some(q) = shell.last_question_outcome.as_ref() {
+            if q.succeeded {
+                match q.gained_score {
+                    Some(s) if s > 0 => (format!("答题 +{s} 成长值"), tokens.badge_success, true),
+                    _ => ("每日答题已完成".to_owned(), tokens.badge_success, true),
+                }
+            } else {
+                ("答题未完成".to_owned(), tokens.badge_warning, false)
+            }
+        } else {
+            ("未答题".to_owned(), tokens.badge_neutral, false)
+        };
+        let growth_text = shell
+            .last_checkin_summary
+            .as_ref()
+            .and_then(|s| s.growth.as_ref())
+            .and_then(|g| match (g.current_level, g.current_value) {
+                (Some(lv), Some(val)) => Some(format!("Lv.{lv} · 成长值 {val}")),
+                (None, Some(val)) => Some(format!("成长值 {val}")),
+                (Some(lv), None) => Some(format!("Lv.{lv}")),
+                (None, None) => None,
+            });
+        let mut detail_text = match (
+            shell.last_checkin_summary.as_ref(),
+            shell.last_question_outcome.as_ref(),
+        ) {
+            (Some(s), Some(q)) => format!("{} · {}", s.checkin.message, q.message),
+            (Some(s), None) => s.checkin.message.clone(),
+            (None, Some(q)) => q.message.clone(),
+            (None, None) => {
+                "支持每天打开 PanDesk 自动签到，也可手动完成每日答题成长任务。".to_owned()
+            }
+        };
+        if let Some(level_msg) = shell
+            .last_checkin_summary
+            .as_ref()
+            .and_then(|s| s.growth.as_ref())
+            .and_then(|g| g.level_msg.as_deref())
+            .filter(|msg| !msg.trim().is_empty())
+        {
+            detail_text.push_str(" · ");
+            detail_text.push_str(level_msg);
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(spacing::M)
+                .p(spacing::L)
+                .rounded(radius::L)
+                .bg(tokens.card_bg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(spacing::M)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(spacing::S)
+                                        .child(
+                                            div()
+                                                .text_size(font_size::SUBHEAD)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child("每日签到与成长任务"),
+                                        )
+                                        .child(semantic_badge(
+                                            status_text,
+                                            status_colors,
+                                            status_dot,
+                                        ))
+                                        .child(semantic_badge(
+                                            &question_badge_text,
+                                            question_badge_colors,
+                                            question_badge_dot,
+                                        ))
+                                        .when_some(growth_text, |el, text| {
+                                            el.child(semantic_badge(&text, tokens.badge_vip, false))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(font_size::MICRO)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(detail_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(spacing::XS)
+                                .child(
+                                    Button::new("acc-daily-checkin-btn")
+                                        .primary()
+                                        .label(if checkin_busy {
+                                            "签到中…"
+                                        } else {
+                                            "立即签到"
+                                        })
+                                        .disabled(checkin_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_daily_checkin(cx);
+                                        })),
+                                )
+                                .child(
+                                    outline_button("acc-daily-question-btn")
+                                        .label(if question_busy {
+                                            "答题中…"
+                                        } else {
+                                            "每日答题"
+                                        })
+                                        .disabled(question_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_daily_question(cx);
+                                        })),
+                                )
+                                .child(
+                                    outline_button("acc-auto-checkin-toggle")
+                                        .label(if auto_on {
+                                            "自动签到：开"
+                                        } else {
+                                            "自动签到：关"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_auto_checkin(!auto_on, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
     div()
         .id("accounts-scroll")
         .flex()
@@ -526,6 +695,7 @@ pub fn render_accounts_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
                     cx,
                 ))
                 .child(accounts_section)
+                .when_some(checkin_card, |this, card| this.child(card))
                 .child(
                     div()
                         .flex()
