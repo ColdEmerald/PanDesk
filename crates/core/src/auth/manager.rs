@@ -43,10 +43,12 @@ use crate::baidu::build_http1_client;
 use crate::baidu::cancel_cloud_dl_task;
 use crate::baidu::cancel_shares;
 use crate::baidu::clear_cloud_dl_tasks;
+use crate::baidu::clear_recycle_bin;
 use crate::baidu::create_folder;
 use crate::baidu::create_share;
 use crate::baidu::delete_cloud_dl_task;
 use crate::baidu::delete_entries;
+use crate::baidu::delete_recycle_entries;
 use crate::baidu::detect_image_format;
 use crate::baidu::fetch_file_list;
 use crate::baidu::fetch_file_preview_with_tracker;
@@ -58,6 +60,7 @@ use crate::baidu::fetch_user_profile;
 use crate::baidu::is_text_previewable;
 use crate::baidu::is_zip_previewable;
 use crate::baidu::list_cloud_dl_tasks;
+use crate::baidu::list_recycle_entries;
 use crate::baidu::list_share_records;
 use crate::baidu::list_share_subdir;
 use crate::baidu::move_or_copy_entries;
@@ -65,6 +68,7 @@ use crate::baidu::parse_image_dimensions;
 use crate::baidu::perform_daily_checkin;
 use crate::baidu::rename_entry;
 use crate::baidu::resolve_share_link;
+use crate::baidu::restore_recycle_entries;
 use crate::baidu::run_daily_question_task;
 use crate::baidu::save_share_files;
 use crate::baidu::search_files;
@@ -86,6 +90,7 @@ use crate::model::DailyQuestionOutcome;
 use crate::model::DailyTasksSummary;
 use crate::model::FileEntry;
 use crate::model::FsId;
+use crate::model::RecycleListPage;
 use crate::model::RemotePath;
 use crate::model::ResolvedShare;
 use crate::model::SaveShareOutcome;
@@ -1987,6 +1992,90 @@ impl AuthService {
     pub async fn refresh_active_web_session(&self) -> Result<(), CoreError> {
         let _ = self.ensure_active_pan_web_session(true).await?;
         Ok(())
+    }
+
+    /// 拉取当前活跃账号回收站指定页的条目列表。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn list_active_recycle_bin(&self, page: u32) -> Result<RecycleListPage, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = list_recycle_entries(&client, &self.endpoints, &creds, Some(&warm), page).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return list_recycle_entries(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                page,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 还原当前活跃账号回收站中的指定条目至原网盘路径。
+    ///
+    /// # Errors
+    /// 无活跃账号、列表为空、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn restore_active_recycle_entries(&self, fs_ids: &[FsId]) -> Result<(), CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first =
+            restore_recycle_entries(&client, &self.endpoints, &creds, Some(&warm), fs_ids).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return restore_recycle_entries(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                fs_ids,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 从当前活跃账号回收站彻底删除指定条目（不可恢复）。
+    ///
+    /// # Errors
+    /// 无活跃账号、列表为空、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn delete_active_recycle_entries(&self, fs_ids: &[FsId]) -> Result<(), CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first =
+            delete_recycle_entries(&client, &self.endpoints, &creds, Some(&warm), fs_ids).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return delete_recycle_entries(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                fs_ids,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 清空当前活跃账号整个回收站（不可恢复）。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn clear_active_recycle_bin(&self) -> Result<(), CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = clear_recycle_bin(&client, &self.endpoints, &creds, Some(&warm)).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return clear_recycle_bin(&client, &self.endpoints, &fresh_creds, Some(&fresh_warm))
+                .await;
+        }
+        first
     }
 
     async fn upsert_and_persist(

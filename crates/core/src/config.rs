@@ -281,6 +281,8 @@ pub struct AppConfig {
     pub enable_mica: bool,
     /// 点击窗口关闭按钮时是否最小化至系统托盘继续后台运行。
     pub close_to_tray: bool,
+    /// 开机自启时是否默认以最小化方式静默驻留系统托盘。
+    pub start_minimized: bool,
     /// 下载配置。
     pub download: DownloadConfig,
     /// 上传配置。
@@ -308,6 +310,7 @@ impl Default for AppConfig {
             theme: ThemePreference::default(),
             enable_mica: true,
             close_to_tray: true,
+            start_minimized: false,
             download: DownloadConfig::default(),
             upload: UploadConfig::default(),
             encryption: EncryptionConfig::default(),

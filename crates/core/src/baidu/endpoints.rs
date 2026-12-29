@@ -94,6 +94,14 @@ pub struct BaiduEndpoints {
     pub daily_question: String,
     /// 每日答题提交接口。
     pub answer_question: String,
+    /// 回收站文件列表接口。
+    pub recycle_list: String,
+    /// 回收站文件还原接口。
+    pub recycle_restore: String,
+    /// 回收站彻底删除接口。
+    pub recycle_delete: String,
+    /// 清空回收站接口。
+    pub recycle_clear: String,
 }
 
 impl Default for BaiduEndpoints {
@@ -128,6 +136,10 @@ impl Default for BaiduEndpoints {
             membership_growth: "https://pan.baidu.com/rest/2.0/membership/user".to_owned(),
             daily_question: "https://pan.baidu.com/act/v2/membergrowv2/getdailyquestion".to_owned(),
             answer_question: "https://pan.baidu.com/act/v2/membergrowv2/answerquestion".to_owned(),
+            recycle_list: "https://pan.baidu.com/api/recycle/list".to_owned(),
+            recycle_restore: "https://pan.baidu.com/api/recycle/restore".to_owned(),
+            recycle_delete: "https://pan.baidu.com/api/recycle/delete".to_owned(),
+            recycle_clear: "https://pan.baidu.com/api/recycle/clear".to_owned(),
         }
     }
 }
@@ -167,6 +179,10 @@ impl BaiduEndpoints {
             membership_growth: format!("{base}/rest/2.0/membership/user"),
             daily_question: format!("{base}/act/v2/membergrowv2/getdailyquestion"),
             answer_question: format!("{base}/act/v2/membergrowv2/answerquestion"),
+            recycle_list: format!("{base}/api/recycle/list"),
+            recycle_restore: format!("{base}/api/recycle/restore"),
+            recycle_delete: format!("{base}/api/recycle/delete"),
+            recycle_clear: format!("{base}/api/recycle/clear"),
         }
     }
 }

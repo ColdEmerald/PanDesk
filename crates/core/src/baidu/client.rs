@@ -44,6 +44,28 @@ pub fn build_sensitive_cookie_header(cookie: &str) -> Result<HeaderValue, CoreEr
     Ok(header)
 }
 
+/// 校验用户输入的自定义网络代理地址格式（支持 `http://` 与 `https://`）。
+///
+/// # Errors
+/// 协议头不支持或 URL 格式非法时返回 `CoreError::InvalidInput`。
+pub fn validate_proxy_url(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "请输入代理地址（例如 http://127.0.0.1:7890）".to_owned(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(CoreError::InvalidInput(
+            "代理地址需以 http:// 或 https:// 开头（如 http://127.0.0.1:7890）".to_owned(),
+        ));
+    }
+    Proxy::all(trimmed)
+        .map_err(|_| CoreError::InvalidInput("代理地址格式无效，请检查主机与端口号".to_owned()))?;
+    Ok(trimmed.to_owned())
+}
+
 /// 构造隔离的 `reqwest::Client`（禁用共享 `CookieJar`、禁止自动重定向、强制 `rustls-tls`）。
 ///
 /// # Errors

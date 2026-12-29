@@ -4,6 +4,7 @@
 
 mod actions;
 mod assets;
+mod autostart;
 mod backend;
 mod image_decode;
 mod logging;
@@ -254,6 +255,7 @@ fn main() {
     );
     let initial_theme = config.theme;
     let enable_mica = config.enable_mica;
+    let start_minimized = autostart::has_minimized_cli_flag();
     let close_to_tray_flag = Arc::new(AtomicBool::new(config.close_to_tray));
     let force_quit_flag = Arc::new(AtomicBool::new(false));
 
@@ -401,6 +403,10 @@ fn main() {
                 });
                 let focus_handle = shell.read(cx).focus_handle.clone();
                 window.focus(&focus_handle, cx);
+                if start_minimized && tray_available {
+                    tracing::info!("检测到 --minimized 参数，主窗口已静默最小化至系统托盘");
+                    window.minimize_window();
+                }
                 shell
             });
 

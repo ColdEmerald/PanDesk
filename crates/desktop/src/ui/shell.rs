@@ -83,6 +83,7 @@ use pandesk_core::PreviewCacheStats;
 use pandesk_core::PreviewFit;
 use pandesk_core::PreviewMode;
 use pandesk_core::QrPollState;
+use pandesk_core::RecycleEntry;
 use pandesk_core::RemotePath;
 use pandesk_core::SecretString;
 use pandesk_core::SelectionState;
@@ -103,6 +104,7 @@ use pandesk_core::parse_exclude_patterns;
 use pandesk_core::parse_share_link;
 use pandesk_core::rename_stem_byte_len;
 use pandesk_core::validate_entry_name;
+use pandesk_core::validate_proxy_url;
 
 use crate::actions::CopySelectedFile;
 use crate::actions::CreateNewFolder;
@@ -161,6 +163,7 @@ use crate::ui::pages::backup::render_backup_page;
 use crate::ui::pages::cloud_dl::CloudDlFilter;
 use crate::ui::pages::cloud_dl::render_cloud_dl_page;
 use crate::ui::pages::files::render_files_page;
+use crate::ui::pages::recycle::render_recycle_page;
 use crate::ui::pages::settings::SettingsSection;
 use crate::ui::pages::settings::render_settings_page;
 use crate::ui::pages::shares::ShareTab;
@@ -337,6 +340,30 @@ pub struct PanDeskShell {
     pub vault_error: Option<String>,
     /// 最近一次本地加 / 解密成功结果（文案 + 输出路径，支持页内展示与定位目录）。
     pub vault_last_result: Option<(String, PathBuf)>,
+    /// 回收站当前页条目列表。
+    pub recycle_entries: Vec<RecycleEntry>,
+    /// 回收站当前页码（从 1 开始）。
+    pub recycle_page: u32,
+    /// 回收站是否还有下一页。
+    pub recycle_has_more: bool,
+    /// 回收站列表是否正在加载。
+    pub recycle_loading: bool,
+    /// 回收站还原 / 删除 / 清空操作是否正在执行。
+    pub recycle_busy: bool,
+    /// 当前账号是否已完成至少一次回收站加载。
+    pub recycle_loaded_once: bool,
+    /// 回收站多选集合。
+    pub recycle_selected: HashSet<FsId>,
+    /// 是否正在展开「清空回收站」行内二次确认条。
+    pub recycle_confirm_clear: bool,
+    /// 回收站页行内错误提示。
+    pub recycle_error: Option<String>,
+    /// 当前是否已启用 Windows 开机自动启动（启动时探测一次，开关切换实时更新）。
+    pub autostart_enabled: bool,
+    /// 网络代理地址输入框。
+    pub proxy_url_input: Entity<InputState>,
+    /// 网络代理行内校验错误提示。
+    pub proxy_error: Option<String>,
     /// 分享页当前视图标签。
     pub share_tab: ShareTab,
     /// 分享链接输入框（多行，完整保留百度网盘分享文案）。
@@ -535,6 +562,22 @@ impl PanDeskShell {
                 .default_value(default_excludes)
         });
         let vault_passphrase_input = Self::build_vault_passphrase_input(window, cx);
+        let initial_proxy_url = snapshot.config.proxy.url.clone();
+        let proxy_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 http://127.0.0.1:7890")
+                .default_value(initial_proxy_url)
+        });
+        cx.subscribe(&proxy_url_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.proxy_error.is_some() {
+                this.proxy_error = None;
+                cx.notify();
+            } else if matches!(event, InputEvent::PressEnter { .. }) {
+                this.save_proxy_url(cx);
+            }
+        })
+        .detach();
+        let autostart_enabled = crate::autostart::is_autostart_enabled();
         cx.subscribe_in(
             &cloud_dl_url_input,
             window,
@@ -640,6 +683,18 @@ impl PanDeskShell {
             vault_progress_hint: None,
             vault_error: None,
             vault_last_result: None,
+            recycle_entries: Vec::new(),
+            recycle_page: 1,
+            recycle_has_more: false,
+            recycle_loading: false,
+            recycle_busy: false,
+            recycle_loaded_once: false,
+            recycle_selected: HashSet::new(),
+            recycle_confirm_clear: false,
+            recycle_error: None,
+            autostart_enabled,
+            proxy_url_input,
+            proxy_error: None,
             share_tab: ShareTab::default(),
             share_link_input,
             share_code_input,
@@ -880,6 +935,15 @@ impl PanDeskShell {
                     self.cloud_dl_submitting = false;
                     self.cloud_dl_error = None;
                     self.cloud_dl_poll_tick = 0;
+                    self.recycle_entries.clear();
+                    self.recycle_page = 1;
+                    self.recycle_has_more = false;
+                    self.recycle_loading = false;
+                    self.recycle_busy = false;
+                    self.recycle_loaded_once = false;
+                    self.recycle_selected.clear();
+                    self.recycle_confirm_clear = false;
+                    self.recycle_error = None;
                     self.creating_share_paths = None;
                     self.create_share_submitting = false;
                     self.last_created_share = None;
@@ -1604,6 +1668,41 @@ impl PanDeskShell {
                 self.vault_error = Some(message.clone());
                 self.notice = Some(message);
             }
+            BackendEvent::RecycleBinLoaded(page) => {
+                self.recycle_loading = false;
+                self.recycle_loaded_once = true;
+                self.recycle_page = page.page;
+                self.recycle_has_more = page.has_more;
+                self.recycle_entries = page.entries;
+                self.recycle_error = None;
+                let valid_ids: HashSet<FsId> =
+                    self.recycle_entries.iter().map(|e| e.fs_id).collect();
+                self.recycle_selected.retain(|id| valid_ids.contains(id));
+            }
+            BackendEvent::RecycleActionDone { message } => {
+                self.recycle_busy = false;
+                self.recycle_confirm_clear = false;
+                self.recycle_selected.clear();
+                self.recycle_error = None;
+                self.notice = Some(message);
+                self.load_recycle_page(self.recycle_page, cx);
+                // 还原操作可能恢复原目录文件，静默刷新当前目录。
+                if self.last_active_account_id.is_some() {
+                    let _ = self.backend.send(BackendCmd::ListDirectory {
+                        path: self.snapshot.current_path.clone(),
+                        sort_field: self.snapshot.sort_field,
+                        sort_order: self.snapshot.sort_order,
+                        silent: true,
+                    });
+                }
+            }
+            BackendEvent::RecycleFailed { message } => {
+                self.recycle_loading = false;
+                self.recycle_busy = false;
+                self.recycle_confirm_clear = false;
+                self.recycle_error = Some(message.clone());
+                self.notice = Some(message);
+            }
             BackendEvent::Error(message) => {
                 self.clearing_cache = false;
                 self.notice = Some(message);
@@ -1724,6 +1823,13 @@ impl PanDeskShell {
                 && self.last_active_account_id.is_some()
             {
                 self.refresh_cloud_dl_tasks(false, cx);
+            }
+            if section == NavSection::RecycleBin
+                && !self.recycle_loaded_once
+                && !self.recycle_loading
+                && self.last_active_account_id.is_some()
+            {
+                self.load_recycle_page(1, cx);
             }
             cx.notify();
         }
@@ -2347,6 +2453,212 @@ impl PanDeskShell {
         self.persist_config(msg, cx);
     }
 
+    /// 开关 Windows 开机自动启动（写入/移除当前用户 `Run` 注册表项）。
+    pub fn set_autostart_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let start_minimized = self.snapshot.config.start_minimized;
+        match crate::autostart::set_autostart_enabled(enabled, start_minimized) {
+            Ok(()) => {
+                self.autostart_enabled = enabled;
+                let msg = if enabled {
+                    if start_minimized {
+                        "已开启开机自动启动（静默最小化至系统托盘）"
+                    } else {
+                        "已开启 Windows 开机自动启动"
+                    }
+                } else {
+                    "已关闭 Windows 开机自动启动"
+                };
+                self.set_notice(msg, cx);
+            }
+            Err(err) => {
+                self.set_notice(err, cx);
+            }
+        }
+    }
+
+    /// 开关「开机自启时静默最小化至系统托盘」，若已启用自启则同步更新启动参数。
+    pub fn set_start_minimized(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.start_minimized = enabled;
+        if self.autostart_enabled
+            && let Err(err) = crate::autostart::set_autostart_enabled(true, enabled)
+        {
+            self.set_notice(err, cx);
+            return;
+        }
+        let msg = if enabled {
+            "已开启：开机自启时将静默最小化至系统托盘"
+        } else {
+            "已关闭：开机自启时将正常显示主窗口"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 开关自定义网络代理并持久化（重启生效）。
+    pub fn set_proxy_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            let raw = self.proxy_url_input.read(cx).value().to_string();
+            match validate_proxy_url(&raw) {
+                Ok(cleaned) => {
+                    self.snapshot.config.proxy.enabled = true;
+                    self.snapshot.config.proxy.url = cleaned;
+                    self.proxy_error = None;
+                    self.persist_config("已启用自定义网络代理（重启 PanDesk 后生效）", cx);
+                }
+                Err(err) => {
+                    self.proxy_error = Some(err.to_string());
+                    self.set_notice(err.to_string(), cx);
+                }
+            }
+        } else {
+            self.snapshot.config.proxy.enabled = false;
+            self.proxy_error = None;
+            self.persist_config("已关闭自定义网络代理（重启 PanDesk 后生效）", cx);
+        }
+    }
+
+    /// 校验并保存自定义网络代理地址。
+    pub fn save_proxy_url(&mut self, cx: &mut Context<Self>) {
+        let raw = self.proxy_url_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.snapshot.config.proxy.url.clear();
+            self.snapshot.config.proxy.enabled = false;
+            self.proxy_error = None;
+            self.persist_config("已清空并关闭自定义网络代理（重启 PanDesk 后生效）", cx);
+            return;
+        }
+        match validate_proxy_url(&raw) {
+            Ok(cleaned) => {
+                self.snapshot.config.proxy.url = cleaned;
+                self.snapshot.config.proxy.enabled = true;
+                self.proxy_error = None;
+                self.persist_config("网络代理已保存并启用（重启 PanDesk 后生效）", cx);
+            }
+            Err(err) => {
+                self.proxy_error = Some(err.to_string());
+                self.set_notice(err.to_string(), cx);
+            }
+        }
+    }
+
+    /// 加载回收站指定页列表。
+    pub fn load_recycle_page(&mut self, page: u32, cx: &mut Context<Self>) {
+        let page = page.max(1);
+        self.recycle_loading = true;
+        self.recycle_error = None;
+        if let Err(msg) = self.backend.send(BackendCmd::LoadRecycleBin { page }) {
+            self.recycle_loading = false;
+            self.recycle_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 刷新当前页回收站列表。
+    pub fn refresh_recycle_bin(&mut self, cx: &mut Context<Self>) {
+        self.recycle_confirm_clear = false;
+        self.load_recycle_page(self.recycle_page, cx);
+    }
+
+    /// 切换单个回收站条目的勾选状态。
+    pub fn toggle_recycle_selection(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
+        if !self.recycle_selected.remove(&fs_id) {
+            self.recycle_selected.insert(fs_id);
+        }
+        cx.notify();
+    }
+
+    /// 全选或取消全选当前页所有回收站条目。
+    pub fn toggle_select_all_recycle_entries(&mut self, cx: &mut Context<Self>) {
+        let total = self.recycle_entries.len();
+        if total > 0 && self.recycle_selected.len() == total {
+            self.recycle_selected.clear();
+        } else {
+            self.recycle_selected = self.recycle_entries.iter().map(|e| e.fs_id).collect();
+        }
+        cx.notify();
+    }
+
+    /// 还原单个回收站条目至原路径。
+    pub fn restore_single_recycle_entry(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
+        self.dispatch_recycle_restore(vec![fs_id], cx);
+    }
+
+    /// 批量还原已勾选的回收站条目。
+    pub fn restore_selected_recycle_entries(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<FsId> = self.recycle_selected.iter().copied().collect();
+        if !ids.is_empty() {
+            self.dispatch_recycle_restore(ids, cx);
+        }
+    }
+
+    fn dispatch_recycle_restore(&mut self, fs_ids: Vec<FsId>, cx: &mut Context<Self>) {
+        self.recycle_busy = true;
+        self.recycle_error = None;
+        self.notice = Some("正在从回收站还原所选项目…".to_owned());
+        if let Err(msg) = self
+            .backend
+            .send(BackendCmd::RestoreRecycleEntries { fs_ids })
+        {
+            self.recycle_busy = false;
+            self.recycle_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 彻底删除单个回收站条目。
+    pub fn delete_single_recycle_entry(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
+        self.dispatch_recycle_delete(vec![fs_id], cx);
+    }
+
+    /// 批量彻底删除已勾选的回收站条目。
+    pub fn delete_selected_recycle_entries(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<FsId> = self.recycle_selected.iter().copied().collect();
+        if !ids.is_empty() {
+            self.dispatch_recycle_delete(ids, cx);
+        }
+    }
+
+    fn dispatch_recycle_delete(&mut self, fs_ids: Vec<FsId>, cx: &mut Context<Self>) {
+        self.recycle_busy = true;
+        self.recycle_error = None;
+        self.notice = Some("正在彻底删除所选回收站项目…".to_owned());
+        if let Err(msg) = self
+            .backend
+            .send(BackendCmd::DeleteRecycleEntries { fs_ids })
+        {
+            self.recycle_busy = false;
+            self.recycle_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 展开清空回收站行内二次确认条。
+    pub fn request_clear_recycle_confirm(&mut self, cx: &mut Context<Self>) {
+        self.recycle_confirm_clear = true;
+        cx.notify();
+    }
+
+    /// 取消清空回收站确认条。
+    pub fn cancel_clear_recycle_confirm(&mut self, cx: &mut Context<Self>) {
+        self.recycle_confirm_clear = false;
+        cx.notify();
+    }
+
+    /// 确认执行清空整个回收站。
+    pub fn confirm_clear_recycle_bin(&mut self, cx: &mut Context<Self>) {
+        self.recycle_busy = true;
+        self.recycle_error = None;
+        self.notice = Some("正在清空百度网盘回收站…".to_owned());
+        if let Err(msg) = self.backend.send(BackendCmd::ClearRecycleBin) {
+            self.recycle_busy = false;
+            self.recycle_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        }
+        cx.notify();
+    }
+
     /// 切换复制分享链接时是否附带「通过百度网盘分享的文件：文件名」首行并持久化。
     pub fn set_share_include_title_header(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.snapshot.config.share.include_title_header = enabled;
@@ -2505,6 +2817,7 @@ impl PanDeskShell {
                 .vault_passphrase_input
                 .focus_handle(cx)
                 .is_focused(window)
+            || self.proxy_url_input.focus_handle(cx).is_focused(window)
     }
 
     fn sort_file_entries(entries: &mut [FileEntry], field: SortField, order: SortOrder) {
@@ -4933,6 +5246,7 @@ impl PanDeskShell {
             NavSection::CloudDownload => IconName::Globe,
             NavSection::Shares => IconName::Copy,
             NavSection::AutoBackup => IconName::RefreshCw,
+            NavSection::RecycleBin => IconName::Delete,
             NavSection::Accounts => IconName::CircleUser,
             NavSection::Settings => IconName::Settings,
         }
@@ -6819,6 +7133,7 @@ impl PanDeskShell {
             NavSection::CloudDownload => render_cloud_dl_page(self, cx),
             NavSection::Shares => render_shares_page(self, window, cx),
             NavSection::AutoBackup => render_backup_page(self, cx),
+            NavSection::RecycleBin => render_recycle_page(self, cx),
             NavSection::Accounts => render_accounts_page(self, cx),
             NavSection::Settings => render_settings_page(self, cx),
         }

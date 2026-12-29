@@ -34,6 +34,8 @@ pub enum NavSection {
     Shares,
     /// 自动备份。
     AutoBackup,
+    /// 回收站。
+    RecycleBin,
     /// 账号管理。
     Accounts,
     /// 系统设置。
@@ -42,12 +44,13 @@ pub enum NavSection {
 
 impl NavSection {
     /// 按导航顺序返回全部分区。
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Files,
         Self::Transfers,
         Self::CloudDownload,
         Self::Shares,
         Self::AutoBackup,
+        Self::RecycleBin,
         Self::Accounts,
         Self::Settings,
     ];
@@ -61,6 +64,7 @@ impl NavSection {
             Self::CloudDownload => "离线下载",
             Self::Shares => "分享转存",
             Self::AutoBackup => "自动备份",
+            Self::RecycleBin => "回收站",
             Self::Accounts => "账号管理",
             Self::Settings => "系统设置",
         }

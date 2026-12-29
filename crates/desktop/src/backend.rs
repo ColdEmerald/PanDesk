@@ -46,6 +46,7 @@ use pandesk_core::PreviewDiskCache;
 use pandesk_core::PreviewMode;
 use pandesk_core::QrImageBytes;
 use pandesk_core::QrPollState;
+use pandesk_core::RecycleListPage;
 use pandesk_core::RemotePath;
 use pandesk_core::ResolvedShare;
 use pandesk_core::SaveShareOutcome;
@@ -412,6 +413,23 @@ pub enum BackendCmd {
         /// 待解密本地文件夹路径。
         input_dir: PathBuf,
     },
+    /// 拉取当前活跃账号回收站指定页列表。
+    LoadRecycleBin {
+        /// 页码（从 1 开始）。
+        page: u32,
+    },
+    /// 批量还原回收站中的指定条目至原网盘路径。
+    RestoreRecycleEntries {
+        /// 待还原条目 `fs_id` 列表。
+        fs_ids: Vec<FsId>,
+    },
+    /// 从回收站彻底删除指定条目（不可恢复）。
+    DeleteRecycleEntries {
+        /// 待彻底删除条目 `fs_id` 列表。
+        fs_ids: Vec<FsId>,
+    },
+    /// 清空当前活跃账号整个回收站（不可恢复）。
+    ClearRecycleBin,
 }
 
 /// 已在后台线程池预解码完成的 UI 就绪预览数据（零 UI 线程解码阻塞）。
@@ -810,6 +828,18 @@ pub enum BackendEvent {
     },
     /// 端侧加密主密码或本地加解密操作失败。
     VaultFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
+    /// 回收站列表加载完成。
+    RecycleBinLoaded(RecycleListPage),
+    /// 回收站还原 / 彻底删除 / 清空操作完成。
+    RecycleActionDone {
+        /// 操作完成提示文案。
+        message: String,
+    },
+    /// 回收站查询或操作失败。
+    RecycleFailed {
         /// 脱敏错误消息。
         message: String,
     },
@@ -3482,6 +3512,99 @@ impl BackendRuntime {
                                                 .send(BackendEvent::VaultFailed {
                                                     message: "本地文件夹解密线程异常中断"
                                                         .to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::LoadRecycleBin { page } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.list_active_recycle_bin(page).await {
+                                        Ok(list) => {
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleBinLoaded(list))
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::RestoreRecycleEntries { fs_ids } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                let count = fs_ids.len();
+                                tokio::spawn(async move {
+                                    match svc.restore_active_recycle_entries(&fs_ids).await {
+                                        Ok(()) => {
+                                            tracing::info!(count, "回收站条目还原成功");
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleActionDone {
+                                                    message: format!(
+                                                        "已将 {count} 个项目还原至原网盘路径"
+                                                    ),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::DeleteRecycleEntries { fs_ids } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                let count = fs_ids.len();
+                                tokio::spawn(async move {
+                                    match svc.delete_active_recycle_entries(&fs_ids).await {
+                                        Ok(()) => {
+                                            tracing::info!(count, "回收站条目已彻底删除");
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleActionDone {
+                                                    message: format!("已彻底删除 {count} 个回收站项目"),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ClearRecycleBin => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.clear_active_recycle_bin().await {
+                                        Ok(()) => {
+                                            tracing::info!("已清空百度网盘回收站");
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleActionDone {
+                                                    message: "已清空回收站".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::RecycleFailed {
+                                                    message: err.to_string(),
                                                 })
                                                 .await;
                                         }

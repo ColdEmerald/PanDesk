@@ -567,22 +567,54 @@ fn render_general_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) 
     );
 
     let close_to_tray = shell.snapshot.config.close_to_tray;
+    let autostart_enabled = shell.autostart_enabled;
+    let start_minimized = shell.snapshot.config.start_minimized;
     let tray_group = setting_group(
         "窗口与系统托盘",
-        vec![setting_group_row(
-            "关闭窗口时最小化至系统托盘",
-            "开启后点击窗口关闭按钮时最小化驻留托盘以维持后台传输与自动备份；完全退出请右键托盘图标选择「退出 PanDesk」。",
-            render_switch_with_state(
-                "switch-close-to-tray",
-                close_to_tray,
-                |this, checked: &bool, _, cx| {
-                    this.set_close_to_tray(*checked, cx);
-                },
+        vec![
+            setting_group_row(
+                "关闭窗口时最小化至系统托盘",
+                "开启后点击窗口关闭按钮时最小化驻留托盘以维持后台传输与自动备份；完全退出请右键托盘图标选择「退出 PanDesk」。",
+                render_switch_with_state(
+                    "switch-close-to-tray",
+                    close_to_tray,
+                    |this, checked: &bool, _, cx| {
+                        this.set_close_to_tray(*checked, cx);
+                    },
+                    cx,
+                ),
+                false,
                 cx,
             ),
-            true,
-            cx,
-        )],
+            setting_group_row(
+                "开机自动启动",
+                "写入当前用户 Windows 启动项（无需管理员权限），登录系统后自动启动 PanDesk。",
+                render_switch_with_state(
+                    "switch-autostart",
+                    autostart_enabled,
+                    |this, checked: &bool, _, cx| {
+                        this.set_autostart_enabled(*checked, cx);
+                    },
+                    cx,
+                ),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "开机自启时静默最小化至托盘",
+                "开启后开机自启附带 --minimized 参数，直接在后台托盘驻留不打扰桌面。",
+                render_switch_with_state(
+                    "switch-start-minimized",
+                    start_minimized,
+                    |this, checked: &bool, _, cx| {
+                        this.set_start_minimized(*checked, cx);
+                    },
+                    cx,
+                ),
+                true,
+                cx,
+            ),
+        ],
         cx,
     );
 
@@ -785,6 +817,78 @@ fn render_transfer_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
         cx,
     );
 
+    let proxy_enabled = config.proxy.enabled;
+    let proxy_input_row = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::S)
+        .px(spacing::L)
+        .py(spacing::M)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::S)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&shell.proxy_url_input)),
+                )
+                .child(
+                    Button::new("proxy-save-btn")
+                        .primary()
+                        .label("保存代理")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_proxy_url(cx);
+                        })),
+                ),
+        )
+        .when_some(shell.proxy_error.as_ref(), |el, err| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(spacing::XS)
+                    .text_size(font_size::MICRO)
+                    .text_color(cx.theme().danger)
+                    .child(Icon::new(IconName::CircleAlert).size(icon_size::STANDARD))
+                    .child(err.clone()),
+            )
+        })
+        .child(
+            div()
+                .text_size(font_size::MICRO)
+                .text_color(cx.theme().muted_foreground)
+                .child("支持 HTTP / HTTPS 代理（例如 http://127.0.0.1:7890）；修改后重启 PanDesk 生效。"),
+        )
+        .into_any_element();
+
+    let proxy_group = setting_group(
+        "网络代理",
+        vec![
+            setting_group_row(
+                "启用自定义网络代理",
+                "为百度网盘 API、在线预览与分片传输统一走自定义代理服务器。",
+                render_switch_with_state(
+                    "switch-proxy-enabled",
+                    proxy_enabled,
+                    |this, checked: &bool, _, cx| {
+                        this.set_proxy_enabled(*checked, cx);
+                    },
+                    cx,
+                ),
+                false,
+                cx,
+            ),
+            proxy_input_row,
+        ],
+        cx,
+    );
+
     div()
         .flex()
         .flex_col()
@@ -792,11 +896,12 @@ fn render_transfer_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
         .gap(spacing::XL)
         .child(render_section_header(
             "下载与传输",
-            "管理默认下载目录、多线程并发上限与断点续传策略。",
+            "管理默认下载目录、多线程并发上限、断点续传策略与网络代理。",
             cx,
         ))
         .child(path_and_concurrency)
         .child(policy_group)
+        .child(proxy_group)
         .into_any_element()
 }
 
