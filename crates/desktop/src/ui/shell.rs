@@ -47,6 +47,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::Icon;
 use gpui_kit::component::IconName;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputEvent;
@@ -100,6 +101,7 @@ use pandesk_core::VipLevel;
 use pandesk_core::ZipPreviewEntry;
 use pandesk_core::default_exclude_patterns;
 use pandesk_core::fit_preview_box;
+use pandesk_core::is_video_filename;
 use pandesk_core::parse_exclude_patterns;
 use pandesk_core::parse_share_link;
 use pandesk_core::rename_stem_byte_len;
@@ -172,6 +174,80 @@ use crate::ui::pages::transfers::TransferTab;
 use crate::ui::pages::transfers::render_transfers_page;
 use crate::ui::share_browser::ShareBrowser;
 use crate::ui::share_browser::SharePreviewState;
+
+/// 「全部文件」页文件分类筛选枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileCategoryFilter {
+    /// 全部文件与文件夹。
+    #[default]
+    All,
+    /// 图片。
+    Image,
+    /// 视频。
+    Video,
+    /// 文档。
+    Document,
+    /// 音频。
+    Audio,
+    /// 压缩包。
+    Archive,
+    /// 端侧加密文件（`.pdesk`）。
+    Encrypted,
+}
+
+impl FileCategoryFilter {
+    /// 按展示顺序返回全部分类筛选选项。
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Image,
+        Self::Video,
+        Self::Document,
+        Self::Audio,
+        Self::Archive,
+        Self::Encrypted,
+    ];
+
+    /// 返回胶囊标签文案。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Image => "图片",
+            Self::Video => "视频",
+            Self::Document => "文档",
+            Self::Audio => "音频",
+            Self::Archive => "压缩包",
+            Self::Encrypted => "加密",
+        }
+    }
+
+    /// 判断给定目录条目是否命中当前分类筛选。
+    #[must_use]
+    pub fn matches(self, entry: &FileEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Encrypted => entry.is_encrypted || entry.category == FileCategory::Encrypted,
+            Self::Image => !entry.is_dir && entry.category == FileCategory::Image,
+            Self::Video => {
+                !entry.is_dir
+                    && (entry.category == FileCategory::Video || is_video_filename(&entry.name))
+            }
+            Self::Document => !entry.is_dir && entry.category == FileCategory::Document,
+            Self::Audio => !entry.is_dir && entry.category == FileCategory::Audio,
+            Self::Archive => !entry.is_dir && entry.category == FileCategory::Archive,
+        }
+    }
+}
+
+/// 「全部文件」页展示视图模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileViewMode {
+    /// 紧凑 4 列虚拟化表格列表（默认）。
+    #[default]
+    List,
+    /// 多列大图标网格卡片视图。
+    Grid,
+}
 
 /// 文件列表空白区域拖拽框选（Marquee）状态。
 #[derive(Debug, Clone)]
@@ -364,6 +440,12 @@ pub struct PanDeskShell {
     pub proxy_url_input: Entity<InputState>,
     /// 网络代理行内校验错误提示。
     pub proxy_error: Option<String>,
+    /// 「全部文件」当前分类筛选。
+    pub file_category_filter: FileCategoryFilter,
+    /// 「全部文件」当前展示视图模式（列表 / 网格）。
+    pub file_view_mode: FileViewMode,
+    /// 启动时自动探测到的外置播放器名称（避免在 `render` 中执行文件 I/O）。
+    pub detected_player_name: Option<String>,
     /// 分享页当前视图标签。
     pub share_tab: ShareTab,
     /// 分享链接输入框（多行，完整保留百度网盘分享文案）。
@@ -578,6 +660,9 @@ impl PanDeskShell {
         })
         .detach();
         let autostart_enabled = crate::autostart::is_autostart_enabled();
+        let detected_player_name =
+            crate::player::resolve_external_player(&snapshot.config.external_player_path)
+                .map(|p| p.display_name);
         cx.subscribe_in(
             &cloud_dl_url_input,
             window,
@@ -695,6 +780,9 @@ impl PanDeskShell {
             autostart_enabled,
             proxy_url_input,
             proxy_error: None,
+            file_category_filter: FileCategoryFilter::default(),
+            file_view_mode: FileViewMode::default(),
+            detected_player_name,
             share_tab: ShareTab::default(),
             share_link_input,
             share_code_input,
@@ -1703,6 +1791,16 @@ impl PanDeskShell {
                 self.recycle_error = Some(message.clone());
                 self.notice = Some(message);
             }
+            BackendEvent::VideoStreamReady {
+                stream_url,
+                player_name,
+                notice,
+            } => {
+                if player_name.is_none() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(stream_url));
+                }
+                self.notice = Some(notice);
+            }
             BackendEvent::Error(message) => {
                 self.clearing_cache = false;
                 self.notice = Some(message);
@@ -2657,6 +2755,167 @@ impl PanDeskShell {
             self.notice = Some(msg.to_owned());
         }
         cx.notify();
+    }
+
+    /// 返回按当前分类筛选后的文件索引列表（供列表与网格视图共用）。
+    #[must_use]
+    pub fn filtered_file_indices(&self) -> Vec<usize> {
+        let filter = self.file_category_filter;
+        if filter == FileCategoryFilter::All {
+            return (0..self.snapshot.files.len()).collect();
+        }
+        self.snapshot
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| filter.matches(entry).then_some(idx))
+            .collect()
+    }
+
+    /// 切换「全部文件」页文件分类筛选。
+    pub fn set_file_category_filter(&mut self, filter: FileCategoryFilter, cx: &mut Context<Self>) {
+        if self.file_category_filter != filter {
+            self.file_category_filter = filter;
+            cx.notify();
+        }
+    }
+
+    /// 切换「全部文件」页列表 / 网格视图模式。
+    pub fn set_file_view_mode(&mut self, mode: FileViewMode, cx: &mut Context<Self>) {
+        if self.file_view_mode != mode {
+            self.file_view_mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// 判断给定网盘路径是否已固定在侧边栏「常用目录」。
+    #[must_use]
+    pub fn is_path_pinned(&self, path: &str) -> bool {
+        self.snapshot.config.pinned_dirs.iter().any(|p| p == path)
+    }
+
+    /// 收藏或取消收藏指定网盘目录，并持久化至 `config.toml`。
+    pub fn toggle_pin_directory(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+        if path.is_root() {
+            self.set_notice("根目录已在「全部文件」中默认置顶，无需重复收藏", cx);
+            return;
+        }
+        let target = path.as_str().to_owned();
+        if let Some(pos) = self
+            .snapshot
+            .config
+            .pinned_dirs
+            .iter()
+            .position(|p| p == &target)
+        {
+            self.snapshot.config.pinned_dirs.remove(pos);
+            self.persist_config("已从侧边栏常用目录移除", cx);
+        } else {
+            self.snapshot.config.pinned_dirs.push(target);
+            self.persist_config("已固定到侧边栏常用目录", cx);
+        }
+    }
+
+    /// 从侧边栏快捷点击打开已收藏的网盘目录。
+    pub fn open_pinned_directory(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        if let Ok(path) = RemotePath::try_new(raw_path) {
+            self.file_category_filter = FileCategoryFilter::All;
+            self.navigate_to(NavSection::Files, cx);
+            self.open_directory(path, cx);
+        }
+    }
+
+    /// 通过内置本地回环 Range 流代理使用外置播放器串流播放云端视频（或仅复制本地流地址）。
+    pub fn stream_video_in_player(
+        &mut self,
+        entry: FileEntry,
+        copy_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.is_dir {
+            return;
+        }
+        if entry.is_encrypted {
+            self.set_notice("端侧加密视频请先下载自动解密后再播放", cx);
+            return;
+        }
+        self.notice = Some(if copy_only {
+            format!("正在为「{}」生成本地播放流地址…", entry.name)
+        } else {
+            format!("正在解析云端直链并启动外置播放器播放「{}」…", entry.name)
+        });
+        let custom_player = self.snapshot.config.external_player_path.clone();
+        if let Err(msg) = self.backend.send(BackendCmd::StreamVideoInPlayer {
+            remote_path: entry.path,
+            file_name: entry.name,
+            custom_player,
+            copy_only,
+        }) {
+            self.notice = Some(msg.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 设置全局下载限速（KB/s，`0` 表示不限速）并立即热生效。
+    pub fn set_download_speed_limit(&mut self, kbps: u64, cx: &mut Context<Self>) {
+        self.snapshot.config.download.speed_limit_kbps = kbps;
+        let _ = self.backend.send(BackendCmd::UpdateDownloadConfig(
+            self.snapshot.config.download.clone(),
+        ));
+        let msg = if kbps == 0 {
+            "已解除下载限速（立即生效）"
+        } else {
+            "下载限速已更新（立即生效）"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 设置全局上传限速（KB/s，`0` 表示不限速）并立即热生效。
+    pub fn set_upload_speed_limit(&mut self, kbps: u64, cx: &mut Context<Self>) {
+        self.snapshot.config.upload.speed_limit_kbps = kbps;
+        let _ = self.backend.send(BackendCmd::UpdateUploadConfig(
+            self.snapshot.config.upload.clone(),
+        ));
+        let msg = if kbps == 0 {
+            "已解除上传限速（立即生效）"
+        } else {
+            "上传限速已更新（立即生效）"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 弹出系统文件选择框指定自定义外置视频播放器可执行文件（如 `PotPlayerMini64.exe`）。
+    pub fn pick_external_player(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择外置视频播放器程序".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(exe_path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let raw = exe_path.display().to_string();
+                shell.snapshot.config.external_player_path = raw.clone();
+                shell.detected_player_name =
+                    crate::player::resolve_external_player(&raw).map(|p| p.display_name);
+                shell.persist_config("已更新自定义外置视频播放器路径", cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 清除自定义外置播放器路径，恢复自动探测 PotPlayer / mpv / VLC。
+    pub fn reset_external_player(&mut self, cx: &mut Context<Self>) {
+        self.snapshot.config.external_player_path.clear();
+        self.detected_player_name =
+            crate::player::resolve_external_player("").map(|p| p.display_name);
+        self.persist_config("已恢复自动探测外置视频播放器", cx);
     }
 
     /// 切换复制分享链接时是否附带「通过百度网盘分享的文件：文件名」首行并持久化。
@@ -3714,8 +3973,17 @@ impl PanDeskShell {
         }
     }
 
-    /// 切换右侧 Inspector 面板显隐。
+    /// 当前主导航分区是否支持展示右侧文件详情与预览面板（仅「全部文件」页展示）。
+    #[must_use]
+    pub fn section_supports_inspector(&self) -> bool {
+        self.snapshot.active_section == NavSection::Files
+    }
+
+    /// 切换右侧 Inspector 面板显隐（仅在支持详情面板的分区生效）。
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        if !self.section_supports_inspector() {
+            return;
+        }
         self.inspector_open = !self.inspector_open;
         cx.notify();
     }
@@ -5340,6 +5608,7 @@ impl PanDeskShell {
                     .child("Ctrl K"),
             );
 
+        let show_inspector_toggle = self.section_supports_inspector();
         let right_actions = div()
             .occlude()
             .flex()
@@ -5355,15 +5624,17 @@ impl PanDeskShell {
                         this.toggle_theme(window, cx);
                     })),
             )
-            .child(
-                Button::new("titlebar-toggle-inspector")
-                    .ghost()
-                    .icon(inspector_icon)
-                    .tooltip("切换详情面板（Ctrl+I）")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_inspector(cx);
-                    })),
-            );
+            .when(show_inspector_toggle, |el| {
+                el.child(
+                    Button::new("titlebar-toggle-inspector")
+                        .ghost()
+                        .icon(inspector_icon)
+                        .tooltip("切换详情面板（Ctrl+I）")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_inspector(cx);
+                        })),
+                )
+            });
 
         TitleBar::new()
             .h(layout::TITLE_BAR_HEIGHT)
@@ -5638,6 +5909,121 @@ impl PanDeskShell {
                     }),
             );
 
+        let pinned_section: Option<AnyElement> = if self.snapshot.config.pinned_dirs.is_empty() {
+            None
+        } else {
+            let current_path_str = self.snapshot.current_path.as_str().to_owned();
+            let on_files = active_section == NavSection::Files;
+            let items: Vec<AnyElement> = self
+                .snapshot
+                .config
+                .pinned_dirs
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(idx, raw_path)| {
+                    let label = raw_path
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(raw_path.as_str())
+                        .to_owned();
+                    let is_cur = on_files && current_path_str == *raw_path;
+                    let path_open = raw_path.clone();
+                    let path_unpin = raw_path.clone();
+                    let bg = if is_cur {
+                        cx.theme().sidebar_accent
+                    } else {
+                        cx.theme().transparent
+                    };
+                    div()
+                        .id(("sidebar-pinned", idx))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(spacing::XS)
+                        .px(spacing::S)
+                        .py(px(5.0))
+                        .rounded(radius::S)
+                        .bg(bg)
+                        .hover(|style| style.bg(cx.theme().sidebar_accent))
+                        .child(
+                            div()
+                                .id(("sidebar-pinned-open", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(spacing::S)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_pinned_directory(&path_open, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::FolderOpen)
+                                        .size(icon_size::STANDARD)
+                                        .text_color(if is_cur {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(font_size::MICRO)
+                                        .font_weight(if is_cur {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(cx.theme().foreground)
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            Button::new(("sidebar-unpin", idx))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("取消收藏")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Ok(rp) = RemotePath::try_new(&path_unpin) {
+                                        this.toggle_pin_directory(rp, cx);
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pt(spacing::M)
+                    .mt(spacing::S)
+                    .border_t_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .child(
+                        div()
+                            .px(spacing::S)
+                            .pb(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("常用目录"),
+                    )
+                    .children(items)
+                    .into_any_element(),
+            )
+        };
+
         div()
             .flex()
             .flex_col()
@@ -5648,7 +6034,16 @@ impl PanDeskShell {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .child(div().flex().flex_col().gap(spacing::XS).children(nav_items))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(div().flex().flex_col().gap(spacing::XS).children(nav_items))
+                    .when_some(pinned_section, |el, sec| el.child(sec)),
+            )
             .child(account_card)
             .into_any_element()
     }
@@ -6400,34 +6795,83 @@ impl PanDeskShell {
             } else {
                 let dl_entry = entry.clone();
                 let dl_pick_entry = entry.clone();
+                let is_streamable_video = !entry.is_encrypted
+                    && (entry.category == FileCategory::Video || is_video_filename(&entry.name));
+                let play_entry = entry.clone();
+                let copy_stream_entry = entry.clone();
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .flex_shrink_0()
-                    .items_center()
                     .gap(spacing::S)
                     .px(spacing::L)
                     .py(spacing::M)
                     .border_t_1()
                     .border_color(cx.theme().sidebar_border)
+                    .when(is_streamable_video, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(spacing::S)
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Button::new("inspector-play-video")
+                                            .primary()
+                                            .w_full()
+                                            .icon(IconName::Play)
+                                            .label("外置播放器播放")
+                                            .tooltip("通过本地安全流代理拉起 PotPlayer / mpv / VLC 原画串流")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.stream_video_in_player(
+                                                    play_entry.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                                )
+                                .child(
+                                    outline_button("inspector-copy-stream")
+                                        .icon(IconName::Copy)
+                                        .tooltip("复制本地播放流地址")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.stream_video_in_player(
+                                                copy_stream_entry.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Button::new("inspector-download-file")
-                                .primary()
-                                .w_full()
-                                .icon(IconName::ArrowDown)
-                                .label("下载")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.enqueue_download(dl_entry.clone(), None, cx);
-                                })),
-                        ),
-                    )
-                    .child(
-                        outline_button("inspector-download-to")
-                            .label("下载到…")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_dir_and_download(dl_pick_entry.clone(), cx);
-                            })),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(spacing::S)
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Button::new("inspector-download-file")
+                                        .when(!is_streamable_video, |b| b.primary())
+                                        .when(is_streamable_video, |b| b.outline())
+                                        .w_full()
+                                        .icon(IconName::ArrowDown)
+                                        .label("下载")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.enqueue_download(dl_entry.clone(), None, cx);
+                                        })),
+                                ),
+                            )
+                            .child(
+                                outline_button("inspector-download-to")
+                                    .label("下载到…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pick_dir_and_download(dl_pick_entry.clone(), cx);
+                                    })),
+                            ),
                     )
                     .into_any_element()
             }
@@ -7226,7 +7670,7 @@ impl Render for PanDeskShell {
                     this.selected_file_id = None;
                     this.reset_preview_state();
                     cx.notify();
-                } else if this.inspector_open {
+                } else if this.inspector_open && this.section_supports_inspector() {
                     this.inspector_open = false;
                     cx.notify();
                 }
@@ -7493,7 +7937,10 @@ impl Render for PanDeskShell {
                                         )
                                         .child(
                                             resizable_panel()
-                                                .visible(self.inspector_open)
+                                                .visible(
+                                                    self.inspector_open
+                                                        && self.section_supports_inspector(),
+                                                )
                                                 .size(layout::INSPECTOR_WIDTH)
                                                 .size_range(
                                                     layout::INSPECTOR_MIN_WIDTH

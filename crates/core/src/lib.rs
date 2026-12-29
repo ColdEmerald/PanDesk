@@ -16,6 +16,8 @@ mod model;
 mod secret;
 mod state;
 mod store;
+mod stream_proxy;
+mod throttle;
 mod upload;
 
 pub use auth::AuthService;
@@ -239,6 +241,9 @@ pub use store::FileCredentialStore;
 pub use store::MemoryCredentialStore;
 pub use store::StoredAccount;
 pub use store::StoredAccountsState;
+pub use stream_proxy::LocalStreamProxy;
+pub use stream_proxy::is_video_filename;
+pub use throttle::BandwidthLimiter;
 pub use upload::PersistedUploadRecord;
 pub use upload::UPLOADS_SCHEMA_VERSION;
 pub use upload::UploadCompletedNotice;

@@ -41,6 +41,7 @@ use pandesk_core::FolderIndexStats;
 use pandesk_core::FolderIndexStore;
 use pandesk_core::FsId;
 use pandesk_core::IndexedFolderEntry;
+use pandesk_core::LocalStreamProxy;
 use pandesk_core::PreviewCacheStats;
 use pandesk_core::PreviewDiskCache;
 use pandesk_core::PreviewMode;
@@ -430,6 +431,17 @@ pub enum BackendCmd {
     },
     /// 清空当前活跃账号整个回收站（不可恢复）。
     ClearRecycleBin,
+    /// 为云端视频启动本地 Range 代理并拉起外置播放器（或仅复制流地址）。
+    StreamVideoInPlayer {
+        /// 网盘视频路径。
+        remote_path: RemotePath,
+        /// 文件名。
+        file_name: String,
+        /// 用户自定义外置播放器路径（空字符串表示自动探测）。
+        custom_player: String,
+        /// 为 `true` 时仅生成本地流地址供剪贴板复制，不直接拉起播放器。
+        copy_only: bool,
+    },
 }
 
 /// 已在后台线程池预解码完成的 UI 就绪预览数据（零 UI 线程解码阻塞）。
@@ -843,6 +855,15 @@ pub enum BackendEvent {
         /// 脱敏错误消息。
         message: String,
     },
+    /// 本地视频流媒体代理准备就绪（已启动外置播放器或等待 UI 复制地址）。
+    VideoStreamReady {
+        /// 本地回环流地址（不含 Cookie）。
+        stream_url: String,
+        /// 已启动的播放器显示名（`None` 表示需复制到剪贴板）。
+        player_name: Option<String>,
+        /// 附加状态说明文案。
+        notice: String,
+    },
     /// 常规后台错误提示（不含敏感信息）。
     Error(String),
 }
@@ -905,6 +926,7 @@ impl BackendRuntime {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (qr_gen_tx, qr_gen_rx) = watch::channel(0_u64);
         let qr_gen_tx_loop = qr_gen_tx.clone();
+        let stream_proxy = LocalStreamProxy::new(Arc::clone(&service));
 
         // 在 Tokio 运行时内合并下载与上传调度状态并按 250ms 节流推送给 UI。
         let dm_for_sub = Arc::clone(&download_manager);
@@ -3606,6 +3628,86 @@ impl BackendRuntime {
                                                 .send(BackendEvent::RecycleFailed {
                                                     message: err.to_string(),
                                                 })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::StreamVideoInPlayer {
+                                remote_path,
+                                file_name,
+                                custom_player,
+                                copy_only,
+                            } => {
+                                let proxy = Arc::clone(&stream_proxy);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match proxy.register_stream(remote_path, file_name.clone()).await
+                                    {
+                                        Ok(stream_url) => {
+                                            if copy_only {
+                                                let _ = tx
+                                                    .send(BackendEvent::VideoStreamReady {
+                                                        stream_url,
+                                                        player_name: None,
+                                                        notice: format!(
+                                                            "已复制「{file_name}」本地播放流地址，可直接粘贴到 PotPlayer / VLC / mpv 播放"
+                                                        ),
+                                                    })
+                                                    .await;
+                                            } else {
+                                                let url_for_spawn = stream_url.clone();
+                                                let launch = tokio::task::spawn_blocking(move || {
+                                                    crate::player::launch_external_player(
+                                                        &custom_player,
+                                                        &url_for_spawn,
+                                                    )
+                                                })
+                                                .await;
+                                                match launch {
+                                                    Ok(Ok(player_name)) => {
+                                                        tracing::info!(
+                                                            player = %player_name,
+                                                            file = %file_name,
+                                                            "已通过本地流代理拉起外置播放器"
+                                                        );
+                                                        let _ = tx
+                                                            .send(BackendEvent::VideoStreamReady {
+                                                                stream_url,
+                                                                player_name: Some(
+                                                                    player_name.clone(),
+                                                                ),
+                                                                notice: format!(
+                                                                    "已通过 {player_name} 串流播放「{file_name}」"
+                                                                ),
+                                                            })
+                                                            .await;
+                                                    }
+                                                    Ok(Err(hint)) => {
+                                                        let _ = tx
+                                                            .send(BackendEvent::VideoStreamReady {
+                                                                stream_url,
+                                                                player_name: None,
+                                                                notice: hint,
+                                                            })
+                                                            .await;
+                                                    }
+                                                    Err(_) => {
+                                                        let _ = tx
+                                                            .send(BackendEvent::Error(
+                                                                "启动外置播放器任务异常中断"
+                                                                    .to_owned(),
+                                                            ))
+                                                            .await;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::Error(format!(
+                                                    "准备云端视频流失败：{err}"
+                                                )))
                                                 .await;
                                         }
                                     }

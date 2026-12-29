@@ -1,0 +1,167 @@
+//! 本地回环视频流代理（Range 拖放、HEAD 探测、非法 Token 拦截）端到端集成测试。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use pandesk_core::AuthService;
+use pandesk_core::BaiduEndpoints;
+use pandesk_core::LocalStreamProxy;
+use pandesk_core::MemoryCredentialStore;
+use pandesk_core::RemotePath;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+async fn spawn_stream_mock_cdn(video_bytes: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stream mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let base = format!("http://{addr}");
+    let base_for_srv = base.clone();
+    let data_arc = Arc::new(video_bytes);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_c = base_for_srv.clone();
+            let data = Arc::clone(&data_arc);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let first_line = text.lines().next().unwrap_or("");
+
+                if first_line.contains("/rest/2.0/membership/user/info") {
+                    let body = r#"{"errno":0,"user_info":{"uk":60001,"username":"video_user","is_svip":1},"total":1073741824,"used":0}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/rest/2.0/pcs/file") {
+                    let url = format!("{base_c}/cdn/demo.mp4");
+                    let body = serde_json::json!({ "urls": [{ "url": url }] }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/cdn/demo.mp4") {
+                    let is_head = first_line.starts_with("HEAD ");
+                    let total = data.len();
+                    let range = text.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_owned())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(r) = range
+                        && let Some(spec) = r.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                    {
+                        let start: usize = s.parse().unwrap_or(0);
+                        let end: usize = if e.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            e.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                        };
+                        let slice = &data[start..=end];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        if !is_head {
+                            let _ = socket.write_all(slice).await;
+                        }
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        if !is_head {
+                            let _ = socket.write_all(&data).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    base
+}
+
+#[tokio::test]
+async fn stream_proxy_supports_range_seeking_head_and_rejects_bad_token() {
+    let payload: Vec<u8> = (0..1024_u32).map(|i| (i % 251) as u8).collect();
+    let base = spawn_stream_mock_cdn(payload.clone()).await;
+
+    let store = Arc::new(MemoryCredentialStore::default());
+    let auth = Arc::new(AuthService::with_options(
+        store,
+        BaiduEndpoints::with_base_url(&base),
+        None,
+        false,
+        Duration::from_millis(50),
+    ));
+    let _ = auth
+        .import_cookie("BDUSS=STREAM_BDUSS; STOKEN=STREAM_STOKEN")
+        .await
+        .expect("login");
+
+    let proxy = LocalStreamProxy::new(Arc::clone(&auth));
+    let stream_url = proxy
+        .register_stream(
+            RemotePath::try_new("/视频/演示电影.mp4").expect("path"),
+            "演示电影.mp4".to_owned(),
+        )
+        .await
+        .expect("register stream");
+
+    let client = reqwest::Client::new();
+
+    // 1. HEAD 探测返回完整长度与视频 MIME。
+    let head_resp = client.head(&stream_url).send().await.expect("head");
+    assert_eq!(head_resp.status().as_u16(), 200);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("1024")
+    );
+
+    // 2. Range 拖动请求返回精确的 206 字节切片。
+    let range_resp = client
+        .get(&stream_url)
+        .header("Range", "bytes=100-199")
+        .send()
+        .await
+        .expect("range get");
+    assert_eq!(range_resp.status().as_u16(), 206);
+    let body = range_resp.bytes().await.expect("read body");
+    assert_eq!(body.as_ref(), &payload[100..=199]);
+
+    // 3. 伪造 Token 返回 404。
+    let base_prefix = stream_url.split("/stream/").next().expect("prefix");
+    let bad_resp = client
+        .get(format!("{base_prefix}/stream/invalidtoken/demo.mp4"))
+        .send()
+        .await
+        .expect("bad token");
+    assert_eq!(bad_resp.status().as_u16(), 404);
+}

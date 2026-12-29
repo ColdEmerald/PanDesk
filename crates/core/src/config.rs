@@ -283,6 +283,10 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     /// 开机自启时是否默认以最小化方式静默驻留系统托盘。
     pub start_minimized: bool,
+    /// 自定义外置视频播放器可执行文件路径（留空时自动探测 PotPlayer / VLC / mpv）。
+    pub external_player_path: String,
+    /// 收藏并固定在侧边栏的常用网盘目录路径列表。
+    pub pinned_dirs: Vec<String>,
     /// 下载配置。
     pub download: DownloadConfig,
     /// 上传配置。
@@ -311,6 +315,8 @@ impl Default for AppConfig {
             enable_mica: true,
             close_to_tray: true,
             start_minimized: false,
+            external_player_path: String::new(),
+            pinned_dirs: Vec::new(),
             download: DownloadConfig::default(),
             upload: UploadConfig::default(),
             encryption: EncryptionConfig::default(),

@@ -54,7 +54,7 @@
 
 ## クイックスタート（ポータブル版）
 
-1. [Releases](https://github.com/ColdEmerald/PanDesk/releases) から `PanDesk-v0.2.0-windows-x86_64.zip` をダウンロードします。
+1. [Releases](https://github.com/ColdEmerald/PanDesk/releases) から `PanDesk-v0.3.0-windows-x86_64.zip` をダウンロードします。
 2. 任意のフォルダに展開し、`PanDesk.exe` をダブルクリックして起動します（キャッシュとインデックスはデフォルトで実行ファイルと同じ場所に保存され、ポータブル性を保ちます）。
 3. 「アカウント管理」から QR コードまたは Cookie でログインすると利用を開始できます。
 

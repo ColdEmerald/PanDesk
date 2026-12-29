@@ -889,6 +889,121 @@ fn render_transfer_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
         cx,
     );
 
+    let dl_limit_kbps = config.download.speed_limit_kbps;
+    let ul_limit_kbps = config.upload.speed_limit_kbps;
+    let dl_limit_items = [
+        (0_u64, "不限速", "dl-limit-0"),
+        (2 * 1024, "2 MB/s", "dl-limit-2m"),
+        (5 * 1024, "5 MB/s", "dl-limit-5m"),
+        (10 * 1024, "10 MB/s", "dl-limit-10m"),
+        (20 * 1024, "20 MB/s", "dl-limit-20m"),
+    ]
+    .into_iter()
+    .map(|(kbps, label, id)| {
+        segmented_item(
+            id,
+            label,
+            dl_limit_kbps == kbps,
+            move |this: &mut PanDeskShell, _, cx| {
+                this.set_download_speed_limit(kbps, cx);
+            },
+            cx,
+        )
+    })
+    .collect();
+    let ul_limit_items = [
+        (0_u64, "不限速", "ul-limit-0"),
+        (1024, "1 MB/s", "ul-limit-1m"),
+        (2 * 1024, "2 MB/s", "ul-limit-2m"),
+        (5 * 1024, "5 MB/s", "ul-limit-5m"),
+        (10 * 1024, "10 MB/s", "ul-limit-10m"),
+    ]
+    .into_iter()
+    .map(|(kbps, label, id)| {
+        segmented_item(
+            id,
+            label,
+            ul_limit_kbps == kbps,
+            move |this: &mut PanDeskShell, _, cx| {
+                this.set_upload_speed_limit(kbps, cx);
+            },
+            cx,
+        )
+    })
+    .collect();
+
+    let speed_limit_group = setting_group(
+        "全局限速（即时热生效）",
+        vec![
+            setting_group_row(
+                "下载总带宽上限",
+                "对所有并发下载任务与分片生效，避免下载拉满宽带影响上网或游戏。",
+                segmented_control(dl_limit_items, cx),
+                false,
+                cx,
+            ),
+            setting_group_row(
+                "上传总带宽上限",
+                "对手动上传与自动备份队列统一限流，修改后无需重启立即生效。",
+                segmented_control(ul_limit_items, cx),
+                true,
+                cx,
+            ),
+        ],
+        cx,
+    );
+
+    let custom_player = config.external_player_path.trim();
+    let player_display = if !custom_player.is_empty() {
+        custom_player.to_owned()
+    } else if let Some(name) = shell.detected_player_name.as_ref() {
+        format!("自动探测：{name}")
+    } else {
+        "未检测到 PotPlayer / mpv / VLC（可手动指定）".to_owned()
+    };
+    let player_controls = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(spacing::XS)
+        .child(render_path_slot(player_display, cx))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::XS)
+                .child(
+                    outline_button("player-pick-exe")
+                        .label("选择程序…")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_external_player(cx);
+                        })),
+                )
+                .when(!custom_player.is_empty(), |el| {
+                    el.child(
+                        outline_button("player-reset-exe")
+                            .label("自动探测")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_external_player(cx);
+                            })),
+                    )
+                }),
+        )
+        .into_any_element();
+
+    let player_group = setting_group(
+        "云端视频外置播放",
+        vec![setting_group_row(
+            "外置视频播放器",
+            "通过内置本地安全流代理直连播云端原画视频（支持拖动进度条，绝不向外部程序暴露 Cookie）。",
+            player_controls,
+            true,
+            cx,
+        )],
+        cx,
+    );
+
     div()
         .flex()
         .flex_col()
@@ -896,11 +1011,13 @@ fn render_transfer_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
         .gap(spacing::XL)
         .child(render_section_header(
             "下载与传输",
-            "管理默认下载目录、多线程并发上限、断点续传策略与网络代理。",
+            "管理默认下载目录、多线程并发上限、全局限速、外置播放器与网络代理。",
             cx,
         ))
         .child(path_and_concurrency)
+        .child(speed_limit_group)
         .child(policy_group)
+        .child(player_group)
         .child(proxy_group)
         .into_any_element()
 }

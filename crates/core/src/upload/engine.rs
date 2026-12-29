@@ -49,6 +49,7 @@ use crate::model::TransferDirection;
 use crate::model::TransferStatus;
 use crate::model::TransferSummary;
 use crate::model::TransferTask;
+use crate::throttle::BandwidthLimiter;
 use crate::upload::store::PersistedUploadRecord;
 use crate::upload::store::UploadQueueStore;
 
@@ -304,6 +305,7 @@ pub struct UploadManager {
     state: Mutex<UploadManagerState>,
     notify_tx: watch::Sender<u64>,
     completed_tx: broadcast::Sender<UploadCompletedNotice>,
+    limiter: BandwidthLimiter,
     chunk_size: u64,
 }
 
@@ -350,6 +352,7 @@ impl UploadManager {
                 }
             })
             .collect();
+        let initial_limit_kbps = config.speed_limit_kbps;
         let (notify_tx, _) = watch::channel(0_u64);
         let (completed_tx, _) = broadcast::channel(COMPLETED_CHANNEL_CAP);
         Arc::new(Self {
@@ -363,6 +366,7 @@ impl UploadManager {
             }),
             notify_tx,
             completed_tx,
+            limiter: BandwidthLimiter::new(initial_limit_kbps),
             chunk_size: chunk_size.max(1),
         })
     }
@@ -409,8 +413,9 @@ impl UploadManager {
         (tasks, summary)
     }
 
-    /// 更新运行期上传调度配置（最大并发数、是否启用秒传）。
+    /// 更新运行期上传调度配置（最大并发数、全局限速、是否启用秒传）。
     pub fn update_config(self: &Arc<Self>, config: UploadConfig) {
+        self.limiter.set_limit_kbps(config.speed_limit_kbps);
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.config = config;
@@ -1281,7 +1286,7 @@ async fn run_upload_task(
         let err_arc = Arc::clone(&first_error);
         let md5s_arc = Arc::clone(&updated_md5s);
         let live_clone = Arc::clone(&live_bytes);
-        let ctrl_clone = ctrl_rx.clone();
+        let mut ctrl_clone = ctrl_rx.clone();
 
         join_set.spawn(async move {
             let Ok(_permit) = sem_clone.acquire().await else {
@@ -1326,6 +1331,13 @@ async fn run_upload_task(
             let mut last_err = None;
             for attempt in 0..MAX_PART_RETRIES {
                 if *ctrl_clone.borrow() != TaskControl::Run {
+                    return;
+                }
+                if !mgr_clone
+                    .limiter
+                    .acquire_or_abort(len as u64, &mut ctrl_clone, |s| *s == TaskControl::Run)
+                    .await
+                {
                     return;
                 }
                 let (creds, warmed, endpoints) = {

@@ -48,6 +48,7 @@ use crate::model::TransferStatus;
 use crate::model::TransferSummary;
 use crate::model::TransferTask;
 use crate::secret::SecretString;
+use crate::throttle::BandwidthLimiter;
 
 /// 最大重定向跳数（手动跟随防止 Cookie 跨站泄露）。
 const MAX_DOWNLOAD_REDIRECTS: usize = 5;
@@ -102,6 +103,7 @@ pub struct DownloadManager {
     store: TransferQueueStore,
     state: Mutex<ManagerState>,
     config: RwLock<DownloadConfig>,
+    limiter: BandwidthLimiter,
     vault: RwLock<Option<Arc<EncryptionVault>>>,
     notify_tx: watch::Sender<u64>,
 }
@@ -279,12 +281,14 @@ impl DownloadManager {
                 control_tx: None,
             });
         }
+        let initial_limit_kbps = config.speed_limit_kbps;
         let (notify_tx, _) = watch::channel(0_u64);
         let manager = Arc::new(Self {
             auth_service,
             store,
             state: Mutex::new(ManagerState { records }),
             config: RwLock::new(config),
+            limiter: BandwidthLimiter::new(initial_limit_kbps),
             vault: RwLock::new(None),
             notify_tx,
         });
@@ -353,8 +357,9 @@ impl DownloadManager {
         (tasks, summary)
     }
 
-    /// 更新运行期下载配置（线程数、最大并发任务数、重启自动恢复）。
+    /// 更新运行期下载配置（线程数、最大并发任务数、限速、重启自动恢复）。
     pub fn update_config(self: &Arc<Self>, config: DownloadConfig) {
+        self.limiter.set_limit_kbps(config.speed_limit_kbps);
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
         self.schedule_next();
         self.emit_change();
@@ -1498,6 +1503,26 @@ async fn download_single_chunk(
                                     .map_or(bytes.len(), |rem| bytes.len().min(rem));
                                 buffer.extend_from_slice(&bytes[..take_len]);
                                 attempt_bytes = attempt_bytes.saturating_add(take_len);
+                                if !ctx
+                                    .manager
+                                    .limiter
+                                    .acquire_or_abort(take_len as u64, &mut ctx.ctrl_rx, |s| {
+                                        *s == TaskControl::Run
+                                    })
+                                    .await
+                                {
+                                    let _ = flush_chunk_buffer(
+                                        &ctx.manager,
+                                        ctx.task_id,
+                                        ctx.chunk_idx,
+                                        &ctx.part_file,
+                                        &ctx.live_bytes,
+                                        buf_start_offset,
+                                        &mut buffer,
+                                    )
+                                    .await;
+                                    return Ok(());
+                                }
                                 if buffer.len() >= WRITE_BUFFER_BYTES {
                                     let written = flush_chunk_buffer(
                                         &ctx.manager,

@@ -54,7 +54,7 @@
 
 ## 빠른 시작 (포터블 버전)
 
-1. [Releases](https://github.com/ColdEmerald/PanDesk/releases)에서 `PanDesk-v0.2.0-windows-x86_64.zip`을 다운로드합니다.
+1. [Releases](https://github.com/ColdEmerald/PanDesk/releases)에서 `PanDesk-v0.3.0-windows-x86_64.zip`을 다운로드합니다.
 2. 원하는 폴더에 압축을 풀고 `PanDesk.exe`를 더블 클릭하여 실행합니다(캐시와 인덱스는 기본적으로 실행 파일 옆에 저장되어 포터블 환경을 깔끔하게 유지합니다).
 3. 「계정 관리」에서 QR 코드 또는 Cookie로 로그인하면 바로 사용할 수 있습니다.
 

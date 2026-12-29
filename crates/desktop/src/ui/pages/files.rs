@@ -23,16 +23,19 @@ use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::div;
 use gpui_kit::img;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::px;
 use gpui_kit::uniform_list;
+use pandesk_core::FileCategory;
 use pandesk_core::NavSection;
 use pandesk_core::ShareExpiry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::format_share_copy_text;
+use pandesk_core::is_video_filename;
 
 use crate::theme::FileVisualKind;
 use crate::theme::PanDeskTokens;
@@ -46,11 +49,15 @@ use crate::theme::radius;
 use crate::theme::spacing;
 use crate::ui::common::empty_state;
 use crate::ui::common::outline_button;
+use crate::ui::common::segmented_control;
+use crate::ui::common::segmented_item;
 use crate::ui::file_ops_dialog::DragFileGhost;
 use crate::ui::file_ops_dialog::DraggedFileEntry;
 use crate::ui::file_ops_dialog::InlineFileEdit;
 use crate::ui::file_ops_dialog::can_drop_entries_into;
 use crate::ui::file_ops_dialog::render_file_action_banner;
+use crate::ui::shell::FileCategoryFilter;
+use crate::ui::shell::FileViewMode;
 use crate::ui::shell::FolderSizeState;
 use crate::ui::shell::PanDeskShell;
 
@@ -104,8 +111,15 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
     let breadcrumbs = shell.snapshot.current_path.breadcrumbs();
     let crumb_count = breadcrumbs.len();
     let is_root = shell.snapshot.current_path.is_root();
+    let current_path_pinned =
+        !is_root && shell.is_path_pinned(shell.snapshot.current_path.as_str());
+    let pin_target_path = shell.snapshot.current_path.clone();
     let has_account = !shell.snapshot.accounts.is_empty();
     let files_count = shell.snapshot.files.len();
+    let filtered_indices = shell.filtered_file_indices();
+    let visible_count = filtered_indices.len();
+    let active_filter = shell.file_category_filter;
+    let view_mode = shell.file_view_mode;
     let sort_icon = match shell.snapshot.sort_order {
         SortOrder::Asc => IconName::SortAscending,
         SortOrder::Desc => IconName::SortDescending,
@@ -300,6 +314,25 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                             this.submit_file_search(cx);
                         })),
                 )
+                .when(!is_root && can_mkdir, |el| {
+                    let target = pin_target_path.clone();
+                    el.child(
+                        outline_button("files-pin-current-dir")
+                            .label(if current_path_pinned {
+                                "已收藏"
+                            } else {
+                                "收藏目录"
+                            })
+                            .tooltip(if current_path_pinned {
+                                "从侧边栏常用目录取消固定"
+                            } else {
+                                "将当前目录固定到左侧边栏常用目录"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_pin_directory(target.clone(), cx);
+                            })),
+                    )
+                })
                 .child(
                     outline_button("files-sort-field")
                         .label(sort_field_label(shell.snapshot.sort_field))
@@ -549,6 +582,90 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
     } else {
         None
     };
+
+    let filter_and_view_bar: Option<AnyElement> =
+        if has_account && (files_count > 0 || active_filter != FileCategoryFilter::All) {
+            let filter_chips: Vec<AnyElement> = FileCategoryFilter::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(idx, filter)| {
+                    let selected = filter == active_filter;
+                    div()
+                        .id(("files-filter-chip", idx))
+                        .px(spacing::S)
+                        .py(px(3.0))
+                        .rounded(radius::PILL)
+                        .cursor_pointer()
+                        .text_size(font_size::MICRO)
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .bg(if selected {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted
+                        })
+                        .text_color(if selected {
+                            cx.theme().primary_foreground
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_file_category_filter(filter, cx);
+                        }))
+                        .child(filter.label())
+                        .into_any_element()
+                })
+                .collect();
+            let view_switch = segmented_control(
+                vec![
+                    segmented_item(
+                        "files-view-list",
+                        "列表",
+                        view_mode == FileViewMode::List,
+                        |this: &mut PanDeskShell, _, cx| {
+                            this.set_file_view_mode(FileViewMode::List, cx);
+                        },
+                        cx,
+                    ),
+                    segmented_item(
+                        "files-view-grid",
+                        "网格",
+                        view_mode == FileViewMode::Grid,
+                        |this: &mut PanDeskShell, _, cx| {
+                            this.set_file_view_mode(FileViewMode::Grid, cx);
+                        },
+                        cx,
+                    ),
+                ],
+                cx,
+            );
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(spacing::M)
+                    .pb(spacing::S)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(spacing::XS)
+                            .children(filter_chips),
+                    )
+                    .child(div().flex_shrink_0().child(view_switch))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
     let is_creating_folder = matches!(shell.inline_edit, Some(InlineFileEdit::CreateFolder { .. }));
     let inline_create_row: Option<AnyElement> = if is_creating_folder {
@@ -850,6 +967,166 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                 cx,
             )
         }
+    } else if visible_count == 0 && !is_creating_folder {
+        empty_state(
+            "files-filter-empty",
+            IconName::Search,
+            "当前分类下暂无文件",
+            "该目录中没有符合所选分类的文件，\n可切换其他分类或重置为「全部」。",
+            Some("显示全部文件"),
+            Some(
+                |this: &mut PanDeskShell,
+                 _: &mut gpui_kit::Window,
+                 cx: &mut Context<PanDeskShell>| {
+                    this.set_file_category_filter(FileCategoryFilter::All, cx);
+                },
+            ),
+            cx,
+        )
+    } else if view_mode == FileViewMode::Grid {
+        let grid_cards: Vec<AnyElement> = filtered_indices
+            .iter()
+            .filter_map(|&orig_idx| {
+                let entry = shell.snapshot.files.get(orig_idx)?;
+                let visual_kind = classify_file_visual(&entry.name, entry.category, entry.is_dir);
+                let icon_path = SharedString::from(visual_kind.icon_asset_path());
+                let is_selected = shell.selection.is_selected(entry.fs_id);
+                let fs_id = entry.fs_id;
+                let is_dir = entry.is_dir;
+                let is_video = !entry.is_dir
+                    && !entry.is_encrypted
+                    && (entry.category == FileCategory::Video || is_video_filename(&entry.name));
+                let target_path = entry.path.clone();
+                let dbl_entry = entry.clone();
+                let size_text = if entry.is_dir {
+                    "文件夹".to_owned()
+                } else {
+                    format_bytes(entry.size_bytes)
+                };
+                let card_bg = if is_selected {
+                    tokens.row_selected_bg
+                } else {
+                    tokens.card_bg
+                };
+                let border_color = if is_selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                };
+                Some(
+                    div()
+                        .id(("files-grid-card", fs_id.get()))
+                        .flex()
+                        .flex_col()
+                        .w(px(164.0))
+                        .p(spacing::M)
+                        .gap(spacing::S)
+                        .rounded(radius::L)
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_color)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(tokens.row_hover_bg))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.click_count() >= 2 && is_video {
+                                this.stream_video_in_player(dbl_entry.clone(), false, cx);
+                            } else if event.click_count() >= 2 && !is_dir {
+                                this.select_file(Some(fs_id), cx);
+                                this.open_lightbox(cx);
+                            } else {
+                                this.handle_row_click(
+                                    fs_id,
+                                    is_dir,
+                                    target_path.clone(),
+                                    event,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .w_full()
+                                .h(px(64.0))
+                                .rounded(radius::M)
+                                .bg(cx.theme().muted)
+                                .child(img(icon_path).size(px(40.0))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(font_size::BODY)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .child(entry.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(font_size::MICRO)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(size_text)
+                                        .when(entry.is_encrypted, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(cx.theme().primary)
+                                                    .child("已加密"),
+                                            )
+                                        })
+                                        .when(is_video, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(cx.theme().primary)
+                                                    .child("可串流"),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .rounded(radius::L)
+            .bg(tokens.card_bg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .overflow_hidden()
+            .when_some(inline_create_row, |this, row| this.child(row))
+            .child(
+                div()
+                    .id("files-grid-scroll")
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .content_start()
+                    .flex_1()
+                    .min_h_0()
+                    .p(spacing::L)
+                    .gap(spacing::M)
+                    .overflow_y_scrollbar()
+                    .children(grid_cards),
+            )
+            .into_any_element()
     } else {
         let header_row = div()
             .flex()
@@ -888,14 +1165,18 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
             )
             .child(div().w(COL_ACTION_WIDTH).flex_shrink_0());
 
+        let indices_for_list = filtered_indices;
         let list = uniform_list(
             "files-virtual-list",
-            files_count,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+            visible_count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 let row_tokens = PanDeskTokens::from_app(cx);
                 let mut rows = Vec::with_capacity(range.len());
                 for idx in range {
-                    let Some(entry) = this.snapshot.files.get(idx) else {
+                    let Some(&orig_idx) = indices_for_list.get(idx) else {
+                        continue;
+                    };
+                    let Some(entry) = this.snapshot.files.get(orig_idx) else {
                         continue;
                     };
                     let visual_kind =
@@ -1260,6 +1541,9 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                         .next()
                                         .unwrap_or_else(|| menu_target.clone());
                                     let s_open = menu_shell.clone();
+                                    let s_play = menu_shell.clone();
+                                    let s_stream_copy = menu_shell.clone();
+                                    let s_pin = menu_shell.clone();
                                     let s_dl = menu_shell.clone();
                                     let s_dl_to = menu_shell.clone();
                                     let s_share = menu_shell.clone();
@@ -1268,7 +1552,16 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                     let s_copy = menu_shell.clone();
                                     let s_paste = menu_shell.clone();
                                     let s_del = menu_shell.clone();
+                                    let is_streamable_video = !single.is_dir
+                                        && !single.is_encrypted
+                                        && (single.category == FileCategory::Video
+                                            || is_video_filename(&single.name));
+                                    let is_folder_pinned = single.is_dir
+                                        && menu_shell.read(cx).is_path_pinned(single.path.as_str());
                                     let e_open = single.clone();
+                                    let e_play = single.clone();
+                                    let e_stream_copy = single.clone();
+                                    let e_pin_path = single.path.clone();
                                     let e_dl = single.clone();
                                     let e_dl_to = single.clone();
                                     let e_share_path = single.path.clone();
@@ -1281,25 +1574,68 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                     } else {
                                         "预览文件"
                                     };
+                                    let mut menu = menu.item(
+                                        PopupMenuItem::new(open_label)
+                                            .icon(if e_open.is_dir {
+                                                IconName::FolderOpen
+                                            } else {
+                                                IconName::Maximize
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let item = e_open.clone();
+                                                s_open.update(cx, |this, cx| {
+                                                    if item.is_dir {
+                                                        this.open_directory(item.path, cx);
+                                                    } else {
+                                                        this.select_file(Some(item.fs_id), cx);
+                                                    }
+                                                });
+                                            }),
+                                    );
+                                    if is_streamable_video {
+                                        menu = menu
+                                            .item(
+                                                PopupMenuItem::new("外置播放器播放")
+                                                    .icon(IconName::Play)
+                                                    .on_click(move |_, _, cx| {
+                                                        let item = e_play.clone();
+                                                        s_play.update(cx, |this, cx| {
+                                                            this.stream_video_in_player(
+                                                                item, false, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("复制本地流地址")
+                                                    .icon(IconName::Copy)
+                                                    .on_click(move |_, _, cx| {
+                                                        let item = e_stream_copy.clone();
+                                                        s_stream_copy.update(cx, |this, cx| {
+                                                            this.stream_video_in_player(
+                                                                item, true, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                    }
+                                    if e_dl.is_dir {
+                                        menu = menu.item(
+                                            PopupMenuItem::new(if is_folder_pinned {
+                                                "取消常用目录收藏"
+                                            } else {
+                                                "固定到常用目录"
+                                            })
+                                            .icon(IconName::FolderOpen)
+                                            .on_click(move |_, _, cx| {
+                                                let path = e_pin_path.clone();
+                                                s_pin.update(cx, |this, cx| {
+                                                    this.toggle_pin_directory(path, cx);
+                                                });
+                                            }),
+                                        );
+                                    }
                                     let menu = menu
-                                        .item(
-                                            PopupMenuItem::new(open_label)
-                                                .icon(if e_open.is_dir {
-                                                    IconName::FolderOpen
-                                                } else {
-                                                    IconName::Maximize
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    let item = e_open.clone();
-                                                    s_open.update(cx, |this, cx| {
-                                                        if item.is_dir {
-                                                            this.open_directory(item.path, cx);
-                                                        } else {
-                                                            this.select_file(Some(item.fs_id), cx);
-                                                        }
-                                                    });
-                                                }),
-                                        )
                                         .item(
                                             PopupMenuItem::new(if e_dl.is_dir {
                                                 "下载文件夹"
@@ -1492,6 +1828,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
         .overflow_hidden()
         .child(header_nav_bar)
         .when_some(command_bar, |this, bar| this.child(bar))
+        .when_some(filter_and_view_bar, |this, bar| this.child(bar))
         .when_some(create_share_banner, |this, banner| this.child(banner))
         .when_some(created_share_banner, |this, banner| this.child(banner))
         .when_some(action_banner, |this, banner| this.child(banner))

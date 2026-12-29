@@ -8,6 +8,7 @@ mod autostart;
 mod backend;
 mod image_decode;
 mod logging;
+mod player;
 mod single_instance;
 mod theme;
 mod tray;
@@ -16,15 +17,20 @@ mod ui;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use directories::ProjectDirs;
 use directories::UserDirs;
+use gpui_kit::AnyWindowHandle;
 use gpui_kit::AppContext;
 use gpui_kit::Bounds;
 use gpui_kit::WindowBackgroundAppearance;
 use gpui_kit::WindowBounds;
+use gpui_kit::WindowKind;
 use gpui_kit::WindowOptions;
 use gpui_kit::component::TitleBar;
 use gpui_kit::size;
@@ -35,7 +41,6 @@ use pandesk_core::DownloadManager;
 use pandesk_core::EncryptionVault;
 use pandesk_core::FileCredentialStore;
 use pandesk_core::FolderIndexStore;
-use pandesk_core::NavSection;
 use pandesk_core::PreviewDiskCache;
 use pandesk_core::UploadManager;
 use tracing_subscriber::layer::SubscriberExt;
@@ -57,6 +62,8 @@ use crate::tray::DesktopTray;
 use crate::tray::TrayAction;
 use crate::ui::PanDeskShell;
 use crate::ui::ShellPaths;
+use crate::ui::TrayFlyoutView;
+use crate::ui::compute_flyout_bounds;
 
 fn resolve_config_path() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("com", "pandesk", "PanDesk") {
@@ -353,8 +360,24 @@ fn main() {
             let force_quit_for_hook = Arc::clone(&force_quit_flag);
             let force_quit_for_tray = Arc::clone(&force_quit_flag);
 
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            let main_window_id: Arc<Mutex<Option<gpui_kit::WindowId>>> = Arc::new(Mutex::new(None));
+            let main_win_id_for_close = Arc::clone(&main_window_id);
+            let active_flyout_handle: Arc<Mutex<Option<AnyWindowHandle>>> =
+                Arc::new(Mutex::new(None));
+            let flyout_for_close = Arc::clone(&active_flyout_handle);
+            let last_blur_hidden_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
+            cx.on_window_closed(move |cx, closed_id| {
+                if let Ok(mut guard) = flyout_for_close.lock()
+                    && guard.is_some_and(|h| h.window_id() == closed_id)
+                {
+                    *guard = None;
+                }
+                let is_main = main_win_id_for_close
+                    .lock()
+                    .ok()
+                    .is_some_and(|id| *id == Some(closed_id));
+                if is_main || cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -418,6 +441,9 @@ fn main() {
                         return;
                     }
                 };
+                if let Ok(mut id_guard) = main_window_id.lock() {
+                    *id_guard = Some(window_handle.window_id());
+                }
 
                 // 监听二次启动的单实例唤醒信号，置前并恢复主窗口。
                 if let Some(wake_rx) = wake_rx {
@@ -432,36 +458,85 @@ fn main() {
                     .detach();
                 }
 
-                // 持有系统托盘图标并零轮询响应托盘点击与右键菜单动作。
+                // 持有系统托盘图标并零轮询响应托盘单击/右键（现代 Flyout）与双击（唤醒主窗）。
                 if let Some((_tray_guard, tray_rx)) = tray_setup {
                     while let Ok(action) = tray_rx.recv().await {
                         match action {
                             TrayAction::ShowMain => {
+                                let existing_flyout =
+                                    active_flyout_handle.lock().ok().and_then(|mut g| g.take());
+                                if let Some(flyout_win) = existing_flyout {
+                                    let _ = cx.update_window(flyout_win, |_, win, _| {
+                                        win.remove_window();
+                                    });
+                                }
                                 let _ = cx.update_window(window_handle, |_, window, _| {
                                     window.activate_window();
                                 });
                             }
-                            TrayAction::OpenTransfers => {
-                                shell_entity.update(cx, |shell, cx| {
-                                    shell.navigate_to(NavSection::Transfers, cx);
+                            TrayAction::ToggleFlyout { click_x, click_y } => {
+                                let existing_flyout =
+                                    active_flyout_handle.lock().ok().and_then(|mut g| g.take());
+                                if let Some(flyout_win) = existing_flyout {
+                                    let _ = cx.update_window(flyout_win, |_, win, _| {
+                                        win.remove_window();
+                                    });
+                                    continue;
+                                }
+                                // 220ms Blur-Dismiss 防抖：刚因失焦收起时吞掉再次点击，防止闪烁重开。
+                                let recently_dismissed = last_blur_hidden_at
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| *g)
+                                    .is_some_and(|t| t.elapsed() < Duration::from_millis(220));
+                                if recently_dismissed {
+                                    continue;
+                                }
+
+                                let shell_for_flyout = shell_entity.clone();
+                                let force_quit_for_flyout = Arc::clone(&force_quit_for_tray);
+                                let blur_for_flyout = Arc::clone(&last_blur_hidden_at);
+                                let flyout_slot = Arc::clone(&active_flyout_handle);
+                                let scale_factor = cx
+                                    .update_window(window_handle, |_, win, _| win.scale_factor())
+                                    .unwrap_or(1.0);
+                                let open_flyout_task = cx.update(|cx| {
+                                    let theme_pref =
+                                        shell_for_flyout.read(cx).snapshot.config.theme;
+                                    let (display_id, bounds) =
+                                        compute_flyout_bounds(click_x, click_y, scale_factor, cx);
+                                    let flyout_options = WindowOptions {
+                                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                                        titlebar: None,
+                                        focus: true,
+                                        show: true,
+                                        kind: WindowKind::PopUp,
+                                        is_movable: false,
+                                        is_resizable: false,
+                                        is_minimizable: false,
+                                        display_id,
+                                        window_background: WindowBackgroundAppearance::Opaque,
+                                        ..WindowOptions::default()
+                                    };
+                                    gpui_kit::open_window(flyout_options, cx, move |window, cx| {
+                                        apply_theme_preference(theme_pref, Some(window), cx);
+                                        cx.new(|cx| {
+                                            TrayFlyoutView::new(
+                                                shell_for_flyout,
+                                                window_handle,
+                                                force_quit_for_flyout,
+                                                blur_for_flyout,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                    })
                                 });
-                                let _ = cx.update_window(window_handle, |_, window, _| {
-                                    window.activate_window();
-                                });
-                            }
-                            TrayAction::OpenBackup => {
-                                shell_entity.update(cx, |shell, cx| {
-                                    shell.navigate_to(NavSection::AutoBackup, cx);
-                                });
-                                let _ = cx.update_window(window_handle, |_, window, _| {
-                                    window.activate_window();
-                                });
-                            }
-                            TrayAction::Quit => {
-                                tracing::info!("收到系统托盘退出命令，正在优雅关闭 PanDesk");
-                                force_quit_for_tray.store(true, Ordering::Release);
-                                cx.update(|cx| cx.quit());
-                                break;
+                                if let Ok((flyout_win, _)) = open_flyout_task.await
+                                    && let Ok(mut guard) = flyout_slot.lock()
+                                {
+                                    *guard = Some(flyout_win);
+                                }
                             }
                         }
                     }

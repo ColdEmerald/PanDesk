@@ -5071,7 +5071,7 @@ dependencies = [
 
 [[package]]
 name = "pandesk-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5093,7 +5093,7 @@ dependencies = [
 
 [[package]]
 name = "pandesk-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5116,7 +5116,7 @@ dependencies = [
 
 [[package]]
 name = "pandesk-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pandesk-core",
  "serde",
@@ -5124,7 +5124,7 @@ dependencies = [
 
 [[package]]
 name = "pandesk-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fast_image_resize",
  "image",

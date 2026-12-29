@@ -1,0 +1,464 @@
+//! 本地回环 HTTP Range 视频流媒体代理（供 PotPlayer / VLC / mpv 无缝串流百度云端视频）。
+//!
+//! 设计优势：
+//! - 仅监听 `127.0.0.1:0` 随机空闲端口，每个播放会话分配 128-bit 随机一次性路径令牌；
+//! - 代理内部复用 `AuthService` 的受信任百度域 Cookie 与 `MOBILE_USER_AGENT`，
+//!   绝不将 Cookie / BDUSS 暴露给外置播放器命令行或进程列表；
+//! - 原生透传 HTTP `Range` / `Content-Range` / `Accept-Ranges: bytes`，支持播放器任意拖放进度条，
+//!   并在直链过期（HTTP 403/410）时自动刷新直链无感重连。
+
+use std::collections::VecDeque;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
+use std::net::SocketAddrV4;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+
+use reqwest::Client;
+use reqwest::Url;
+use reqwest::header::RANGE;
+use reqwest::header::USER_AGENT;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::sync::OnceCell;
+use tracing::debug;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::auth::AuthService;
+use crate::baidu::MOBILE_USER_AGENT;
+use crate::baidu::build_sensitive_cookie_header;
+use crate::error::CoreError;
+use crate::model::RemotePath;
+use crate::secret::SecretString;
+
+/// 内存中最多保留的近期活跃视频流会话数（LRU 淘汰）。
+const MAX_STREAM_SESSIONS: usize = 8;
+
+/// 跟随上游 30x 重定向的最大跳数（防 Cookie 跨站泄露）。
+const MAX_STREAM_REDIRECTS: usize = 5;
+
+/// 请求头读取上限（16 KiB，防止恶意超大头耗尽内存）。
+const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+
+#[derive(Clone)]
+struct StreamSession {
+    token: String,
+    remote_path: RemotePath,
+    file_name: String,
+    urls: Vec<String>,
+    auth_cookie: SecretString,
+    https_only: bool,
+}
+
+/// 跨端共享的本地回环流媒体代理服务（延迟启动，常驻后台运行）。
+pub struct LocalStreamProxy {
+    auth_service: Arc<AuthService>,
+    sessions: Arc<Mutex<VecDeque<StreamSession>>>,
+    bound_port: OnceCell<u16>,
+}
+
+impl LocalStreamProxy {
+    /// 创建本地流媒体代理句柄（首次调用 `register_stream` 时按需绑定本地回环端口）。
+    #[must_use]
+    pub fn new(auth_service: Arc<AuthService>) -> Arc<Self> {
+        Arc::new(Self {
+            auth_service,
+            sessions: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STREAM_SESSIONS))),
+            bound_port: OnceCell::new(),
+        })
+    }
+
+    /// 为指定网盘音视频文件注册一个本地回环流播放地址（形如 `http://127.0.0.1:<port>/stream/<token>/<name>`）。
+    ///
+    /// # Errors
+    /// 账号未登录、解析云端直链失败或本地回环端口绑定失败时返回对应 `CoreError`。
+    pub async fn register_stream(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+    ) -> Result<String, CoreError> {
+        let dl_ctx = self
+            .auth_service
+            .locate_active_download_context(&remote_path)
+            .await?;
+        if dl_ctx.urls.is_empty() {
+            return Err(CoreError::Network(
+                "未能获取到可用的云端视频直链".to_owned(),
+            ));
+        }
+
+        let port = self.ensure_started().await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let encoded_name = percent_encode_filename(&file_name);
+
+        let session = StreamSession {
+            token: token.clone(),
+            remote_path,
+            file_name,
+            urls: dl_ctx.urls,
+            auth_cookie: dl_ctx.auth_cookie,
+            https_only: dl_ctx.https_only,
+        };
+        {
+            let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() >= MAX_STREAM_SESSIONS {
+                guard.pop_front();
+            }
+            guard.push_back(session);
+        }
+
+        Ok(format!(
+            "http://127.0.0.1:{port}/stream/{token}/{encoded_name}"
+        ))
+    }
+
+    async fn ensure_started(self: &Arc<Self>) -> Result<u16, CoreError> {
+        let me = Arc::clone(self);
+        self.bound_port
+            .get_or_try_init(move || async move {
+                let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+                let listener = TcpListener::bind(addr)
+                    .await
+                    .map_err(|err| CoreError::Network(format!("启动本地视频流代理失败：{err}")))?;
+                let port = listener
+                    .local_addr()
+                    .map_err(|err| CoreError::Network(format!("读取流代理端口失败：{err}")))?
+                    .port();
+                let auth_for_loop = Arc::clone(&me.auth_service);
+                let sessions_for_loop = Arc::clone(&me.sessions);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let auth = Arc::clone(&auth_for_loop);
+                        let sessions = Arc::clone(&sessions_for_loop);
+                        tokio::spawn(async move {
+                            handle_player_connection(socket, auth, sessions).await;
+                        });
+                    }
+                });
+                Ok(port)
+            })
+            .await
+            .copied()
+    }
+}
+
+/// 判断文件名是否为常见可流式播放的视频格式。
+#[must_use]
+pub fn is_video_filename(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "flv"
+            | "m4v"
+            | "ts"
+            | "m2ts"
+            | "wmv"
+            | "mpg"
+            | "mpeg"
+            | "3gp"
+            | "rmvb"
+            | "rm"
+            | "vob"
+    )
+}
+
+fn infer_media_mime(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "ts" | "m2ts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn percent_encode_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() * 2);
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if out.is_empty() {
+        "video.mp4".to_owned()
+    } else {
+        out
+    }
+}
+
+fn is_baidu_cookie_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "baidu.com"
+        || lower.ends_with(".baidu.com")
+        || lower == "baidupcs.com"
+        || lower.ends_with(".baidupcs.com")
+}
+
+fn should_attach_stream_cookie(url: &Url, https_only: bool) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if is_baidu_cookie_host(host) {
+        return url.scheme() == "https" || !https_only;
+    }
+    let lower = host.to_ascii_lowercase();
+    !https_only && (lower == "127.0.0.1" || lower == "localhost")
+}
+
+async fn send_upstream_request(
+    client: &Client,
+    initial_url: &str,
+    auth_cookie: &SecretString,
+    range_header: Option<&str>,
+    is_head: bool,
+    https_only: bool,
+) -> Result<reqwest::Response, CoreError> {
+    let mut current_url =
+        Url::parse(initial_url).map_err(|_| CoreError::Network("视频流上游地址无效".to_owned()))?;
+    for _ in 0..=MAX_STREAM_REDIRECTS {
+        if https_only
+            && current_url.scheme() == "http"
+            && current_url.host_str().is_some_and(is_baidu_cookie_host)
+        {
+            let _ = current_url.set_scheme("https");
+        }
+        let mut req = if is_head {
+            client.head(current_url.clone())
+        } else {
+            client.get(current_url.clone())
+        };
+        req = req.header(USER_AGENT, MOBILE_USER_AGENT);
+        if let Some(range) = range_header {
+            req = req.header(RANGE, range);
+        }
+        if should_attach_stream_cookie(&current_url, https_only) {
+            let cookie_header = build_sensitive_cookie_header(auth_cookie.expose_secret())?;
+            req = req.header("Cookie", cookie_header);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| CoreError::Network(format!("请求云端视频流失败：{err}")))?;
+        let status = resp.status();
+        if status.is_redirection()
+            && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+            && let Ok(next) = current_url.join(loc)
+        {
+            current_url = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(CoreError::Network("视频流重定向次数过多".to_owned()))
+}
+
+async fn write_simple_status(socket: &mut TcpStream, code: u16, reason: &str) {
+    let resp =
+        format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = socket.write_all(resp.as_bytes()).await;
+}
+
+async fn handle_player_connection(
+    mut socket: TcpStream,
+    auth_service: Arc<AuthService>,
+    sessions: Arc<Mutex<VecDeque<StreamSession>>>,
+) {
+    let mut raw = Vec::with_capacity(1024);
+    let mut buf = [0_u8; 2048];
+    let head_end = loop {
+        let Ok(n) = socket.read(&mut buf).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_REQUEST_HEADER_BYTES {
+            write_simple_status(&mut socket, 431, "Request Header Fields Too Large").await;
+            return;
+        }
+    };
+
+    let head_text = String::from_utf8_lossy(&raw[..head_end]);
+    let mut lines = head_text.lines();
+    let Some(req_line) = lines.next() else {
+        write_simple_status(&mut socket, 400, "Bad Request").await;
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let is_head = match method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => {
+            write_simple_status(&mut socket, 405, "Method Not Allowed").await;
+            return;
+        }
+    };
+
+    let path_only = target.split('?').next().unwrap_or("");
+    let token = path_only
+        .strip_prefix("/stream/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    if token.is_empty() {
+        write_simple_status(&mut socket, 404, "Not Found").await;
+        return;
+    }
+
+    let range_header = lines.find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("range") {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+        None
+    });
+
+    let mut session = {
+        let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.iter().find(|s| s.token == token).cloned()
+    };
+    let Some(mut active) = session.take() else {
+        write_simple_status(&mut socket, 404, "Not Found").await;
+        return;
+    };
+
+    let Ok(client) = auth_service.http1_client() else {
+        write_simple_status(&mut socket, 502, "Bad Gateway").await;
+        return;
+    };
+
+    let mut upstream_resp = None;
+    for refresh_round in 0..2 {
+        for url in &active.urls {
+            match send_upstream_request(
+                &client,
+                url,
+                &active.auth_cookie,
+                range_header.as_deref(),
+                is_head,
+                active.https_only,
+            )
+            .await
+            {
+                Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 416 => {
+                    upstream_resp = Some(resp);
+                    break;
+                }
+                Ok(resp) => {
+                    debug!(
+                        status = resp.status().as_u16(),
+                        "视频流候选节点返回非成功状态，尝试切换节点"
+                    );
+                }
+                Err(err) => {
+                    debug!(error = %err, "视频流候选节点请求失败，尝试切换节点");
+                }
+            }
+        }
+        if upstream_resp.is_some() || refresh_round == 1 {
+            break;
+        }
+        // 直链可能过期，自动重新解析直链并更新会话缓存。
+        if let Ok(fresh) = auth_service
+            .locate_active_download_context(&active.remote_path)
+            .await
+            && !fresh.urls.is_empty()
+        {
+            active.urls = fresh.urls;
+            active.auth_cookie = fresh.auth_cookie;
+            let mut guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = guard.iter_mut().find(|s| s.token == active.token) {
+                slot.urls.clone_from(&active.urls);
+                slot.auth_cookie = active.auth_cookie.clone();
+            }
+        }
+    }
+
+    let Some(mut resp) = upstream_resp else {
+        warn!("所有云端视频流候选节点均不可用");
+        write_simple_status(&mut socket, 502, "Bad Gateway").await;
+        return;
+    };
+
+    let status = resp.status();
+    let reason = status.canonical_reason().unwrap_or("OK");
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.eq_ignore_ascii_case("application/octet-stream"))
+        .unwrap_or_else(|| infer_media_mime(&active.file_name));
+
+    let mut header_out = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+        status.as_u16()
+    );
+    if let Some(len) = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+    {
+        header_out.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(cr) = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+    {
+        header_out.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    header_out.push_str("\r\n");
+
+    if socket.write_all(header_out.as_bytes()).await.is_err() {
+        return;
+    }
+    if is_head {
+        let _ = socket.flush().await;
+        return;
+    }
+
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if socket.write_all(&chunk).await.is_err() {
+            // 播放器拖动进度条或关闭连接时立刻停止向上游拉流。
+            break;
+        }
+    }
+    let _ = socket.flush().await;
+}
