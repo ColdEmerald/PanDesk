@@ -7,18 +7,21 @@ mod assets;
 mod backend;
 mod image_decode;
 mod logging;
+mod single_instance;
 mod theme;
+mod tray;
 mod ui;
 
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use directories::ProjectDirs;
 use directories::UserDirs;
 use gpui_kit::AppContext;
 use gpui_kit::Bounds;
-use gpui_kit::TaskExt;
 use gpui_kit::WindowBackgroundAppearance;
 use gpui_kit::WindowBounds;
 use gpui_kit::WindowOptions;
@@ -31,6 +34,7 @@ use pandesk_core::DownloadManager;
 use pandesk_core::EncryptionVault;
 use pandesk_core::FileCredentialStore;
 use pandesk_core::FolderIndexStore;
+use pandesk_core::NavSection;
 use pandesk_core::PreviewDiskCache;
 use pandesk_core::UploadManager;
 use tracing_subscriber::layer::SubscriberExt;
@@ -43,9 +47,13 @@ use crate::backend::BackendRuntime;
 use crate::logging::LogLayer;
 use crate::logging::LogStore;
 use crate::logging::build_env_filter;
+use crate::single_instance::AcquireOutcome;
+use crate::single_instance::SingleInstanceGuard;
 use crate::theme::apply_theme_preference;
 use crate::theme::install_themes;
 use crate::theme::layout;
+use crate::tray::DesktopTray;
+use crate::tray::TrayAction;
 use crate::ui::PanDeskShell;
 use crate::ui::ShellPaths;
 
@@ -94,6 +102,14 @@ fn resolve_vault_path() -> PathBuf {
         dirs.data_local_dir().join("vault.json")
     } else {
         PathBuf::from("vault.json")
+    }
+}
+
+fn resolve_instance_lock_path() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "pandesk", "PanDesk") {
+        dirs.data_local_dir().join("instance.lock")
+    } else {
+        PathBuf::from("instance.lock")
     }
 }
 
@@ -215,14 +231,31 @@ fn main() {
         }
     };
     let log_store = init_logging(&config);
+    // 单实例检测：若已有 PanDesk 正在运行，立即唤醒原窗口并优雅退出当前进程。
+    let instance_lock_path = resolve_instance_lock_path();
+    let (_single_instance_guard, wake_rx) = match SingleInstanceGuard::acquire(instance_lock_path) {
+        Ok(AcquireOutcome::Primary { guard, wake_rx }) => (Some(guard), Some(wake_rx)),
+        Ok(AcquireOutcome::NotifiedExisting) => {
+            tracing::info!("检测到已有 PanDesk 实例运行中，已发送窗口置前唤醒信号，当前进程退出");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!("单实例锁初始化失败，降级允许继续启动：{err}");
+            (None, None)
+        }
+    };
+
     tracing::info!(
         log_dir = %log_store.log_dir().display(),
         file_enabled = config.logging.enabled,
         level = config.logging.level.label(),
+        close_to_tray = config.close_to_tray,
         "PanDesk 启动日志系统已就绪"
     );
     let initial_theme = config.theme;
     let enable_mica = config.enable_mica;
+    let close_to_tray_flag = Arc::new(AtomicBool::new(config.close_to_tray));
+    let force_quit_flag = Arc::new(AtomicBool::new(false));
 
     let accounts_path = resolve_accounts_path();
     let credential_store = Arc::new(FileCredentialStore::new(accounts_path));
@@ -313,8 +346,42 @@ fn main() {
             let default_download_dir_for_window = default_download_dir.clone();
             let log_store_for_window = Arc::clone(&log_store);
             let backend_for_window = backend_client.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let close_to_tray_for_shell = Arc::clone(&close_to_tray_flag);
+            let close_to_tray_for_hook = Arc::clone(&close_to_tray_flag);
+            let force_quit_for_hook = Arc::clone(&force_quit_flag);
+            let force_quit_for_tray = Arc::clone(&force_quit_flag);
+
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            // 在主线程安装 Windows 系统托盘（复用 GPUI 主线程 Win32 消息循环）。
+            let tray_setup = match DesktopTray::install() {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    tracing::warn!("系统托盘初始化失败，已降级为常规窗口模式：{err}");
+                    None
+                }
+            };
+            let tray_available = tray_setup.is_some();
+
+            let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
                 apply_theme_preference(initial_theme, Some(window), cx);
+                window.on_window_should_close(cx, move |window, _cx| {
+                    if force_quit_for_hook.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    if tray_available && close_to_tray_for_hook.load(Ordering::Acquire) {
+                        tracing::info!("关闭按钮已拦截：主窗口最小化至系统托盘继续后台运行");
+                        window.minimize_window();
+                        return false;
+                    }
+                    true
+                });
+
                 let shell = cx.new(|cx| {
                     PanDeskShell::new(
                         config_for_window,
@@ -324,6 +391,7 @@ fn main() {
                             cache_dir: cache_dir_for_window,
                             index_dir: index_dir_for_window,
                             default_download_dir: default_download_dir_for_window,
+                            close_to_tray_flag: close_to_tray_for_shell,
                         },
                         log_store_for_window,
                         backend_for_window,
@@ -334,8 +402,66 @@ fn main() {
                 let focus_handle = shell.read(cx).focus_handle.clone();
                 window.focus(&focus_handle, cx);
                 shell
+            });
+
+            cx.spawn(async move |cx| {
+                let (window_handle, shell_entity) = match open_task.await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::error!("主窗口创建失败：{err}");
+                        return;
+                    }
+                };
+
+                // 监听二次启动的单实例唤醒信号，置前并恢复主窗口。
+                if let Some(wake_rx) = wake_rx {
+                    cx.spawn(async move |cx| {
+                        while wake_rx.recv().await.is_ok() {
+                            tracing::info!("收到单实例唤醒请求，恢复并置前主窗口");
+                            let _ = cx.update_window(window_handle, |_, window, _| {
+                                window.activate_window();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+
+                // 持有系统托盘图标并零轮询响应托盘点击与右键菜单动作。
+                if let Some((_tray_guard, tray_rx)) = tray_setup {
+                    while let Ok(action) = tray_rx.recv().await {
+                        match action {
+                            TrayAction::ShowMain => {
+                                let _ = cx.update_window(window_handle, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                            TrayAction::OpenTransfers => {
+                                shell_entity.update(cx, |shell, cx| {
+                                    shell.navigate_to(NavSection::Transfers, cx);
+                                });
+                                let _ = cx.update_window(window_handle, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                            TrayAction::OpenBackup => {
+                                shell_entity.update(cx, |shell, cx| {
+                                    shell.navigate_to(NavSection::AutoBackup, cx);
+                                });
+                                let _ = cx.update_window(window_handle, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                            TrayAction::Quit => {
+                                tracing::info!("收到系统托盘退出命令，正在优雅关闭 PanDesk");
+                                force_quit_for_tray.store(true, Ordering::Release);
+                                cx.update(|cx| cx.quit());
+                                break;
+                            }
+                        }
+                    }
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 
     backend_runtime.shutdown();

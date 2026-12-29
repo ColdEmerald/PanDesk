@@ -566,6 +566,26 @@ fn render_general_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) 
         cx,
     );
 
+    let close_to_tray = shell.snapshot.config.close_to_tray;
+    let tray_group = setting_group(
+        "窗口与系统托盘",
+        vec![setting_group_row(
+            "关闭窗口时最小化至系统托盘",
+            "开启后点击窗口关闭按钮时最小化驻留托盘以维持后台传输与自动备份；完全退出请右键托盘图标选择「退出 PanDesk」。",
+            render_switch_with_state(
+                "switch-close-to-tray",
+                close_to_tray,
+                |this, checked: &bool, _, cx| {
+                    this.set_close_to_tray(*checked, cx);
+                },
+                cx,
+            ),
+            true,
+            cx,
+        )],
+        cx,
+    );
+
     let include_title_header = shell.snapshot.config.share.include_title_header;
     let share_format_group = setting_group(
         "分享链接格式",
@@ -593,9 +613,10 @@ fn render_general_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) 
         .gap(spacing::XL)
         .child(render_section_header(
             "通用",
-            "管理启动自动签到、每日成长任务与分享链接复制格式。",
+            "管理窗口托盘驻留、启动自动签到、每日成长任务与分享链接复制格式。",
             cx,
         ))
+        .child(tray_group)
         .child(checkin_group)
         .child(share_format_group)
         .into_any_element()

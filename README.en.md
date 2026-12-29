@@ -54,7 +54,7 @@
 
 ## Quick Start (Portable)
 
-1. Go to [Releases](https://github.com/ColdEmerald/PanDesk/releases) and download `PanDesk-v0.1.0-windows-x86_64.zip`.
+1. Go to [Releases](https://github.com/ColdEmerald/PanDesk/releases) and download `PanDesk-v0.2.0-windows-x86_64.zip`.
 2. Extract to any directory and double-click `PanDesk.exe` (caches and indexes are stored alongside the executable by default to keep it portable and clean).
 3. Open **Accounts** and sign in with QR code or Cookie to get started.
 

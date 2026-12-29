@@ -279,6 +279,8 @@ pub struct AppConfig {
     pub theme: ThemePreference,
     /// 是否在支持的平台上启用 Windows 11 Mica 材质。
     pub enable_mica: bool,
+    /// 点击窗口关闭按钮时是否最小化至系统托盘继续后台运行。
+    pub close_to_tray: bool,
     /// 下载配置。
     pub download: DownloadConfig,
     /// 上传配置。
@@ -305,6 +307,7 @@ impl Default for AppConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             theme: ThemePreference::default(),
             enable_mica: true,
+            close_to_tray: true,
             download: DownloadConfig::default(),
             upload: UploadConfig::default(),
             encryption: EncryptionConfig::default(),

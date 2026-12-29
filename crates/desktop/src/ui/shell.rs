@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use gpui_kit::AnyElement;
@@ -402,6 +404,8 @@ pub struct PanDeskShell {
     pub files_scroll_handle: UniformListScrollHandle,
     /// 后台运行时桥接客户端。
     backend: BackendClient,
+    /// 与窗口关闭拦截回调共享的「关闭时最小化至托盘」实时标志。
+    close_to_tray_flag: Arc<AtomicBool>,
     /// 持有事件消费循环任务句柄，销毁时自动取消。
     _event_loop: Task<()>,
     /// 当前扫码会话代际号。
@@ -483,6 +487,8 @@ pub struct ShellPaths {
     pub index_dir: PathBuf,
     /// 默认本地下载目录（系统下载目录 `PanDesk` 子目录）。
     pub default_download_dir: PathBuf,
+    /// 与窗口关闭拦截回调共享的「关闭时最小化至托盘」实时标志。
+    pub close_to_tray_flag: Arc<AtomicBool>,
 }
 
 impl PanDeskShell {
@@ -668,6 +674,7 @@ impl PanDeskShell {
             focus_handle: cx.focus_handle(),
             files_scroll_handle: UniformListScrollHandle::new(),
             backend,
+            close_to_tray_flag: paths.close_to_tray_flag,
             _event_loop: event_loop,
             qr_generation: 0,
             qr_image: None,
@@ -2324,6 +2331,18 @@ impl PanDeskShell {
             "已开启每日答题联动"
         } else {
             "已关闭每日答题联动"
+        };
+        self.persist_config(msg, cx);
+    }
+
+    /// 开关「关闭窗口时最小化至系统托盘」并即时同步窗口拦截行为。
+    pub fn set_close_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.close_to_tray = enabled;
+        self.close_to_tray_flag.store(enabled, Ordering::Release);
+        let msg = if enabled {
+            "已开启：点击关闭按钮时将最小化至系统托盘继续后台运行"
+        } else {
+            "已关闭：点击关闭按钮时将直接退出 PanDesk"
         };
         self.persist_config(msg, cx);
     }

@@ -54,7 +54,7 @@
 
 ## 快速使用（便携版）
 
-1. 前往 [Releases](https://github.com/ColdEmerald/PanDesk/releases) 下载 `PanDesk-v0.1.0-windows-x86_64.zip`。
+1. 前往 [Releases](https://github.com/ColdEmerald/PanDesk/releases) 下载 `PanDesk-v0.2.0-windows-x86_64.zip`。
 2. 解压至任意目录，直接双击运行 `PanDesk.exe`（缓存与索引默认放在程序目录旁，保持便携干净）。
 3. 在「账号管理」中使用扫码或 Cookie 登录即可开始使用。
 
