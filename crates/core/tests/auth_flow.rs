@@ -9,7 +9,12 @@ use pandesk_core::AccountHealth;
 use pandesk_core::AccountId;
 use pandesk_core::AuthService;
 use pandesk_core::BaiduEndpoints;
+use pandesk_core::CoreError;
+use pandesk_core::DownloadConfig;
+use pandesk_core::DownloadManager;
 use pandesk_core::FileCategory;
+use pandesk_core::FileEntry;
+use pandesk_core::FsId;
 use pandesk_core::MemoryCredentialStore;
 use pandesk_core::QrPollState;
 use pandesk_core::RemotePath;
@@ -17,6 +22,8 @@ use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::build_http_client;
 use pandesk_core::sanitize_reqwest_error;
+use serde_json::{Value, json};
+use tempfile::tempdir;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -636,6 +643,334 @@ async fn web_quota_warmup_forwards_ptoken_separates_stoken_and_calls_login_statu
     assert_eq!(snap.accounts[0].quota.total_bytes, 2_199_023_255_552);
     assert_eq!(snap.accounts[0].quota.used_bytes, 2048);
     assert!(saw_login_status.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn folder_scan_paginates_bfs_and_includes_nested_files_from_later_pages() {
+    let service = folder_mock(|line| {
+        if line.contains("method=listall") {
+            json!({"errno":31034})
+        } else if line.contains("dir=%2Fdocs%2Fsub&") {
+            json!({"errno":0,"list":[{"fs_id":1002,"path":"/docs/sub/leaf","size":7}]})
+        } else if line.contains("page=1&") {
+            let rows: Vec<_> = (1..=1000)
+                .map(|id| json!({"fs_id":id,"path":format!("/docs/{id}"),"size":1}))
+                .collect();
+            json!({"errno":0,"list":rows})
+        } else if line.contains("page=2&") {
+            json!({"errno":0,"has_more":"1","list":[
+                {"fs_id":1000,"path":"/docs/1000","size":1},
+                {"fs_id":1001,"path":"/docs/sub","isdir":1}
+            ]})
+        } else if line.contains("page=3&") {
+            json!({"errno":0,"has_more":false,"list":[{"fs_id":1003,"path":"/docs/last","size":3}]})
+        } else {
+            json!({"errno":-6})
+        }
+    })
+    .await;
+    let dir = RemotePath::try_new("/docs").expect("valid path");
+    let (stats, _) = service
+        .calculate_active_folder_subtree(&dir)
+        .await
+        .expect("stats");
+    assert_eq!(
+        (
+            stats.root.total_bytes,
+            stats.root.file_count,
+            stats.root.dir_count
+        ),
+        (1010, 1002, 1)
+    );
+    assert!(!stats.root.truncated);
+    assert_eq!(stats.children[0].summary.total_bytes, 7);
+    let files = service
+        .collect_active_folder_files(&dir)
+        .await
+        .expect("files");
+    assert_eq!(files.len(), 1002);
+    assert!(files.iter().any(|f| f.path.as_str() == "/docs/sub/leaf"));
+    assert!(files.iter().any(|f| f.path.as_str() == "/docs/last"));
+}
+
+async fn folder_mock(handler: impl Fn(&str) -> Value + Send + Sync + 'static) -> AuthService {
+    let profile_calls = AtomicUsize::new(0);
+    let base = spawn_mock_server(move |line, _| {
+        let body = if line.contains("/membership/user/info") {
+            let uk = if profile_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                40005
+            } else {
+                40004
+            };
+            json!({"errno":0,"user_info":{"uk":uk,"username":"demo"},"total":2048,"used":100})
+        } else if line.contains("method=list") {
+            handler(&line)
+        } else {
+            json!({"errno":404})
+        };
+        (
+            "200 OK".to_owned(),
+            "Content-Type: application/json\r\n".to_owned(),
+            body.to_string().into_bytes(),
+        )
+    })
+    .await;
+    let service = AuthService::with_options(
+        Arc::new(MemoryCredentialStore::new()),
+        BaiduEndpoints::with_base_url(&base),
+        None,
+        false,
+        Duration::from_millis(20),
+    );
+    service
+        .import_cookie("BDUSS=MOCK_FOLDER")
+        .await
+        .expect("mock account");
+    service
+}
+
+#[tokio::test]
+async fn folder_scan_restriction_is_shared_only_within_one_account_login() {
+    for errno in [json!(31034), json!(20020), json!("31034")] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let service = folder_mock(move |line| {
+            if line.contains("method=listall") {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return json!({"errno":errno,"list":[]});
+                }
+                return json!({"errno":0,"list":[{"fs_id":42,"path":"/docs/recursive","size":42}]});
+            }
+            json!({"errno":0,"list":[{"fs_id":1,"path":"/docs/by-dir","size":1}]})
+        })
+        .await;
+        let dir = RemotePath::try_new("/docs").expect("valid path");
+        let first = service.active_account_id().await.expect("first account");
+        let (stats, _) = service
+            .calculate_active_folder_size(&dir)
+            .await
+            .expect("fallback");
+        assert_eq!(stats.total_bytes, 1);
+        let files = service
+            .collect_active_folder_files(&dir)
+            .await
+            .expect("cached fallback");
+        assert_eq!(files[0].name, "by-dir");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        service
+            .import_cookie("BDUSS=MOCK_SECOND")
+            .await
+            .expect("second login");
+        assert_ne!(service.active_account_id().await.as_ref(), Some(&first));
+        let files = service
+            .collect_active_folder_files(&dir)
+            .await
+            .expect("second account");
+        assert_eq!(files[0].name, "recursive");
+        service.switch_account(&first).await.expect("switch back");
+        let (stats, _) = service
+            .calculate_active_folder_size(&dir)
+            .await
+            .expect("still restricted");
+        assert_eq!(stats.total_bytes, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        service
+            .import_cookie("BDUSS=MOCK_UPDATED")
+            .await
+            .expect("new login for first account");
+        assert_eq!(service.active_account_id().await.as_ref(), Some(&first));
+        let (stats, _) = service
+            .calculate_active_folder_size(&dir)
+            .await
+            .expect("retry after login");
+        assert_eq!(stats.total_bytes, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
+async fn folder_scan_discards_download_list_if_account_changes_in_flight() {
+    let entered = Arc::new(Notify::new());
+    let signal = Arc::clone(&entered);
+    let service = folder_mock(move |_| {
+        signal.notify_one();
+        json!({"errno":0,"list":[{"fs_id":42,"path":"/docs/file","size":42}]})
+    })
+    .await;
+    let first = service.active_account_id().await.expect("first account");
+    service
+        .import_cookie("BDUSS=MOCK_SECOND")
+        .await
+        .expect("second account");
+    let dir = RemotePath::try_new("/docs").expect("valid path");
+    let scan = service.collect_active_folder_files(&dir);
+    tokio::pin!(scan);
+    tokio::select! {
+        biased;
+        _ = entered.notified() => {}
+        result = &mut scan => panic!("scan finished before mock response: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("scan did not start"),
+    }
+    service
+        .switch_account(&first)
+        .await
+        .expect("switch account");
+    let err = scan.await.expect_err("stale download list");
+    assert!(matches!(err, CoreError::Transfer(_)) && err.to_string().contains("账号已切换"));
+}
+
+#[tokio::test]
+async fn folder_scan_propagates_expiry_rate_limit_and_verification_without_bfs() {
+    for (errno, category) in [
+        (-6, "session_expired"),
+        (31066, "rate_limited"),
+        (132, "risk_control"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let service = folder_mock(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            json!({"errno":errno})
+        })
+        .await;
+        let err = service
+            .collect_active_folder_files(&RemotePath::root())
+            .await
+            .expect_err("must stop");
+        assert_eq!(err.category(), category);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn folder_scan_never_queues_partial_results_when_paging_stalls() {
+    for recursive in [false, true] {
+        let service = folder_mock(move |line| {
+            if !recursive && line.contains("method=listall") {
+                return json!({"errno":20020});
+            }
+            json!({"errno":0,"has_more":true,"cursor":0,"list":[
+                {"fs_id":1,"path":"/docs/first","size":1}
+            ]})
+        })
+        .await;
+        let dir = RemotePath::try_new("/docs").expect("valid path");
+        let (summary, _) = service
+            .calculate_active_folder_size(&dir)
+            .await
+            .expect("stats");
+        assert!(summary.truncated, "unexpected exact size: {summary:?}");
+        assert_eq!(summary.file_count, 1);
+        let tmp = tempdir().expect("scratch directory");
+        let target = tmp.path().join("downloads");
+        let manager = DownloadManager::new(
+            Arc::new(service),
+            tmp.path().join("queue.json"),
+            DownloadConfig::default(),
+        );
+        let folder = FileEntry {
+            fs_id: FsId::new(42),
+            name: "docs".into(),
+            path: dir,
+            is_dir: true,
+            category: FileCategory::Folder,
+            size_bytes: 0,
+            modified_at: 0,
+            md5: None,
+            thumb_url: None,
+            is_encrypted: false,
+        };
+        let err = manager
+            .enqueue_folder(&folder, &target)
+            .await
+            .expect_err("partial folder must not queue");
+        assert!(matches!(err, CoreError::Transfer(_)), "{err}");
+        assert!(manager.snapshot().0.is_empty());
+        assert!(!target.exists());
+    }
+}
+
+#[tokio::test]
+async fn folder_scan_reports_directory_cap_instead_of_returning_partial_files() {
+    let service = folder_mock(|line| {
+        if line.contains("method=listall") {
+            json!({"errno":31034})
+        } else if line.contains("dir=%2Fdocs&") {
+            let mut rows: Vec<_> = (1..=40)
+                .map(|id| json!({"fs_id":id,"path":format!("/docs/{id}"),"isdir":1}))
+                .collect();
+            rows.push(json!({"fs_id":41,"path":"/docs/file","size":123}));
+            json!({"errno":0,"list":rows})
+        } else {
+            json!({"errno":0,"list":[]})
+        }
+    })
+    .await;
+    let dir = RemotePath::try_new("/docs").expect("valid path");
+    let (stats, _) = service
+        .calculate_active_folder_subtree(&dir)
+        .await
+        .expect("stats");
+    assert!(stats.root.truncated);
+    assert_eq!(stats.root.total_bytes, 123);
+    assert!(stats.children.iter().all(|child| child.summary.truncated));
+    let err = service
+        .collect_active_folder_files(&dir)
+        .await
+        .expect_err("directory limit");
+    assert!(
+        matches!(err, CoreError::Transfer(_)) && err.to_string().contains("上限"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn folder_scan_distinguishes_last_allowed_page_from_overflow() {
+    for (recursive, limit) in [(true, 20_usize), (false, 40_usize)] {
+        for more_after_limit in [true, false] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            let service = folder_mock(move |line| {
+                if !recursive && line.contains("method=listall") {
+                    return json!({"errno":31034});
+                }
+                let page = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                json!({
+                    "errno":0, "cursor":page.to_string(), "has_more":page < limit || more_after_limit,
+                    "list":[{"fs_id":page,"path":format!("/docs/{page}"),"size":1}]
+                })
+            }).await;
+            let dir = RemotePath::try_new("/docs").expect("valid path");
+            let files = service.collect_active_folder_files(&dir).await;
+            assert_eq!(calls.load(Ordering::SeqCst), limit);
+            if more_after_limit {
+                assert!(matches!(files, Err(CoreError::Transfer(_))), "{files:?}");
+            } else {
+                assert_eq!(files.expect("exact boundary").len(), limit);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn folder_scan_rejects_invalid_or_missing_file_lists_and_paths() {
+    for payload in [
+        json!({"errno":0}),
+        json!([]),
+        json!({"errno":0,"list":[
+            {"fs_id":1,"path":"/docs/file"}, {"fs_id":2,"path":"/docs/../invalid"}
+        ]}),
+    ] {
+        let service = folder_mock(move |_| payload.clone()).await;
+        let dir = RemotePath::try_new("/docs").expect("valid path");
+        let result = service.collect_active_folder_files(&dir).await;
+        assert!(
+            result.is_err(),
+            "bad response must not produce a file list: {result:?}"
+        );
+    }
 }
 
 #[tokio::test]

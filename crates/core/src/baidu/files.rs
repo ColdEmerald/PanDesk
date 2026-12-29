@@ -38,8 +38,8 @@ const LISTALL_PAGE_LIMIT: u32 = 1000;
 /// `listall` 最大翻页次数（单文件夹最多扫描 `20,000` 条记录以防超深目录拖垮接口）。
 const MAX_LISTALL_PAGES: usize = 20;
 
-/// BFS 回退模式最多扫描的目录数（防止触发百度接口风控）。
-const MAX_BFS_DIRS: usize = 40;
+/// 逐目录扫描的总请求预算，翻页同样消耗一次请求。
+const MAX_BFS_REQUESTS: usize = 40;
 
 /// 文件夹占用大小统计结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -225,6 +225,25 @@ pub async fn fetch_file_list(
     stoken: Option<&SecretString>,
     options: &ListOptions<'_>,
 ) -> Result<Vec<FileEntry>, CoreError> {
+    let mut json = fetch_directory_page(client, endpoints, bduss, stoken, options).await?;
+    let raw_items: Vec<RawFileItem> = json
+        .get_mut("list")
+        .map(Value::take)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| CoreError::Network("文件列表条目格式异常".to_owned()))?
+        .unwrap_or_default();
+
+    Ok(raw_items.into_iter().filter_map(convert_raw_item).collect())
+}
+
+async fn fetch_directory_page(
+    client: &Client,
+    endpoints: &BaiduEndpoints,
+    bduss: &SecretString,
+    stoken: Option<&SecretString>,
+    options: &ListOptions<'_>,
+) -> Result<Value, CoreError> {
     let order = match options.sort_field {
         SortField::Name => "name",
         SortField::Size => "size",
@@ -264,20 +283,21 @@ pub async fn fetch_file_list(
         .await
         .map_err(|err| sanitize_reqwest_error("解析文件列表响应失败", &err))?;
 
-    let errno = json["errno"].as_i64().unwrap_or(0);
+    let errno = directory_errno(&json)?;
     if errno != 0 {
         return Err(map_baidu_errno(errno, "获取文件列表失败"));
     }
 
-    let raw_items: Vec<RawFileItem> = json
-        .get("list")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| CoreError::Network("文件列表条目格式异常".to_owned()))?
-        .unwrap_or_default();
+    Ok(json)
+}
 
-    Ok(raw_items.into_iter().filter_map(convert_raw_item).collect())
+fn directory_errno(json: &Value) -> Result<i64, CoreError> {
+    let Some(code) = json.get("errno") else {
+        return Ok(0);
+    };
+    code.as_i64()
+        .or_else(|| code.as_str()?.trim().parse().ok())
+        .ok_or_else(|| CoreError::Network("目录接口返回了无效的状态码".to_owned()))
 }
 
 /// 按关键字递归搜索网盘文件。
@@ -380,17 +400,45 @@ fn now_unix_secs() -> i64 {
         .map_or(0, |dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn parse_has_more(value: &Value) -> bool {
-    match value.get("has_more") {
-        Some(v) => v.as_bool().unwrap_or_else(|| v.as_i64() == Some(1)),
-        None => false,
+struct FolderScan<T> {
+    items: Vec<T>,
+    incomplete: Option<&'static str>,
+}
+
+impl<T> FolderScan<T> {
+    fn into_complete(self) -> Result<Vec<T>, CoreError> {
+        if let Some(reason) = self.incomplete {
+            return Err(CoreError::Transfer(format!(
+                "{reason}，未能完整扫描文件夹，未加入下载队列。请分批选择子文件夹下载。"
+            )));
+        }
+        Ok(self.items)
     }
 }
 
-fn parse_cursor(value: &Value) -> Option<u64> {
-    let raw = value.get("cursor")?;
-    raw.as_u64()
-        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+fn scan_page<T: serde::de::DeserializeOwned>(
+    json: &mut Value,
+) -> Result<(Vec<T>, bool), CoreError> {
+    let list = json.get_mut("list").map(Value::take).unwrap_or_default();
+    let items: Vec<T> = serde_json::from_value(list)
+        .map_err(|_| CoreError::Network("文件夹扫描响应缺少有效的条目列表".to_owned()))?;
+    // 未返回分页标记时，满页必须继续查询；不能用去重后的数量推断是否到末页。
+    let more = match json.get("has_more").or_else(|| json.get("hasmore")) {
+        None => items.len() >= LISTALL_PAGE_LIMIT as usize,
+        Some(Value::Bool(more)) => *more,
+        Some(value) if value == 1 || value == "1" || value == "true" => true,
+        Some(value) if value == 0 || value == "0" || value == "false" => false,
+        Some(_) => return Err(CoreError::Network("文件夹分页标记异常".to_owned())),
+    };
+    Ok((items, more))
+}
+
+fn next_cursor(value: &Value, start: u64, batch_len: u64) -> Option<u64> {
+    match value.get("cursor") {
+        None => start.checked_add(batch_len),
+        Some(raw) => raw.as_u64().or_else(|| raw.as_str()?.trim().parse().ok()),
+    }
+    .filter(|&cursor| cursor > start)
 }
 
 fn aggregate_subtree_entries(
@@ -477,21 +525,31 @@ fn aggregate_subtree_entries(
     FolderSubtreeStats { root, children }
 }
 
-async fn calculate_folder_subtree_listall(
+enum ListAllError {
+    Restricted(i64),
+    Other(CoreError),
+}
+
+impl From<CoreError> for ListAllError {
+    fn from(err: CoreError) -> Self {
+        Self::Other(err)
+    }
+}
+
+async fn scan_listall(
     client: &Client,
     endpoints: &BaiduEndpoints,
     bduss: &SecretString,
     stoken: Option<&SecretString>,
     dir: &RemotePath,
-) -> Result<FolderSubtreeStats, CoreError> {
+) -> Result<FolderScan<CollectedTreeItem>, ListAllError> {
     let limit_str = LISTALL_PAGE_LIMIT.to_string();
     let cookie = build_auth_cookie(bduss, stoken);
     let mut seen_ids = HashSet::new();
-    let mut collected = Vec::new();
+    let mut items = Vec::new();
     let mut start: u64 = 0;
-    let mut truncated = false;
 
-    for page_idx in 0..MAX_LISTALL_PAGES {
+    for _ in 0..MAX_LISTALL_PAGES {
         let start_str = start.to_string();
         let cookie_header = build_sensitive_cookie_header(&cookie)?;
         let resp = client
@@ -509,27 +567,22 @@ async fn calculate_folder_subtree_listall(
             .header("User-Agent", DEFAULT_USER_AGENT)
             .send()
             .await
-            .map_err(|err| sanitize_reqwest_error("统计文件夹大小失败", &err))?;
+            .map_err(|err| sanitize_reqwest_error("递归扫描文件夹失败", &err))?;
 
-        let json: Value = resp
+        let mut json: Value = resp
             .json()
             .await
-            .map_err(|err| sanitize_reqwest_error("解析文件夹大小响应失败", &err))?;
+            .map_err(|err| sanitize_reqwest_error("解析递归扫描响应失败", &err))?;
 
-        let errno = json["errno"].as_i64().unwrap_or(0);
-        if errno != 0 {
-            return Err(map_baidu_errno(errno, "统计文件夹大小失败"));
+        match directory_errno(&json)? {
+            0 => {}
+            code @ (31034 | 20020) => return Err(ListAllError::Restricted(code)),
+            code => return Err(map_baidu_errno(code, "递归扫描文件夹失败").into()),
         }
 
-        let raw_items: Vec<RawListAllItem> = json
-            .get("list")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|_| CoreError::Network("文件夹统计响应条目格式异常".to_owned()))?
-            .unwrap_or_default();
-
+        let (raw_items, more) = scan_page::<RawListAllItem>(&mut json)?;
         let batch_len = raw_items.len() as u64;
+        let previous_len = items.len();
         for item in raw_items {
             if !seen_ids.insert(item.fs_id) {
                 continue;
@@ -539,7 +592,7 @@ async fn calculate_folder_subtree_listall(
             } else {
                 RemotePath::try_new(&item.path).ok()
             };
-            collected.push(CollectedTreeItem {
+            items.push(CollectedTreeItem {
                 fs_id: FsId::new(item.fs_id),
                 path,
                 size_bytes: item.size,
@@ -548,104 +601,203 @@ async fn calculate_folder_subtree_listall(
             });
         }
 
-        if !parse_has_more(&json) {
-            break;
+        if !more {
+            return Ok(FolderScan {
+                items,
+                incomplete: None,
+            });
         }
-
-        let next_cursor = parse_cursor(&json).unwrap_or_else(|| start.saturating_add(batch_len));
-        if next_cursor <= start {
-            truncated = true;
-            break;
-        }
-        start = next_cursor;
-
-        if page_idx + 1 == MAX_LISTALL_PAGES {
-            truncated = true;
-        }
+        let Some(next) =
+            next_cursor(&json, start, batch_len).filter(|_| previous_len != items.len())
+        else {
+            return Ok(FolderScan {
+                items,
+                incomplete: Some("递归扫描分页未推进"),
+            });
+        };
+        start = next;
     }
-
-    Ok(aggregate_subtree_entries(dir, &collected, truncated))
+    Ok(FolderScan {
+        items,
+        incomplete: Some("已达到递归扫描页数上限"),
+    })
 }
 
-async fn calculate_folder_subtree_bfs(
+async fn scan_bfs(
     client: &Client,
     endpoints: &BaiduEndpoints,
     bduss: &SecretString,
     stoken: Option<&SecretString>,
     dir: &RemotePath,
-) -> Result<FolderSubtreeStats, CoreError> {
-    let mut queue = VecDeque::new();
+) -> Result<FolderScan<FileEntry>, CoreError> {
+    let mut queue = VecDeque::from([dir.clone()]);
     let mut seen_ids = HashSet::new();
-    let mut collected = Vec::new();
-    let mut scanned_dirs: usize = 0;
-    let mut truncated = false;
+    let mut items = Vec::new();
+    let mut requests = 0;
 
-    queue.push_back(dir.clone());
     while let Some(current_dir) = queue.pop_front() {
-        if scanned_dirs >= MAX_BFS_DIRS {
-            truncated = true;
-            break;
-        }
-        scanned_dirs += 1;
-
-        let options = ListOptions {
+        let mut options = ListOptions {
             dir: &current_dir,
             page: 1,
             page_size: LISTALL_PAGE_LIMIT,
             sort_field: SortField::Name,
             sort_order: SortOrder::Asc,
         };
-        let entries = fetch_file_list(client, endpoints, bduss, stoken, &options).await?;
-        for entry in entries {
-            if !seen_ids.insert(entry.fs_id.get()) {
-                continue;
+        loop {
+            if requests >= MAX_BFS_REQUESTS {
+                return Ok(FolderScan {
+                    items,
+                    incomplete: Some("已达到逐目录扫描请求上限"),
+                });
             }
-            if entry.is_dir {
-                queue.push_back(entry.path.clone());
+            requests += 1;
+            let mut json = fetch_directory_page(client, endpoints, bduss, stoken, &options).await?;
+            let (rows, more) = scan_page::<RawFileItem>(&mut json)?;
+            let previous_len = items.len();
+            for row in rows {
+                let Some(entry) = convert_raw_item(row) else {
+                    return Ok(FolderScan {
+                        items,
+                        incomplete: Some("文件夹包含无效路径"),
+                    });
+                };
+                if !seen_ids.insert(entry.fs_id) {
+                    continue;
+                }
+                if entry.is_dir {
+                    queue.push_back(entry.path.clone());
+                }
+                items.push(entry);
             }
-            collected.push(CollectedTreeItem {
-                fs_id: entry.fs_id,
-                path: Some(entry.path),
-                size_bytes: entry.size_bytes,
-                is_dir: entry.is_dir,
-                modified_at: entry.modified_at,
-            });
+            if !more {
+                break;
+            }
+            if previous_len == items.len() {
+                return Ok(FolderScan {
+                    items,
+                    incomplete: Some("逐目录扫描分页未推进"),
+                });
+            }
+            options.page += 1;
         }
     }
-
-    Ok(aggregate_subtree_entries(dir, &collected, truncated))
+    Ok(FolderScan {
+        items,
+        incomplete: None,
+    })
 }
 
-/// 标记生产 HTTPS 端点下 `listall` 是否受限于当前 Cookie 鉴权（避免反复白打 `31034` / `20020`）。
-static LISTALL_UNSUPPORTED_HTTPS: AtomicBool = AtomicBool::new(false);
-
-fn should_skip_listall(endpoints: &BaiduEndpoints) -> bool {
-    endpoints.file_metas.starts_with("https://")
-        && LISTALL_UNSUPPORTED_HTTPS.load(Ordering::Relaxed)
+/// 单个账号一次登录期间的目录扫描策略，仅在内存中保存。
+#[derive(Default)]
+pub(crate) struct FolderScanner {
+    listall_restricted: AtomicBool,
 }
 
-fn mark_listall_restricted_if_applicable(endpoints: &BaiduEndpoints, err: &CoreError) {
-    if !endpoints.file_metas.starts_with("https://") {
-        return;
+enum FolderListing {
+    Recursive(FolderScan<CollectedTreeItem>),
+    ByDirectory(FolderScan<FileEntry>),
+}
+
+impl FolderScanner {
+    async fn scan_folder(
+        &self,
+        client: &Client,
+        endpoints: &BaiduEndpoints,
+        bduss: &SecretString,
+        stoken: Option<&SecretString>,
+        dir: &RemotePath,
+    ) -> Result<FolderListing, CoreError> {
+        if !self.listall_restricted.load(Ordering::Relaxed) {
+            match scan_listall(client, endpoints, bduss, stoken, dir).await {
+                Ok(scan) => return Ok(FolderListing::Recursive(scan)),
+                Err(ListAllError::Restricted(errno)) => {
+                    if !self.listall_restricted.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            "递归目录接口暂不可用（errno={errno}），当前账号已切换至逐目录扫描，大型目录统计可能需要更长时间。"
+                        );
+                    }
+                }
+                Err(ListAllError::Other(
+                    err @ (CoreError::SessionExpired(_)
+                    | CoreError::RateLimited(_)
+                    | CoreError::RiskControl(_)),
+                )) => return Err(err),
+                Err(ListAllError::Other(err)) => {
+                    tracing::debug!("递归扫描失败，改用逐目录扫描：{err}");
+                }
+            }
+        }
+        scan_bfs(client, endpoints, bduss, stoken, dir)
+            .await
+            .map(FolderListing::ByDirectory)
     }
-    let msg = err.to_string();
-    if (msg.contains("errno=31034") || msg.contains("errno=20020"))
-        && !LISTALL_UNSUPPORTED_HTTPS.swap(true, Ordering::Relaxed)
-    {
-        tracing::warn!(
-            "当前会话下 listall 接口受限（{msg}），本会话后续目录统计与整文件夹下载将直接使用有界 BFS 模式"
-        );
+
+    pub(crate) async fn subtree_stats(
+        &self,
+        client: &Client,
+        endpoints: &BaiduEndpoints,
+        bduss: &SecretString,
+        stoken: Option<&SecretString>,
+        dir: &RemotePath,
+    ) -> Result<FolderSubtreeStats, CoreError> {
+        let scan = match self
+            .scan_folder(client, endpoints, bduss, stoken, dir)
+            .await?
+        {
+            FolderListing::Recursive(scan) => scan,
+            FolderListing::ByDirectory(scan) => FolderScan {
+                incomplete: scan.incomplete,
+                items: scan
+                    .items
+                    .into_iter()
+                    .map(|entry| CollectedTreeItem {
+                        fs_id: entry.fs_id,
+                        path: Some(entry.path),
+                        size_bytes: entry.size_bytes,
+                        is_dir: entry.is_dir,
+                        modified_at: entry.modified_at,
+                    })
+                    .collect(),
+            },
+        };
+        Ok(aggregate_subtree_entries(
+            dir,
+            &scan.items,
+            scan.incomplete.is_some(),
+        ))
+    }
+
+    pub(crate) async fn collect_files(
+        &self,
+        client: &Client,
+        endpoints: &BaiduEndpoints,
+        bduss: &SecretString,
+        stoken: Option<&SecretString>,
+        dir: &RemotePath,
+    ) -> Result<Vec<FileEntry>, CoreError> {
+        match self
+            .scan_folder(client, endpoints, bduss, stoken, dir)
+            .await?
+        {
+            FolderListing::Recursive(scan) => scan
+                .into_complete()?
+                .into_iter()
+                .filter(|item| !item.is_dir)
+                .map(CollectedTreeItem::into_file)
+                .collect(),
+            FolderListing::ByDirectory(scan) => {
+                let mut files = scan.into_complete()?;
+                files.retain(|entry| !entry.is_dir);
+                Ok(files)
+            }
+        }
     }
 }
 
-/// 递归统计指定网盘文件夹及其整棵子树下所有子文件夹的占用大小。
-///
-/// 优先使用 `xpan/multimedia?method=listall` 一次性分页聚合整棵子树（零额外请求）；
-/// 若接口受限则自动回退至有界 BFS `method=list` 遍历。会话过期或请求限流直接透传。
+/// 递归统计指定文件夹及子目录的占用大小，超限时返回带 `truncated` 标记的部分统计。
 ///
 /// # Errors
-/// 会话过期返回 `CoreError::SessionExpired`，限流返回 `CoreError::RateLimited`，
-/// 其余网络或协议错误返回对应 `CoreError`。
+/// 会话过期、请求限流或需要验证时直接返回对应错误；其余失败尝试逐目录扫描。
 pub async fn calculate_folder_subtree_stats(
     client: &Client,
     endpoints: &BaiduEndpoints,
@@ -653,18 +805,9 @@ pub async fn calculate_folder_subtree_stats(
     stoken: Option<&SecretString>,
     dir: &RemotePath,
 ) -> Result<FolderSubtreeStats, CoreError> {
-    if should_skip_listall(endpoints) {
-        return calculate_folder_subtree_bfs(client, endpoints, bduss, stoken, dir).await;
-    }
-    match calculate_folder_subtree_listall(client, endpoints, bduss, stoken, dir).await {
-        Ok(stats) => Ok(stats),
-        Err(err @ (CoreError::SessionExpired(_) | CoreError::RateLimited(_))) => Err(err),
-        Err(err) => {
-            mark_listall_restricted_if_applicable(endpoints, &err);
-            tracing::debug!("listall 统计文件夹失败，回退有界 BFS 遍历（{dir}）：{err}");
-            calculate_folder_subtree_bfs(client, endpoints, bduss, stoken, dir).await
-        }
-    }
+    FolderScanner::default()
+        .subtree_stats(client, endpoints, bduss, stoken, dir)
+        .await
 }
 
 /// 统计指定网盘文件夹的累计占用大小、文件数与子目录数。
@@ -684,133 +827,24 @@ pub async fn calculate_folder_size(
         .map(|stats| stats.root)
 }
 
-async fn collect_folder_files_listall(
-    client: &Client,
-    endpoints: &BaiduEndpoints,
-    bduss: &SecretString,
-    stoken: Option<&SecretString>,
-    dir: &RemotePath,
-) -> Result<Vec<FileEntry>, CoreError> {
-    let limit_str = LISTALL_PAGE_LIMIT.to_string();
-    let cookie = build_auth_cookie(bduss, stoken);
-    let mut seen_ids = HashSet::new();
-    let mut files = Vec::new();
-    let mut start: u64 = 0;
-
-    for page_idx in 0..MAX_LISTALL_PAGES {
-        let start_str = start.to_string();
-        let cookie_header = build_sensitive_cookie_header(&cookie)?;
-        let resp = client
-            .get(&endpoints.file_metas)
-            .query(&[
-                ("method", "listall"),
-                ("path", dir.as_str()),
-                ("recursion", "1"),
-                ("web", "1"),
-                ("start", start_str.as_str()),
-                ("limit", limit_str.as_str()),
-            ])
-            .header("Cookie", cookie_header)
-            .header("Referer", PAN_REFERER)
-            .header("User-Agent", DEFAULT_USER_AGENT)
-            .send()
-            .await
-            .map_err(|err| sanitize_reqwest_error("枚举文件夹内容失败", &err))?;
-
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|err| sanitize_reqwest_error("解析文件夹内容响应失败", &err))?;
-
-        let errno = json["errno"].as_i64().unwrap_or(0);
-        if errno != 0 {
-            return Err(map_baidu_errno(errno, "枚举文件夹内容失败"));
-        }
-
-        let raw_items: Vec<RawListAllItem> = json
-            .get("list")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|_| CoreError::Network("文件夹内容条目格式异常".to_owned()))?
-            .unwrap_or_default();
-
-        let batch_len = raw_items.len() as u64;
-        for item in raw_items {
-            if item.isdir == 1 || !seen_ids.insert(item.fs_id) {
-                continue;
-            }
-            let Ok(path) = RemotePath::try_new(&item.path) else {
-                continue;
-            };
-            let name = path.file_name().to_owned();
-            files.push(FileEntry {
-                fs_id: FsId::new(item.fs_id),
-                name,
-                path,
-                is_dir: false,
-                category: FileCategory::Other,
-                size_bytes: item.size,
-                modified_at: item.server_mtime,
-                md5: None,
-                thumb_url: None,
-                is_encrypted: false,
-            });
-        }
-
-        if !parse_has_more(&json) {
-            break;
-        }
-        let next_cursor = parse_cursor(&json).unwrap_or_else(|| start.saturating_add(batch_len));
-        if next_cursor <= start || page_idx + 1 == MAX_LISTALL_PAGES {
-            break;
-        }
-        start = next_cursor;
+impl CollectedTreeItem {
+    fn into_file(self) -> Result<FileEntry, CoreError> {
+        let path = self.path.ok_or_else(|| {
+            CoreError::Transfer("递归扫描返回无效文件路径，文件夹未加入下载队列".to_owned())
+        })?;
+        Ok(FileEntry {
+            fs_id: self.fs_id,
+            name: path.file_name().to_owned(),
+            path,
+            is_dir: false,
+            category: FileCategory::Other,
+            size_bytes: self.size_bytes,
+            modified_at: self.modified_at,
+            md5: None,
+            thumb_url: None,
+            is_encrypted: false,
+        })
     }
-
-    Ok(files)
-}
-
-async fn collect_folder_files_bfs(
-    client: &Client,
-    endpoints: &BaiduEndpoints,
-    bduss: &SecretString,
-    stoken: Option<&SecretString>,
-    dir: &RemotePath,
-) -> Result<Vec<FileEntry>, CoreError> {
-    let mut queue = VecDeque::new();
-    let mut seen_ids = HashSet::new();
-    let mut files = Vec::new();
-    let mut scanned_dirs: usize = 0;
-
-    queue.push_back(dir.clone());
-    while let Some(current_dir) = queue.pop_front() {
-        if scanned_dirs >= MAX_BFS_DIRS {
-            break;
-        }
-        scanned_dirs += 1;
-
-        let options = ListOptions {
-            dir: &current_dir,
-            page: 1,
-            page_size: LISTALL_PAGE_LIMIT,
-            sort_field: SortField::Name,
-            sort_order: SortOrder::Asc,
-        };
-        let entries = fetch_file_list(client, endpoints, bduss, stoken, &options).await?;
-        for entry in entries {
-            if !seen_ids.insert(entry.fs_id.get()) {
-                continue;
-            }
-            if entry.is_dir {
-                queue.push_back(entry.path);
-            } else {
-                files.push(entry);
-            }
-        }
-    }
-
-    Ok(files)
 }
 
 /// 递归枚举指定网盘文件夹下的全部文件（用于整文件夹下载，保留相对路径）。
@@ -819,7 +853,7 @@ async fn collect_folder_files_bfs(
 ///
 /// # Errors
 /// 会话过期返回 `CoreError::SessionExpired`，限流返回 `CoreError::RateLimited`，
-/// 其余网络或协议错误返回对应 `CoreError`。
+/// 扫描超限或分页未推进返回 `CoreError::Transfer`，不会返回不完整的清单。
 pub async fn collect_folder_files(
     client: &Client,
     endpoints: &BaiduEndpoints,
@@ -827,16 +861,7 @@ pub async fn collect_folder_files(
     stoken: Option<&SecretString>,
     dir: &RemotePath,
 ) -> Result<Vec<FileEntry>, CoreError> {
-    if should_skip_listall(endpoints) {
-        return collect_folder_files_bfs(client, endpoints, bduss, stoken, dir).await;
-    }
-    match collect_folder_files_listall(client, endpoints, bduss, stoken, dir).await {
-        Ok(files) => Ok(files),
-        Err(err @ (CoreError::SessionExpired(_) | CoreError::RateLimited(_))) => Err(err),
-        Err(err) => {
-            mark_listall_restricted_if_applicable(endpoints, &err);
-            tracing::debug!("listall 枚举文件夹失败，回退有界 BFS 遍历（{dir}）：{err}");
-            collect_folder_files_bfs(client, endpoints, bduss, stoken, dir).await
-        }
-    }
+    FolderScanner::default()
+        .collect_files(client, endpoints, bduss, stoken, dir)
+        .await
 }

@@ -30,5 +30,6 @@
 ## P1 待办避坑清单
 
 - **PDF**：避免对百度 `dlink` 做 Range 全页渲染；非线性化 PDF 与中文字体分散易触发高频风控 403。
-- **ZIP**：strict `206 Partial Content` 状态检查、Bit 11 (`0x0800`) + `GB18030` 解码、ZIP64 (`0x07064b50`/`0x06064b50`)、虚拟化折叠树。
+- **ZIP（已完成）**：尾部与独立中央目录请求均校验 `206 Partial Content`、`Content-Range` 与响应体长度；已用本地模拟服务覆盖异常响应。构建记录见 [CHANGELOG.md](../../CHANGELOG.md)。
+- **ZIP（待办）**：ZIP64 (`0x07064b50`/`0x06064b50`) 与虚拟化折叠树。文件名已支持 Bit 11 (`0x0800`) 指示的 UTF-8，并可回退至 `GB18030`。
 - **DOCX/PPTX**：本地文件头 `extra_field_len` 可能与 CD 不一致需多留余量；`flate2` 解压必须 `.take(4 MiB)` 防 ZIP 炸弹。

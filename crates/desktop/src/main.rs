@@ -1,5 +1,7 @@
 //! PanDesk Windows 桌面端程序入口。
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod actions;
 mod assets;
 mod backend;
@@ -36,8 +38,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::actions::register_keybindings;
 use crate::assets::PanDeskAssets;
 use crate::backend::BackendRuntime;
+use crate::logging::LogLayer;
 use crate::logging::LogStore;
-use crate::logging::PanDeskLogWriter;
 use crate::logging::build_env_filter;
 use crate::theme::apply_theme_preference;
 use crate::theme::install_themes;
@@ -174,13 +176,9 @@ fn init_logging(config: &AppConfig) -> Arc<LogStore> {
     let log_dir = resolve_default_log_dir();
     let store = LogStore::new(log_dir, config.logging.enabled);
     let (filter_layer, handle) = reload::Layer::new(build_env_filter(config.logging.level));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(false)
-        .with_target(false)
-        .with_writer(PanDeskLogWriter::new(Arc::clone(&store)));
     let _ = tracing_subscriber::registry()
         .with(filter_layer)
-        .with(fmt_layer)
+        .with(LogLayer(Arc::clone(&store)))
         .try_init();
     store.attach_reload(handle);
     store

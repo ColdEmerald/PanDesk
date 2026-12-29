@@ -116,8 +116,14 @@ pub mod layout {
     pub const SETTINGS_SUBNAV_WIDTH: Pixels = px(204.0);
     /// 系统设置页右侧内容区最大阅读宽度。
     pub const SETTINGS_CONTENT_MAX_WIDTH: Pixels = px(740.0);
-    /// 运行日志页最大宽度（日志行较长，需更宽的阅读区）。
-    pub const SETTINGS_LOGS_MAX_WIDTH: Pixels = px(1080.0);
+    /// 小窗口中的日志列表最小视口高度。
+    pub const SETTINGS_LOGS_MIN_HEIGHT: Pixels = px(300.0);
+    /// 未测量日志行的初始高度提示；实际行高允许随正文换行增长。
+    pub const LOG_ROW_ESTIMATED_HEIGHT: Pixels = px(28.0);
+    /// 日志时间列宽度。
+    pub const LOG_TIME_WIDTH: Pixels = px(92.0);
+    /// 日志级别徽章列宽度。
+    pub const LOG_LEVEL_WIDTH: Pixels = px(64.0);
     /// 账号管理页最大宽度。
     pub const ACCOUNTS_MAX_WIDTH: Pixels = px(880.0);
 }

@@ -1,4 +1,4 @@
-//! 便携式按日轮转日志文件与内存环形缓冲区日志存储（零额外依赖）。
+//! 结构化运行日志、系统本地时间和按日轮转的文件存储。
 
 use std::collections::VecDeque;
 use std::fs;
@@ -12,13 +12,16 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use pandesk_core::LogLevel;
+use time::{Date, OffsetDateTime, UtcOffset};
+use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::Registry;
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::FormatFields;
+use tracing_subscriber::fmt::format::{DefaultFields, Writer};
+use tracing_subscriber::layer::Context;
 use tracing_subscriber::reload;
 
 /// 已知无害的第三方噪声日志特征（gpui-kit 启动期字体探测），不进入预览与文件。
@@ -27,7 +30,7 @@ const NOISE_MARKERS: &[&str] = &["gpui-kit-font-that-is-not-installed"];
 /// 一条结构化日志记录（时间已换算为本地时间，便于界面分列渲染）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
-    /// 本地时间 `HH:MM:SS.mmm`。
+    /// 本地时间 `HH:MM:SS.mmm`，无法查询系统时区时加 `Z` 表示 UTC。
     pub time: String,
     /// 日志级别。
     pub level: LogLevel,
@@ -51,34 +54,30 @@ pub fn build_env_filter(level: LogLevel) -> EnvFilter {
     ))
 }
 
-fn parse_level(token: &str) -> Option<LogLevel> {
-    match token {
-        "ERROR" => Some(LogLevel::Error),
-        "WARN" => Some(LogLevel::Warn),
-        "INFO" => Some(LogLevel::Info),
-        "DEBUG" | "TRACE" => Some(LogLevel::Debug),
-        _ => None,
-    }
-}
+/// 直接按 tracing 事件分组，正文中的换行或时间戳不产生额外记录。
+pub(crate) struct LogLayer(pub(crate) Arc<LogStore>);
 
-/// 解析 `2026-12-27T07:32:26.476576Z  INFO message` 形式的行；失败返回 `None`。
-fn parse_entry(line: &str) -> Option<LogEntry> {
-    let mut parts = line.split_whitespace();
-    let ts = parts.next()?;
-    let level_token = parts.next()?;
-    let level = parse_level(level_token)?;
-    let hms = ts.get(11..23)?;
-    let hour: u32 = hms.get(0..2)?.parse().ok()?;
-    let local_hour = (hour + 8) % 24;
-    let time = format!("{local_hour:02}{}", hms.get(2..)?);
-    let after_ts = line.trim_start().get(ts.len()..)?.trim_start();
-    let message = after_ts.get(level_token.len()..)?.trim().to_owned();
-    Some(LogEntry {
-        time,
-        level,
-        message,
-        raw: line.to_owned(),
-    })
+impl<S: Subscriber> Layer<S> for LogLayer {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let level = match *event.metadata().level() {
+            Level::ERROR => LogLevel::Error,
+            Level::WARN => LogLevel::Warn,
+            Level::INFO => LogLevel::Info,
+            Level::DEBUG | Level::TRACE => LogLevel::Debug,
+        };
+        let mut message = String::new();
+        if DefaultFields::new()
+            .format_fields(Writer::new(&mut message), event)
+            .is_err()
+            || message.is_empty()
+            || NOISE_MARKERS.iter().any(|marker| message.contains(marker))
+        {
+            return;
+        }
+        let now = OffsetDateTime::now_utc();
+        self.0
+            .record_event(now, UtcOffset::local_offset_at(now).ok(), level, message);
+    }
 }
 
 /// 内存环形缓冲区最大保留日志行数。
@@ -87,11 +86,8 @@ const MAX_RING_LINES: usize = 500;
 /// 启动时保留的按日日志文件最大数量。
 const MAX_LOG_FILES: usize = 7;
 
-/// 东八区（UTC+8）偏移秒数，使日志文件名按本地自然日切分。
-const UTC_PLUS_8_SECS: i64 = 8 * 3600;
-
 struct ActiveLogFile {
-    date_key: String,
+    date_key: Date,
     file: File,
 }
 
@@ -192,48 +188,45 @@ impl LogStore {
         (removed_files, freed_bytes)
     }
 
-    fn record_bytes(&self, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
-        let kept: Vec<&str> = text
-            .lines()
-            .map(str::trim_end)
-            .filter(|line| !line.is_empty())
-            .filter(|line| !NOISE_MARKERS.iter().any(|m| line.contains(m)))
-            .collect();
-        if kept.is_empty() {
-            return;
-        }
+    fn record_event(
+        &self,
+        utc: OffsetDateTime,
+        offset: Option<UtcOffset>,
+        level: LogLevel,
+        message: String,
+    ) {
+        let local = offset.and_then(|offset| utc.checked_to_offset(offset));
+        let timestamp = local.unwrap_or(utc);
+        let date_key = timestamp.date();
+        let (hour, minute, second, millis) = timestamp.to_hms_milli();
+        let mut time = format!("{hour:02}:{minute:02}:{second:02}.{millis:03}");
+        let zone = if local.is_some() {
+            let minutes = timestamp.offset().whole_minutes();
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let magnitude = minutes.unsigned_abs();
+            format!("{sign}{:02}:{:02}", magnitude / 60, magnitude % 60)
+        } else {
+            time.push('Z');
+            String::new()
+        };
+        let raw = format!("{date_key}T{time}{zone} {:>5} {message}", level.label());
+        let out = format!("{raw}\n");
         if let Ok(mut ring) = self.ring.lock() {
-            for line in &kept {
-                if let Some(entry) = parse_entry(line) {
-                    if ring.len() >= MAX_RING_LINES {
-                        ring.pop_front();
-                    }
-                    ring.push_back(entry);
-                } else if let Some(last) = ring.back_mut() {
-                    // 多行日志的续行并入上一条。
-                    last.message.push('\n');
-                    last.message.push_str(line);
-                    last.raw.push('\n');
-                    last.raw.push_str(line);
-                } else {
-                    ring.push_back(LogEntry {
-                        time: String::new(),
-                        level: LogLevel::Info,
-                        message: (*line).to_owned(),
-                        raw: (*line).to_owned(),
-                    });
-                }
+            if ring.len() >= MAX_RING_LINES {
+                ring.pop_front();
             }
+            ring.push_back(LogEntry {
+                time,
+                level,
+                message,
+                raw,
+            });
         }
-        let mut out = kept.join("\n");
-        out.push('\n');
         let bytes = out.as_bytes();
 
         if self.file_enabled.load(Ordering::Relaxed)
             && let Ok(mut guard) = self.file_state.lock()
         {
-            let date_key = current_date_key();
             let needs_reopen = guard
                 .as_ref()
                 .is_none_or(|state| state.date_key != date_key);
@@ -245,10 +238,7 @@ impl LogStore {
                     .append(true)
                     .open(path)
                     .ok()
-                    .map(|file| ActiveLogFile {
-                        date_key: date_key.clone(),
-                        file,
-                    });
+                    .map(|file| ActiveLogFile { date_key, file });
             }
             if let Some(state) = guard.as_mut() {
                 let _ = state.file.write_all(bytes);
@@ -260,89 +250,6 @@ impl LogStore {
         let mut stderr = io::stderr().lock();
         let _ = stderr.write_all(bytes);
     }
-}
-
-/// 包装 `Arc<LogStore>` 以满足 `tracing_subscriber::fmt::MakeWriter` 约束。
-#[derive(Clone)]
-pub struct PanDeskLogWriter {
-    store: Arc<LogStore>,
-}
-
-impl PanDeskLogWriter {
-    /// 构造日志写入器适配器。
-    #[must_use]
-    pub fn new(store: Arc<LogStore>) -> Self {
-        Self { store }
-    }
-}
-
-/// 单次日志事件缓冲写入器，在 `Drop` 或 `flush` 时一次性落入存储。
-pub struct BufferedLogWriter {
-    store: Arc<LogStore>,
-    buf: Vec<u8>,
-}
-
-impl Write for BufferedLogWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            self.store.record_bytes(&self.buf);
-            self.buf.clear();
-        }
-        Ok(())
-    }
-}
-
-impl Drop for BufferedLogWriter {
-    fn drop(&mut self) {
-        if !self.buf.is_empty() {
-            self.store.record_bytes(&self.buf);
-            self.buf.clear();
-        }
-    }
-}
-
-impl<'a> MakeWriter<'a> for PanDeskLogWriter {
-    type Writer = BufferedLogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        BufferedLogWriter {
-            store: Arc::clone(&self.store),
-            buf: Vec::with_capacity(128),
-        }
-    }
-}
-
-fn current_date_key() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let local_secs = i64::try_from(secs)
-        .unwrap_or(0)
-        .saturating_add(UTC_PLUS_8_SECS);
-    let days = local_secs.div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// Howard Hinnant 算法：将 Unix 纪元天数转换为公历 `(年, 月, 日)`。
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m, d)
 }
 
 fn prune_old_logs(log_dir: &Path, keep_files: usize) {
@@ -370,35 +277,119 @@ fn prune_old_logs(log_dir: &Path, keep_files: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn event_keeps_multiline_text_and_original_level() {
+        let store = LogStore::new(test_log_dir(), false);
+        let subscriber = tracing_subscriber::registry().with(LogLayer(Arc::clone(&store)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("first line\n2026-12-27T07:32:26.476576Z  ERROR quoted text");
+            tracing::info!("gpui-kit-font-that-is-not-installed");
+        });
+        let entries = store.recent_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, LogLevel::Warn);
+        assert_eq!(
+            entries[0].message,
+            "first line\n2026-12-27T07:32:26.476576Z  ERROR quoted text"
+        );
+        assert!(entries[0].raw.contains(&entries[0].time));
+    }
+
+    fn test_log_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pandesk_log_test_{}_{:?}_{}",
+            std::process::id(),
+            std::thread::current().id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("test clock")
+                .as_nanos()
+        ))
+    }
 
     #[test]
     fn civil_date_matches_known_epoch_days() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+        let store = LogStore::new(test_log_dir(), false);
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        store.record_event(epoch, None, LogLevel::Warn, "fallback".into());
+        store.record_event(
+            epoch + time::Duration::days(20_454),
+            Some(UtcOffset::UTC),
+            LogLevel::Info,
+            "UTC".into(),
+        );
+        let entries = store.recent_entries();
+        assert_eq!(entries[0].time, "00:00:00.000Z");
+        assert!(entries[0].raw.starts_with("1970-01-01T00:00:00.000Z "));
+        assert!(entries[1].raw.starts_with("2026-01-01T00:00:00.000+00:00 "));
+    }
+
+    #[test]
+    fn local_midnight_rotates_files_and_preserves_offset_in_copied_text() {
+        let dir = test_log_dir();
+        let store = LogStore::new(dir.clone(), true);
+        let utc =
+            OffsetDateTime::from_unix_timestamp(1_798_740_899).expect("2026-12-31 18:14:59 UTC");
+        let offset = Some(UtcOffset::from_hms(5, 45, 0).expect("UTC+05:45"));
+        store.record_event(utc, offset, LogLevel::Info, "before".into());
+        store.record_event(
+            utc + time::Duration::SECOND,
+            offset,
+            LogLevel::Info,
+            "after".into(),
+        );
+        let entries = store.recent_entries();
+        for (index, date, clock) in [
+            (0, "2026-12-31", "23:59:59.000"),
+            (1, "2027-01-01", "00:00:00.000"),
+        ] {
+            let entry = &entries[index];
+            assert_eq!(entry.time, clock);
+            assert!(entry.raw.starts_with(&format!("{date}T{clock}+05:45 ")));
+            let file =
+                fs::read_to_string(dir.join(format!("pandesk-{date}.log"))).expect("daily file");
+            assert_eq!(file, format!("{}\n", entry.raw));
+        }
+        assert_eq!(store.clear_logs().0, 2);
+        fs::remove_dir(dir).expect("remove empty test directory");
+    }
+
+    #[test]
+    fn offset_change_disambiguates_repeated_local_hour() {
+        let store = LogStore::new(test_log_dir(), false);
+        let utc = OffsetDateTime::UNIX_EPOCH;
+        for (instant, hours) in [(utc, -4), (utc + time::Duration::HOUR, -5)] {
+            let offset = UtcOffset::from_hms(hours, 0, 0).expect("valid offset");
+            store.record_event(instant, Some(offset), LogLevel::Info, "event".into());
+        }
+        let entries = store.recent_entries();
+        assert_eq!(entries[0].time, entries[1].time);
+        assert!(entries[0].raw.starts_with("1969-12-31T20:00:00.000-04:00 "));
+        assert!(entries[1].raw.starts_with("1969-12-31T20:00:00.000-05:00 "));
     }
 
     #[test]
     fn writes_to_ring_and_daily_file_and_clears_cleanly() {
-        let dir_path = std::env::temp_dir().join(format!(
-            "pandesk_log_test_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir_path);
+        let dir_path = test_log_dir();
         let store = LogStore::new(dir_path.clone(), true);
-        let writer = PanDeskLogWriter::new(Arc::clone(&store));
-        {
-            let mut handle = writer.make_writer();
-            handle
-                .write_all(
-                    b"2026-12-27T07:32:26.476576Z  INFO test line 1\n2026-12-27T07:32:27.000000Z  WARN test line 2\n",
-                )
-                .expect("write log bytes");
-            handle.flush().expect("flush log bytes");
-        }
+        let utc =
+            OffsetDateTime::from_unix_timestamp(1_798_356_746).expect("2026-12-27 07:32:26 UTC");
+        let offset = Some(UtcOffset::from_hms(8, 0, 0).expect("UTC+08:00"));
+        store.record_event(
+            utc + time::Duration::microseconds(476_576),
+            offset,
+            LogLevel::Info,
+            "test line 1".into(),
+        );
+        store.record_event(
+            utc + time::Duration::SECOND,
+            offset,
+            LogLevel::Warn,
+            "test line 2".into(),
+        );
 
         let entries = store.recent_entries();
         assert_eq!(entries.len(), 2);
@@ -413,6 +404,6 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(freed > 0);
         assert!(store.recent_entries().is_empty());
-        let _ = fs::remove_dir_all(&dir_path);
+        fs::remove_dir(dir_path).expect("remove empty test directory");
     }
 }

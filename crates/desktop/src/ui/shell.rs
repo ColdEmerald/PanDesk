@@ -17,11 +17,14 @@ use gpui_kit::Context;
 use gpui_kit::Entity;
 use gpui_kit::FocusHandle;
 use gpui_kit::Focusable;
+use gpui_kit::FollowMode;
 use gpui_kit::FontWeight;
 use gpui_kit::Image;
 use gpui_kit::ImageFormat;
 use gpui_kit::InteractiveElement;
 use gpui_kit::IntoElement;
+use gpui_kit::ListAlignment;
+use gpui_kit::ListState;
 use gpui_kit::MouseButton;
 use gpui_kit::ObjectFit;
 use gpui_kit::ParentElement;
@@ -30,7 +33,6 @@ use gpui_kit::Pixels;
 use gpui_kit::Point;
 use gpui_kit::Render;
 use gpui_kit::RenderImage;
-use gpui_kit::ScrollHandle;
 use gpui_kit::ScrollStrategy;
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::Styled;
@@ -75,12 +77,10 @@ use pandesk_core::PreviewFit;
 use pandesk_core::PreviewMode;
 use pandesk_core::QrPollState;
 use pandesk_core::RemotePath;
-use pandesk_core::ResolvedShare;
 use pandesk_core::SecretString;
 use pandesk_core::SelectionState;
 use pandesk_core::ShareExpiry;
 use pandesk_core::ShareRecord;
-use pandesk_core::SharedFileEntry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::TaskId;
@@ -90,6 +90,7 @@ use pandesk_core::UndoableFileOp;
 use pandesk_core::VipLevel;
 use pandesk_core::ZipPreviewEntry;
 use pandesk_core::fit_preview_box;
+use pandesk_core::parse_share_link;
 use pandesk_core::rename_stem_byte_len;
 use pandesk_core::validate_entry_name;
 
@@ -155,6 +156,8 @@ use crate::ui::pages::shares::ShareTab;
 use crate::ui::pages::shares::render_shares_page;
 use crate::ui::pages::transfers::TransferTab;
 use crate::ui::pages::transfers::render_transfers_page;
+use crate::ui::share_browser::ShareBrowser;
+use crate::ui::share_browser::SharePreviewState;
 
 /// 文件列表空白区域拖拽框选（Marquee）状态。
 #[derive(Debug, Clone)]
@@ -289,16 +292,15 @@ pub struct PanDeskShell {
     pub shares_loading: bool,
     /// 当前账号是否已完成至少一次分享记录加载。
     pub shares_loaded_once: bool,
-    /// 已解析完成的外部份额上下文。
-    pub resolved_share: Option<ResolvedShare>,
-    /// 当前浏览的分享子目录（`None` 表示分享根目录）。
-    pub share_current_dir: Option<String>,
-    /// 当前分享视图下的条目列表。
-    pub share_dir_files: Vec<SharedFileEntry>,
-    /// 当前分享视图下已勾选的 `FsId`。
-    pub share_selected_fs_ids: HashSet<FsId>,
+    /// 当前分享的解析结果、目录分支和本层勾选。
+    pub(super) share_browser: Option<ShareBrowser>,
     /// 是否正在解析链接或加载子目录。
     pub share_resolving: bool,
+    /// 与全局状态栏分开，避免异步通知覆盖解析失败原因。
+    pub share_resolve_error: Option<String>,
+    share_resolve_generation: u64,
+    /// 分享内文件预览请求代际号（防止切文件/切目录后的迟到响应覆盖）。
+    share_preview_generation: u64,
     /// 是否正在提交转存请求。
     pub share_saving: bool,
     /// 文件页行内创建分享的目标路径列表。
@@ -326,11 +328,13 @@ pub struct PanDeskShell {
     /// 进程级日志存储（文件 + 内存环形缓冲）。
     pub log_store: Arc<LogStore>,
     /// 当前日志页展示的近期日志行快照。
-    pub recent_logs: Vec<LogEntry>,
+    pub recent_logs: Arc<[LogEntry]>,
+    /// 筛选后各行在日志快照中的索引。
+    pub visible_log_indices: Arc<[usize]>,
     /// 日志页视图级级别筛选（`None` 表示全部）。
     pub log_filter: Option<LogLevel>,
-    /// 日志列表滚动句柄（用于自动跟随最新日志）。
-    pub logs_scroll: ScrollHandle,
+    /// 可变行高的日志虚拟列表状态。
+    pub logs_list: ListState,
     /// 根视图焦点句柄（用于全局快捷键路由）。
     pub focus_handle: FocusHandle,
     /// 文件列表虚拟化滚动句柄（用于键盘上下切换自动滚入视口）。
@@ -447,6 +451,20 @@ impl PanDeskShell {
         });
         let create_share_code_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("4 位提取码（留空自动生成）"));
+        cx.subscribe(&share_link_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.reset_share_resolution();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&share_code_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.reset_share_resolution();
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe_in(
             &inline_edit_input,
             window,
@@ -495,11 +513,11 @@ impl PanDeskShell {
             share_has_more: false,
             shares_loading: false,
             shares_loaded_once: false,
-            resolved_share: None,
-            share_current_dir: None,
-            share_dir_files: Vec::new(),
-            share_selected_fs_ids: HashSet::new(),
+            share_browser: None,
             share_resolving: false,
+            share_resolve_error: None,
+            share_resolve_generation: 0,
+            share_preview_generation: 0,
             share_saving: false,
             creating_share_paths: None,
             create_share_period: ShareExpiry::Days7,
@@ -513,9 +531,10 @@ impl PanDeskShell {
             last_question_outcome: None,
             active_settings_section: SettingsSection::default(),
             log_store,
-            recent_logs: Vec::new(),
+            recent_logs: Arc::default(),
+            visible_log_indices: Arc::default(),
             log_filter: None,
-            logs_scroll: ScrollHandle::new(),
+            logs_list: ListState::new(0, ListAlignment::Top, spacing::XXL),
             focus_handle: cx.focus_handle(),
             files_scroll_handle: UniformListScrollHandle::new(),
             backend,
@@ -569,7 +588,7 @@ impl PanDeskShell {
         })
     }
 
-    /// 日志页打开时每秒同步一次内存日志；用户停在底部附近时自动跟随最新日志。
+    /// 日志页打开时每秒同步一次；虚拟列表在用户停留于末尾时跟随新日志。
     fn spawn_log_poll(cx: &mut Context<Self>) {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
@@ -582,17 +601,7 @@ impl PanDeskShell {
                     if !on_logs {
                         return;
                     }
-                    let latest = shell.log_store.recent_entries();
-                    if latest != shell.recent_logs {
-                        let max = shell.logs_scroll.max_offset().y;
-                        let off = shell.logs_scroll.offset().y;
-                        let near_bottom = max + off <= px(24.0);
-                        shell.recent_logs = latest;
-                        if near_bottom {
-                            shell.logs_scroll.scroll_to_bottom();
-                        }
-                        cx.notify();
-                    }
+                    shell.refresh_recent_logs(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -689,11 +698,7 @@ impl PanDeskShell {
                     self.share_has_more = false;
                     self.shares_loading = false;
                     self.shares_loaded_once = false;
-                    self.resolved_share = None;
-                    self.share_current_dir = None;
-                    self.share_dir_files.clear();
-                    self.share_selected_fs_ids.clear();
-                    self.share_resolving = false;
+                    self.reset_share_resolution();
                     self.share_saving = false;
                     self.creating_share_paths = None;
                     self.create_share_submitting = false;
@@ -1214,24 +1219,74 @@ impl PanDeskShell {
                 let page = self.share_page;
                 let _ = self.backend.send(BackendCmd::ListShares { page });
             }
-            BackendEvent::ShareResolved(resolved) => {
+            BackendEvent::ShareResolved {
+                generation,
+                resolved,
+            } => {
+                if generation != self.share_resolve_generation {
+                    return;
+                }
                 self.share_resolving = false;
-                self.share_current_dir = None;
-                self.share_dir_files = resolved.files.clone();
-                self.share_selected_fs_ids.clear();
-                let count = self.share_dir_files.len();
-                self.resolved_share = Some(resolved);
+                self.share_resolve_error = None;
+                self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+                let count = resolved.files.len();
+                self.share_browser = Some(ShareBrowser::new(resolved));
                 self.notice = Some(format!("分享解析成功，共 {count} 项"));
             }
-            BackendEvent::ShareSubdirLoaded { dir, files } => {
+            BackendEvent::ShareSubdirLoaded {
+                generation,
+                dir,
+                files,
+            } => {
+                if generation != self.share_resolve_generation {
+                    return;
+                }
                 self.share_resolving = false;
-                self.share_current_dir = Some(dir);
-                self.share_dir_files = files;
-                self.share_selected_fs_ids.clear();
+                self.share_resolve_error = None;
+                self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+                if let Some(browser) = &mut self.share_browser {
+                    browser.enter(&dir, files);
+                }
             }
-            BackendEvent::ShareResolveFailed { message } => {
+            BackendEvent::ShareResolveFailed {
+                generation,
+                message,
+            } => {
+                if generation != self.share_resolve_generation {
+                    return;
+                }
                 self.share_resolving = false;
+                self.share_resolve_error = Some(message.clone());
                 self.notice = Some(message);
+            }
+            BackendEvent::SharePreviewReady {
+                generation,
+                fs_id,
+                preview,
+            } => {
+                if generation != self.share_preview_generation {
+                    return;
+                }
+                if let Some(browser) = &mut self.share_browser
+                    && browser.preview_file_id == Some(fs_id)
+                {
+                    browser.insert_cached_preview(fs_id, preview.clone());
+                    browser.preview_state = SharePreviewState::Ready { fs_id, preview };
+                }
+            }
+            BackendEvent::SharePreviewFailed {
+                generation,
+                fs_id,
+                message,
+            } => {
+                if generation != self.share_preview_generation {
+                    return;
+                }
+                if let Some(browser) = &mut self.share_browser
+                    && browser.preview_file_id == Some(fs_id)
+                {
+                    browser.preview_state = SharePreviewState::Error { fs_id, message };
+                }
             }
             BackendEvent::ShareSaved {
                 outcome,
@@ -1384,13 +1439,16 @@ impl PanDeskShell {
             {
                 self.cancel_qr_login(cx);
             }
+            if let Some(browser) = &mut self.share_browser {
+                browser.lightbox_open = false;
+            }
             self.snapshot.active_section = section;
             self.notice = None;
             if section == NavSection::Settings {
                 let _ = self.backend.send(BackendCmd::RefreshCacheStats);
                 if self.active_settings_section == SettingsSection::Logs {
-                    self.recent_logs = self.log_store.recent_entries();
-                    self.logs_scroll.scroll_to_bottom();
+                    self.refresh_recent_logs(cx);
+                    self.logs_list.set_follow_mode(FollowMode::Tail);
                 }
             }
             if section == NavSection::Shares
@@ -1442,14 +1500,25 @@ impl PanDeskShell {
         cx.notify();
     }
 
+    fn reset_share_resolution(&mut self) {
+        self.share_resolve_generation = self.share_resolve_generation.wrapping_add(1);
+        self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+        self.share_resolving = false;
+        self.share_resolve_error = None;
+        self.share_browser = None;
+    }
+
     /// 一键读取剪贴板中的分享文案并立即解析。
     pub fn paste_and_resolve_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.share_resolving || self.share_saving {
+            return;
+        }
         let Some(text) = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
             .filter(|s| !s.trim().is_empty())
         else {
-            self.notice = Some("剪贴板中未读取到文本内容".to_owned());
+            self.share_resolve_error = Some("剪贴板中没有文本，请复制分享链接后重试。".to_owned());
             cx.notify();
             return;
         };
@@ -1459,11 +1528,15 @@ impl PanDeskShell {
         self.submit_resolve_share(cx);
     }
 
-    /// 提交外部股份链接解析请求。
+    /// 提交外部分享链接解析请求。
     pub fn submit_resolve_share(&mut self, cx: &mut Context<Self>) {
+        if self.share_resolving || self.share_saving {
+            return;
+        }
+        self.reset_share_resolution();
         let input = self.share_link_input.read(cx).value().to_string();
-        if input.trim().is_empty() {
-            self.notice = Some("请先粘贴百度网盘分享链接".to_owned());
+        if let Err(err) = parse_share_link(&input) {
+            self.share_resolve_error = Some(err.to_string());
             cx.notify();
             return;
         }
@@ -1474,79 +1547,125 @@ impl PanDeskShell {
             Some(raw_code.trim().to_owned())
         };
         match self.backend.send(BackendCmd::ResolveShare {
+            generation: self.share_resolve_generation,
             input,
             extract_code,
         }) {
             Ok(()) => {
                 self.share_resolving = true;
-                self.notice = Some("正在解析分享链接…".to_owned());
+                self.notice = None;
             }
             Err(msg) => {
-                self.share_resolving = false;
-                self.notice = Some(msg.to_owned());
+                self.share_resolve_error = Some(msg.to_owned());
             }
         }
         cx.notify();
     }
 
-    /// 进入分享内的子目录。
-    pub fn open_share_subdir(&mut self, dir: String, cx: &mut Context<Self>) {
-        let Some(resolved) = self.resolved_share.clone() else {
+    /// 打开或切换分享页内单个文件的在线预览（优先命中内存 LRU 缓存，零落盘、不转存）。
+    pub fn open_share_file_preview(
+        &mut self,
+        fs_id: FsId,
+        bypass_cache: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(browser) = &mut self.share_browser else {
             return;
         };
-        match self
+        let Some(entry) = browser
+            .files()
+            .iter()
+            .find(|item| item.fs_id == fs_id)
+            .cloned()
+        else {
+            return;
+        };
+        if entry.is_dir {
+            return;
+        }
+        browser.preview_file_id = Some(fs_id);
+        self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+        let generation = self.share_preview_generation;
+
+        if !bypass_cache && let Some(cached) = browser.take_cached_preview(fs_id) {
+            browser.preview_state = SharePreviewState::Ready {
+                fs_id,
+                preview: cached,
+            };
+            cx.notify();
+            return;
+        }
+
+        browser.preview_state = SharePreviewState::Loading { fs_id };
+        if let Err(msg) = self
             .backend
-            .send(BackendCmd::ListShareSubdir { resolved, dir })
+            .send(BackendCmd::LoadSharePreview { generation, entry })
         {
-            Ok(()) => {
-                self.share_resolving = true;
-            }
-            Err(msg) => {
-                self.share_resolving = false;
-                self.notice = Some(msg.to_owned());
-            }
+            browser.preview_state = SharePreviewState::Error {
+                fs_id,
+                message: msg.to_owned(),
+            };
         }
         cx.notify();
     }
 
-    /// 返回已解析分享的根目录列表。
-    pub fn reset_share_to_root(&mut self, cx: &mut Context<Self>) {
-        if let Some(resolved) = self.resolved_share.as_ref() {
-            self.share_current_dir = None;
-            self.share_dir_files = resolved.files.clone();
-            self.share_selected_fs_ids.clear();
+    /// 关闭分享页右侧预览面板与灯箱。
+    pub fn close_share_preview(&mut self, cx: &mut Context<Self>) {
+        self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+        if let Some(browser) = &mut self.share_browser {
+            browser.clear_preview();
+        }
+        cx.notify();
+    }
+
+    /// 打开分享预览全屏灯箱（仅当当前文件已有图像预览时生效）。
+    pub fn open_share_lightbox(&mut self, cx: &mut Context<Self>) {
+        let Some(browser) = &mut self.share_browser else {
+            return;
+        };
+        let Some(fs_id) = browser.preview_file_id else {
+            return;
+        };
+        let has_image = matches!(
+            &browser.preview_state,
+            SharePreviewState::Ready {
+                fs_id: cur,
+                preview: ReadyPreview::Image { .. }
+            } if *cur == fs_id
+        );
+        if has_image {
+            browser.lightbox_open = true;
             cx.notify();
         }
     }
 
-    /// 切换分享条目的勾选状态。
-    pub fn toggle_share_entry_selected(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
-        if !self.share_selected_fs_ids.remove(&fs_id) {
-            self.share_selected_fs_ids.insert(fs_id);
+    /// 关闭分享预览全屏灯箱。
+    pub fn close_share_lightbox(&mut self, cx: &mut Context<Self>) {
+        if let Some(browser) = &mut self.share_browser
+            && browser.lightbox_open
+        {
+            browser.lightbox_open = false;
+            cx.notify();
         }
-        cx.notify();
     }
 
-    /// 切换分享当前目录的全选/清空。
-    pub fn toggle_share_select_all(&mut self, cx: &mut Context<Self>) {
-        if self.share_dir_files.is_empty() {
+    /// 在当前分享目录的非目录文件间切换上/下一项预览。
+    pub fn move_share_preview(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next_id = self.share_browser.as_ref().and_then(|browser| {
+            let current = browser.preview_file_id?;
+            browser.adjacent_file_id(current, delta)
+        });
+        if let Some(target_id) = next_id {
+            self.open_share_file_preview(target_id, false, cx);
+        }
+    }
+
+    /// 单独转存分享页中当前预览的单个文件。
+    pub fn save_single_share_file(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
+        if self.share_resolving || self.share_saving {
             return;
         }
-        if self.share_selected_fs_ids.len() == self.share_dir_files.len() {
-            self.share_selected_fs_ids.clear();
-        } else {
-            self.share_selected_fs_ids = self
-                .share_dir_files
-                .iter()
-                .map(|entry| entry.fs_id)
-                .collect();
-        }
-        cx.notify();
-    }
-
-    /// 提交转存所选（未勾选则转存当前目录全部）分享条目。
-    pub fn submit_save_share(&mut self, cx: &mut Context<Self>) {
-        let Some(resolved) = self.resolved_share.clone() else {
+        let Some(browser) = &self.share_browser else {
             return;
         };
         let raw_target = self.share_target_dir_input.read(cx).value().to_string();
@@ -1563,10 +1682,118 @@ impl PanDeskShell {
                 return;
             }
         };
-        let fs_ids: Vec<FsId> = if self.share_selected_fs_ids.is_empty() {
-            self.share_dir_files.iter().map(|e| e.fs_id).collect()
+        match self.backend.send(BackendCmd::SaveShareFiles {
+            resolved: browser.root.clone(),
+            fs_ids: vec![fs_id],
+            target_dir,
+        }) {
+            Ok(()) => {
+                self.share_saving = true;
+                self.notice = Some("正在转存此文件至网盘…".to_owned());
+            }
+            Err(msg) => {
+                self.share_saving = false;
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 进入分享内的子目录。
+    pub fn open_share_subdir(&mut self, dir: String, cx: &mut Context<Self>) {
+        if self.share_resolving || self.share_saving {
+            return;
+        }
+        let Some(browser) = &mut self.share_browser else {
+            return;
+        };
+        browser.clear_preview();
+        self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+        self.share_resolve_error = None;
+        self.share_resolve_generation = self.share_resolve_generation.wrapping_add(1);
+        match self.backend.send(BackendCmd::ListShareSubdir {
+            generation: self.share_resolve_generation,
+            resolved: browser.root.clone(),
+            dir,
+        }) {
+            Ok(()) => {
+                self.share_resolving = true;
+            }
+            Err(msg) => {
+                self.share_resolve_error = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 返回已浏览的上层目录，深度 0 表示分享根目录。
+    pub(super) fn back_to_share_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+        if self.share_saving || self.share_resolving {
+            return;
+        }
+        if let Some(browser) = &mut self.share_browser
+            && browser.back_to(depth)
+        {
+            self.share_resolve_generation = self.share_resolve_generation.wrapping_add(1);
+            self.share_preview_generation = self.share_preview_generation.wrapping_add(1);
+            if self.notice == self.share_resolve_error {
+                self.notice = None;
+            }
+            self.share_resolve_error = None;
+            cx.notify();
+        }
+    }
+
+    /// 切换分享条目的勾选状态。
+    pub fn toggle_share_entry_selected(&mut self, fs_id: FsId, cx: &mut Context<Self>) {
+        let Some(browser) = &mut self.share_browser else {
+            return;
+        };
+        if !browser.selected.remove(&fs_id) {
+            browser.selected.insert(fs_id);
+        }
+        cx.notify();
+    }
+
+    /// 切换分享当前目录的全选/清空。
+    pub fn toggle_share_select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(browser) = &mut self.share_browser else {
+            return;
+        };
+        if browser.selected.len() == browser.files().len() {
+            browser.selected.clear();
         } else {
-            self.share_selected_fs_ids.iter().copied().collect()
+            browser.selected = browser.files().iter().map(|entry| entry.fs_id).collect();
+        }
+        cx.notify();
+    }
+
+    /// 提交转存所选（未勾选则转存当前目录全部）分享条目。
+    pub fn submit_save_share(&mut self, cx: &mut Context<Self>) {
+        if self.share_resolving || self.share_saving {
+            return;
+        }
+        let Some(browser) = &self.share_browser else {
+            return;
+        };
+        let raw_target = self.share_target_dir_input.read(cx).value().to_string();
+        let target_str = if raw_target.trim().is_empty() {
+            "/"
+        } else {
+            raw_target.trim()
+        };
+        let target_dir = match RemotePath::try_new(target_str) {
+            Ok(path) => path,
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let fs_ids: Vec<FsId> = if browser.selected.is_empty() {
+            browser.files().iter().map(|e| e.fs_id).collect()
+        } else {
+            browser.selected.iter().copied().collect()
         };
         if fs_ids.is_empty() {
             self.notice = Some("当前没有可转存的文件".to_owned());
@@ -1574,7 +1801,7 @@ impl PanDeskShell {
             return;
         }
         match self.backend.send(BackendCmd::SaveShareFiles {
-            resolved,
+            resolved: browser.root.clone(),
             fs_ids,
             target_dir,
         }) {
@@ -1715,16 +1942,76 @@ impl PanDeskShell {
         self.persist_config(msg, cx);
     }
 
+    fn replace_recent_logs(&mut self, latest: Arc<[LogEntry]>) {
+        let indices: Arc<[usize]> = latest
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                self.log_filter
+                    .is_none_or(|level| entry.level == level)
+                    .then_some(index)
+            })
+            .collect();
+        let old_rows = self
+            .visible_log_indices
+            .iter()
+            .map(|&index| &self.recent_logs[index]);
+        let new_rows = indices.iter().map(|&index| &latest[index]);
+        let old_count = self.visible_log_indices.len();
+        let new_count = indices.len();
+        let dropped = new_rows
+            .clone()
+            .next()
+            .and_then(|first| old_rows.clone().position(|entry| entry == first))
+            .unwrap_or(old_count);
+        let retained = old_rows
+            .skip(dropped)
+            .zip(new_rows)
+            .take_while(|(old, new)| old == new)
+            .count();
+
+        // 只替换变化的行，保留重叠行的阅读位置和已知高度。
+        if dropped != 0 {
+            self.logs_list.splice(0..dropped, 0);
+        }
+        if retained != old_count - dropped || retained != new_count {
+            let added = new_count - retained;
+            self.logs_list.splice(retained..old_count - dropped, added);
+            if added > 0 {
+                self.logs_list
+                    .clone()
+                    .with_uniform_item_height(layout::LOG_ROW_ESTIMATED_HEIGHT);
+            }
+        }
+        self.recent_logs = latest;
+        self.visible_log_indices = indices;
+    }
+
     /// 刷新内存日志快照（供设置页日志查看器使用）。
     pub fn refresh_recent_logs(&mut self, cx: &mut Context<Self>) {
-        self.recent_logs = self.log_store.recent_entries();
-        cx.notify();
+        let latest = self.log_store.recent_entries();
+        if latest.as_slice() != self.recent_logs.as_ref() {
+            self.replace_recent_logs(latest.into());
+            cx.notify();
+        }
+    }
+
+    /// 复制符合当前筛选条件的全部日志，包括视口外的行。
+    pub fn copy_visible_logs(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .visible_log_indices
+            .iter()
+            .map(|&index| self.recent_logs[index].raw.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.copy_text_with_notice(text, "已复制当前显示的日志到剪贴板", cx);
     }
 
     /// 清空本地日志文件与内存日志缓冲区。
     pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
         let (removed, freed) = self.log_store.clear_logs();
-        self.recent_logs.clear();
+        self.replace_recent_logs(Arc::default());
+        self.logs_list.set_follow_mode(FollowMode::Tail);
         self.notice = Some(format!(
             "已清理日志：删除 {removed} 个文件（{}）",
             format_bytes(freed)
@@ -1753,8 +2040,12 @@ impl PanDeskShell {
 
     /// 设置日志页视图级级别筛选。
     pub fn set_log_filter(&mut self, filter: Option<LogLevel>, cx: &mut Context<Self>) {
-        self.log_filter = filter;
-        cx.notify();
+        if self.log_filter != filter {
+            self.log_filter = filter;
+            self.replace_recent_logs(Arc::clone(&self.recent_logs));
+            self.logs_list.set_follow_mode(FollowMode::Tail);
+            cx.notify();
+        }
     }
 
     /// 将键盘焦点交还主窗口壳（使方向键/Enter/Backspace 导航立刻生效）。
@@ -3079,8 +3370,8 @@ impl PanDeskShell {
         if self.active_settings_section != section {
             self.active_settings_section = section;
             if section == SettingsSection::Logs {
-                self.recent_logs = self.log_store.recent_entries();
-                self.logs_scroll.scroll_to_bottom();
+                self.refresh_recent_logs(cx);
+                self.logs_list.set_follow_mode(FollowMode::Tail);
             }
             cx.notify();
         }
@@ -5100,6 +5391,312 @@ impl PanDeskShell {
         )
     }
 
+    fn render_share_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.snapshot.active_section != NavSection::Shares
+            || self.share_tab != ShareTab::Transfer
+        {
+            return None;
+        }
+        let browser = self.share_browser.as_ref()?;
+        if !browser.lightbox_open {
+            return None;
+        }
+        let entry = browser.preview_entry()?;
+        let fs_id = entry.fs_id;
+        let has_prev = browser.adjacent_file_id(fs_id, -1).is_some();
+        let has_next = browser.adjacent_file_id(fs_id, 1).is_some();
+        let pos_label = browser
+            .preview_position()
+            .map(|(cur, total)| format!("{cur}/{total}"));
+
+        let avail_w = (f32::from(window.viewport_size().width) - 96.0).max(320.0);
+        let avail_h = (f32::from(window.viewport_size().height)
+            - f32::from(layout::TITLE_BAR_HEIGHT)
+            - 132.0)
+            .max(220.0);
+
+        let (meta_label, stage_content): (String, AnyElement) = match &browser.preview_state {
+            SharePreviewState::Ready {
+                fs_id: cur,
+                preview:
+                    ReadyPreview::Image {
+                        image,
+                        natural_size,
+                        ..
+                    },
+            } if *cur == fs_id => {
+                let (box_w, box_h) = match *natural_size {
+                    Some((w, h)) if w > 0 && h > 0 => {
+                        let ratio = w as f32 / h as f32;
+                        let fit_w = avail_w.min(avail_h * ratio);
+                        let fit_h = fit_w / ratio;
+                        (fit_w.max(120.0).round(), fit_h.max(120.0).round())
+                    }
+                    _ => (avail_w.min(960.0).round(), avail_h.min(640.0).round()),
+                };
+                let label = match natural_size {
+                    Some((w, h)) => format!("{w}×{h} · 分享高清缩略图（未转存）"),
+                    None => "分享高清缩略图（未转存）".to_owned(),
+                };
+                let frame = div()
+                    .relative()
+                    .w(px(box_w))
+                    .h(px(box_h))
+                    .rounded(radius::M)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        img(Arc::clone(image))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain)
+                            .rounded(radius::M),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded(radius::M)
+                            .border_1()
+                            .border_color(lightbox::chrome_border()),
+                    )
+                    .into_any_element();
+                (label, frame)
+            }
+            SharePreviewState::Loading { fs_id: cur } if *cur == fs_id => {
+                let card = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(spacing::M)
+                    .px(spacing::XXL)
+                    .py(spacing::XL)
+                    .rounded(radius::L)
+                    .bg(lightbox::chrome_bg())
+                    .border_1()
+                    .border_color(lightbox::chrome_border())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(IconName::LoaderCircle)
+                            .size(icon_size::EMPTY_STATE)
+                            .text_color(lightbox::fg()),
+                    )
+                    .child(
+                        div()
+                            .text_size(font_size::BODY)
+                            .text_color(lightbox::fg())
+                            .child("正在加载分享预览…"),
+                    )
+                    .into_any_element();
+                ("加载中".to_owned(), card)
+            }
+            SharePreviewState::Ready {
+                fs_id: cur,
+                preview: ReadyPreview::Unsupported { reason },
+            } if *cur == fs_id => {
+                let card = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .max_w(px(440.0))
+                    .gap(spacing::M)
+                    .px(spacing::XXL)
+                    .py(spacing::XL)
+                    .rounded(radius::L)
+                    .bg(lightbox::chrome_bg())
+                    .border_1()
+                    .border_color(lightbox::chrome_border())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(IconName::File)
+                            .size(icon_size::EMPTY_STATE)
+                            .text_color(lightbox::muted_fg()),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(font_size::BODY)
+                            .text_color(lightbox::fg())
+                            .child(reason.clone()),
+                    )
+                    .into_any_element();
+                ("无预览图".to_owned(), card)
+            }
+            SharePreviewState::Error {
+                fs_id: cur,
+                message,
+            } if *cur == fs_id => {
+                let card = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .max_w(px(440.0))
+                    .gap(spacing::M)
+                    .px(spacing::XXL)
+                    .py(spacing::XL)
+                    .rounded(radius::L)
+                    .bg(lightbox::chrome_bg())
+                    .border_1()
+                    .border_color(lightbox::chrome_border())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .size(icon_size::EMPTY_STATE)
+                            .text_color(cx.theme().danger),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(font_size::BODY)
+                            .text_color(lightbox::fg())
+                            .child(message.clone()),
+                    )
+                    .child(
+                        Button::new("share-lightbox-retry")
+                            .secondary()
+                            .icon(IconName::RefreshCw)
+                            .label("重试预览")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_share_file_preview(fs_id, true, cx);
+                            })),
+                    )
+                    .into_any_element();
+                ("加载失败".to_owned(), card)
+            }
+            _ => return None,
+        };
+
+        let full_meta = match pos_label {
+            Some(pos) => format!("{pos} · {meta_label}"),
+            None => meta_label,
+        };
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap(spacing::M)
+            .w_full()
+            .px(spacing::L)
+            .py(spacing::S)
+            .rounded(radius::M)
+            .bg(lightbox::chrome_bg())
+            .border_1()
+            .border_color(lightbox::chrome_border())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(spacing::M)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(font_size::BODY)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(lightbox::fg())
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(font_size::MICRO)
+                            .text_color(lightbox::muted_fg())
+                            .child(full_meta),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(spacing::XS)
+                    .child(
+                        Button::new("share-lightbox-prev")
+                            .secondary()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip("上一项 (←)")
+                            .disabled(!has_prev)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.move_share_preview(-1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("share-lightbox-next")
+                            .secondary()
+                            .icon(IconName::ChevronRight)
+                            .tooltip("下一项 (→)")
+                            .disabled(!has_next)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.move_share_preview(1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("share-lightbox-save")
+                            .primary()
+                            .icon(IconName::FolderOpen)
+                            .label(if self.share_saving {
+                                "转存中…"
+                            } else {
+                                "转存此文件"
+                            })
+                            .disabled(self.share_saving)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_single_share_file(fs_id, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("share-lightbox-close")
+                            .secondary()
+                            .icon(IconName::Close)
+                            .label("关闭 (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_share_lightbox(cx);
+                            })),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("share-preview-lightbox-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap(spacing::L)
+                .p(spacing::XL)
+                .bg(lightbox::backdrop())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_share_lightbox(cx);
+                }))
+                .child(header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .child(stage_content),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = PanDeskTokens::from_app(cx);
         let summary = self.snapshot.transfer_summary;
@@ -5174,12 +5771,12 @@ impl PanDeskShell {
             .into_any_element()
     }
 
-    fn render_active_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_active_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match self.snapshot.active_section {
             NavSection::Files => render_files_page(self, cx),
             NavSection::Transfers => render_transfers_page(self, cx),
             NavSection::CloudDownload => render_cloud_dl_page(self, cx),
-            NavSection::Shares => render_shares_page(self, cx),
+            NavSection::Shares => render_shares_page(self, window, cx),
             NavSection::AutoBackup => render_backup_page(self, cx),
             NavSection::Accounts => render_accounts_page(self, cx),
             NavSection::Settings => render_settings_page(self, cx),
@@ -5193,7 +5790,9 @@ impl Render for PanDeskShell {
             self.reset_cookie_input(window, cx);
         }
 
-        let lightbox_overlay = self.render_lightbox(window, cx);
+        let lightbox_overlay = self
+            .render_lightbox(window, cx)
+            .or_else(|| self.render_share_lightbox(window, cx));
 
         div()
             .key_context("PanDeskShell")
@@ -5219,6 +5818,15 @@ impl Render for PanDeskShell {
                 } else if this.lightbox_open {
                     this.lightbox_open = false;
                     cx.notify();
+                } else if this.share_browser.as_ref().is_some_and(|b| b.lightbox_open) {
+                    this.close_share_lightbox(cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this
+                        .share_browser
+                        .as_ref()
+                        .is_some_and(|b| b.preview_file_id.is_some())
+                {
+                    this.close_share_preview(cx);
                 } else if this.file_clipboard.is_some() {
                     this.clear_file_clipboard(cx);
                 } else if this.undo_banner.is_some() {
@@ -5310,19 +5918,35 @@ impl Render for PanDeskShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevFile, window, cx| {
-                if this.snapshot.active_section == NavSection::Files
-                    && this.inline_edit.is_none()
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.snapshot.active_section == NavSection::Files && this.inline_edit.is_none() {
                     this.move_file_selection(-1, cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this.share_tab == ShareTab::Transfer
+                    && this
+                        .share_browser
+                        .as_ref()
+                        .is_some_and(|b| b.preview_file_id.is_some())
+                {
+                    this.move_share_preview(-1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNextFile, window, cx| {
-                if this.snapshot.active_section == NavSection::Files
-                    && this.inline_edit.is_none()
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.snapshot.active_section == NavSection::Files && this.inline_edit.is_none() {
                     this.move_file_selection(1, cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this.share_tab == ShareTab::Transfer
+                    && this
+                        .share_browser
+                        .as_ref()
+                        .is_some_and(|b| b.preview_file_id.is_some())
+                {
+                    this.move_share_preview(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectFirstFile, window, cx| {
@@ -5353,19 +5977,34 @@ impl Render for PanDeskShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &GoParentDirectory, window, cx| {
-                if this.snapshot.active_section == NavSection::Files
-                    && this.inline_edit.is_none()
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.snapshot.active_section == NavSection::Files && this.inline_edit.is_none() {
                     this.handle_go_parent_key(window, cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this.share_tab == ShareTab::Transfer
+                    && let Some(browser) = &this.share_browser
+                    && let Some(parent) = browser.path.len().checked_sub(1)
+                {
+                    this.back_to_share_depth(parent, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleQuickPreview, window, cx| {
-                if this.snapshot.active_section == NavSection::Files
-                    && this.inline_edit.is_none()
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.snapshot.active_section == NavSection::Files && this.inline_edit.is_none() {
                     this.handle_quick_preview_key(cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this.share_tab == ShareTab::Transfer
+                    && let Some(browser) = &this.share_browser
+                {
+                    if browser.lightbox_open {
+                        this.close_share_lightbox(cx);
+                    } else if browser.preview_file_id.is_some() {
+                        this.open_share_lightbox(cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &RefreshDirectory, window, cx| {
@@ -5377,19 +6016,29 @@ impl Render for PanDeskShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &LightboxPrev, window, cx| {
-                if this.snapshot.active_section == NavSection::Files
-                    && this.lightbox_open
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.snapshot.active_section == NavSection::Files && this.lightbox_open {
                     this.move_file_selection(-1, cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this.share_tab == ShareTab::Transfer
+                    && this.share_browser.as_ref().is_some_and(|b| b.lightbox_open)
+                {
+                    this.move_share_preview(-1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &LightboxNext, window, cx| {
-                if this.snapshot.active_section == NavSection::Files
-                    && this.lightbox_open
-                    && !this.is_text_input_focused(window, cx)
-                {
+                if this.is_text_input_focused(window, cx) {
+                    return;
+                }
+                if this.snapshot.active_section == NavSection::Files && this.lightbox_open {
                     this.move_file_selection(1, cx);
+                } else if this.snapshot.active_section == NavSection::Shares
+                    && this.share_tab == ShareTab::Transfer
+                    && this.share_browser.as_ref().is_some_and(|b| b.lightbox_open)
+                {
+                    this.move_share_preview(1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &GoToFiles, _, cx| {
@@ -5449,7 +6098,7 @@ impl Render for PanDeskShell {
                                                         .min_w_0()
                                                         .min_h_0()
                                                         .overflow_hidden()
-                                                        .child(self.render_active_page(cx)),
+                                                        .child(self.render_active_page(window, cx)),
                                                 ),
                                         )
                                         .child(

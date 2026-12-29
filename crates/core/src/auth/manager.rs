@@ -18,6 +18,7 @@ use crate::baidu::BaiduEndpoints;
 use crate::baidu::CdnHostTracker;
 use crate::baidu::DirectoryListing;
 use crate::baidu::FilePreview;
+use crate::baidu::FolderScanner;
 use crate::baidu::FolderSizeSummary;
 use crate::baidu::FolderSubtreeStats;
 use crate::baidu::ListOptions;
@@ -32,9 +33,7 @@ use crate::baidu::TransferOptions;
 use crate::baidu::WarmedPanSession;
 use crate::baidu::build_http_client;
 use crate::baidu::build_http1_client;
-use crate::baidu::calculate_folder_subtree_stats;
 use crate::baidu::cancel_shares;
-use crate::baidu::collect_folder_files;
 use crate::baidu::create_folder;
 use crate::baidu::create_share;
 use crate::baidu::delete_entries;
@@ -44,6 +43,7 @@ use crate::baidu::fetch_file_preview_with_tracker;
 use crate::baidu::fetch_growth_info;
 use crate::baidu::fetch_locate_download_urls;
 use crate::baidu::fetch_quota;
+use crate::baidu::fetch_shared_file_preview;
 use crate::baidu::fetch_user_profile;
 use crate::baidu::is_text_previewable;
 use crate::baidu::is_zip_previewable;
@@ -133,6 +133,14 @@ pub struct AuthSnapshot {
 
 struct InnerState {
     accounts_state: StoredAccountsState,
+    switch_epoch: u64,
+    folder_scanners: HashMap<AccountId, Arc<FolderScanner>>,
+}
+
+struct FolderScanContext {
+    scanner: Arc<FolderScanner>,
+    bduss: SecretString,
+    stoken: Option<SecretString>,
     switch_epoch: u64,
 }
 
@@ -320,6 +328,7 @@ impl AuthService {
             state_lock: Mutex::new(InnerState {
                 accounts_state: StoredAccountsState::default(),
                 switch_epoch: 0,
+                folder_scanners: HashMap::new(),
             }),
         }
     }
@@ -350,6 +359,7 @@ impl AuthService {
         let loaded = self.store.load().await?;
         let mut guard = self.state_lock.lock().await;
         guard.accounts_state = loaded;
+        guard.folder_scanners.clear();
         Ok(Self::snapshot_from_inner(&guard, None))
     }
 
@@ -529,6 +539,7 @@ impl AuthService {
         self.store.save(&next_state).await?;
         guard.accounts_state = next_state;
         guard.switch_epoch = guard.switch_epoch.saturating_add(1);
+        guard.folder_scanners.remove(id);
         drop(guard);
         self.warmed_sessions.lock().await.remove(id);
         let guard = self.state_lock.lock().await;
@@ -769,6 +780,29 @@ impl AuthService {
         })
     }
 
+    async fn active_folder_scan(&self) -> Result<FolderScanContext, CoreError> {
+        let mut guard = self.state_lock.lock().await;
+        let state = &mut *guard;
+        let active_id = state
+            .accounts_state
+            .active_id
+            .as_ref()
+            .ok_or_else(|| CoreError::NotFound("当前无活跃账号，请先登录".to_owned()))?;
+        let account = state
+            .accounts_state
+            .accounts
+            .iter()
+            .find(|acc| &acc.id == active_id)
+            .ok_or_else(|| CoreError::NotFound("活跃账号记录缺失".to_owned()))?;
+        let scanner = state.folder_scanners.entry(active_id.clone()).or_default();
+        Ok(FolderScanContext {
+            scanner: Arc::clone(scanner),
+            bduss: account.credentials.bduss.clone(),
+            stoken: account.credentials.preferred_pan_stoken().cloned(),
+            switch_epoch: state.switch_epoch,
+        })
+    }
+
     /// 使用当前活跃账号递归统计指定网盘文件夹及其整棵子树的占用大小。
     ///
     /// 返回 `(subtree, switch_epoch)` 供上层防切号竞态校验。
@@ -779,31 +813,19 @@ impl AuthService {
         &self,
         dir: &RemotePath,
     ) -> Result<(FolderSubtreeStats, u64), CoreError> {
-        let (bduss, stoken, switch_epoch) = {
-            let guard = self.state_lock.lock().await;
-            let Some(active_id) = guard.accounts_state.active_id.as_ref() else {
-                return Err(CoreError::NotFound("当前无活跃账号，请先登录".to_owned()));
-            };
-            let Some(acc) = guard
-                .accounts_state
-                .accounts
-                .iter()
-                .find(|a| &a.id == active_id)
-            else {
-                return Err(CoreError::NotFound("活跃账号记录缺失".to_owned()));
-            };
-            (
-                acc.credentials.bduss.clone(),
-                acc.credentials.preferred_pan_stoken().cloned(),
-                guard.switch_epoch,
-            )
-        };
-
+        let scan = self.active_folder_scan().await?;
         let client = self.http_client()?;
-        let subtree =
-            calculate_folder_subtree_stats(&client, &self.endpoints, &bduss, stoken.as_ref(), dir)
-                .await?;
-        Ok((subtree, switch_epoch))
+        let subtree = scan
+            .scanner
+            .subtree_stats(
+                &client,
+                &self.endpoints,
+                &scan.bduss,
+                scan.stoken.as_ref(),
+                dir,
+            )
+            .await?;
+        Ok((subtree, scan.switch_epoch))
     }
 
     /// 使用当前活跃账号统计指定网盘文件夹的占用大小。
@@ -828,27 +850,24 @@ impl AuthService {
         &self,
         dir: &RemotePath,
     ) -> Result<Vec<FileEntry>, CoreError> {
-        let (bduss, stoken) = {
-            let guard = self.state_lock.lock().await;
-            let Some(active_id) = guard.accounts_state.active_id.as_ref() else {
-                return Err(CoreError::NotFound("当前无活跃账号，请先登录".to_owned()));
-            };
-            let Some(acc) = guard
-                .accounts_state
-                .accounts
-                .iter()
-                .find(|a| &a.id == active_id)
-            else {
-                return Err(CoreError::NotFound("活跃账号记录缺失".to_owned()));
-            };
-            (
-                acc.credentials.bduss.clone(),
-                acc.credentials.preferred_pan_stoken().cloned(),
-            )
-        };
-
+        let scan = self.active_folder_scan().await?;
         let client = self.http_client()?;
-        collect_folder_files(&client, &self.endpoints, &bduss, stoken.as_ref(), dir).await
+        let files = scan
+            .scanner
+            .collect_files(
+                &client,
+                &self.endpoints,
+                &scan.bduss,
+                scan.stoken.as_ref(),
+                dir,
+            )
+            .await?;
+        if self.state_lock.lock().await.switch_epoch != scan.switch_epoch {
+            return Err(CoreError::Transfer(
+                "扫描期间账号已切换，请重新选择文件夹下载".to_owned(),
+            ));
+        }
+        Ok(files)
     }
 
     /// 使用当前活跃账号获取指定文件的在线预览内容（默认启用本地磁盘缓存）。
@@ -1355,6 +1374,19 @@ impl AuthService {
         .await
     }
 
+    /// 在线预览已解析分享中的单个文件（仅读取受信任缩略图，不附带凭据、不转存、不写盘）。
+    ///
+    /// # Errors
+    /// 网络异常或客户端初始化失败时返回对应 `CoreError`。
+    pub async fn preview_shared_file(
+        &self,
+        entry: &SharedFileEntry,
+    ) -> Result<FilePreview, CoreError> {
+        let client = self.http_client()?;
+        let https_only = self.endpoints.share_list.starts_with("https://");
+        fetch_shared_file_preview(&client, entry, https_only).await
+    }
+
     /// 列出已解析分享内指定子目录的条目。
     ///
     /// # Errors
@@ -1499,8 +1531,10 @@ impl AuthService {
         } else {
             next_state.accounts.push(account);
         }
-        next_state.active_id = Some(target_id);
+        next_state.active_id = Some(target_id.clone());
         self.store.save(&next_state).await?;
+        // 旧请求仍持有旧扫描器，迟到的受限响应不会污染这次登录。
+        guard.folder_scanners.remove(&target_id);
         guard.accounts_state = next_state;
         guard.switch_epoch = guard.switch_epoch.saturating_add(1);
         Ok(Self::snapshot_from_inner(&guard, notice))

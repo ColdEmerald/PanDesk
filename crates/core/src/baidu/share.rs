@@ -2,10 +2,12 @@
 //!
 //! 严禁在任何日志或错误消息中输出 `Cookie`、`bdstoken` 或 `randsk` 原文。
 
+use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use reqwest::Client;
+use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::header::LOCATION;
 use serde_json::Value;
@@ -16,10 +18,18 @@ use crate::baidu::client::sanitize_reqwest_error;
 use crate::baidu::endpoints::BaiduEndpoints;
 use crate::baidu::endpoints::DEFAULT_APP_ID;
 use crate::baidu::endpoints::DEFAULT_USER_AGENT;
+use crate::baidu::preview::FilePreview;
+use crate::baidu::preview::MAX_IMAGE_PREVIEW_BYTES;
+use crate::baidu::preview::detect_image_format;
+use crate::baidu::preview::is_text_previewable;
+use crate::baidu::preview::is_zip_previewable;
+use crate::baidu::preview::parse_image_dimensions;
+use crate::baidu::preview::rewrite_thumb_size_raw;
 use crate::baidu::profile::WarmedPanSession;
 use crate::baidu::profile::build_pan_web_cookie;
 use crate::error::CoreError;
 use crate::model::CreatedShare;
+use crate::model::FileCategory;
 use crate::model::FsId;
 use crate::model::RemotePath;
 use crate::model::ResolvedShare;
@@ -29,6 +39,7 @@ use crate::model::ShareListPage;
 use crate::model::ShareRecord;
 use crate::model::SharedFileEntry;
 use crate::model::parse_share_link;
+use crate::secret::SecretString;
 
 /// 百度网盘首页 Referer。
 const PAN_HOME_REFERER: &str = "https://pan.baidu.com/disk/home";
@@ -86,7 +97,10 @@ fn build_share_cookie(
 ) -> String {
     let mut cookie = build_pan_web_cookie(credentials, warmed);
     if let Some(sk) = randsk.map(str::trim).filter(|s| !s.is_empty()) {
+        // 个人分享的列表和转存请求使用同一次验证结果，不写入账号的公共会话。
         cookie.push_str("; randsk=");
+        cookie.push_str(sk);
+        cookie.push_str("; BDCLND=");
         cookie.push_str(sk);
     }
     cookie
@@ -136,7 +150,84 @@ fn parse_share_title(typical_path: &str) -> String {
     trimmed.to_owned()
 }
 
-fn parse_shared_files(list: &[Value]) -> Vec<SharedFileEntry> {
+/// 校验分享列表返回的缩略图地址是否属于受信任的百度缩略图域名与路径。
+///
+/// 生产模式下（`https_only = true`）仅放行 `https://thumbnail<digits>.baidupcs.com/thumbnail/...`
+/// 与 `https://pcsdata.baidu.com/thumbnail/...`，禁止自定义端口、用户信息和 URL 片段；
+/// 测试模式下（`https_only = false`）额外允许本机回环 HTTP 测试服务。
+#[must_use]
+pub fn is_trusted_share_thumbnail_url(raw: &str, https_only: bool) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !url.path().starts_with("/thumbnail/")
+    {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let is_baidu_thumb_host = host == "pcsdata.baidu.com"
+        || host
+            .strip_prefix("thumbnail")
+            .and_then(|s| s.strip_suffix(".baidupcs.com"))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if url.scheme() == "https" && url.port().is_none() && is_baidu_thumb_host {
+        return true;
+    }
+    if !https_only && url.scheme() == "http" && matches!(host, "127.0.0.1" | "localhost") {
+        return true;
+    }
+    false
+}
+
+fn map_share_category(is_dir: bool, raw_category: i64, name: &str) -> FileCategory {
+    if is_dir {
+        return FileCategory::Folder;
+    }
+    match raw_category {
+        1 => return FileCategory::Video,
+        2 => return FileCategory::Audio,
+        3 => return FileCategory::Image,
+        4 => return FileCategory::Document,
+        7 => return FileCategory::Archive,
+        _ => {}
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "heic" | "avif" => FileCategory::Image,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => FileCategory::Video,
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" => FileCategory::Audio,
+        "pdf" | "doc" | "docx" | "wps" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf"
+        | "csv" => FileCategory::Document,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" => FileCategory::Archive,
+        _ => FileCategory::Other,
+    }
+}
+
+fn extract_share_thumb_url(item: &Value, https_only: bool) -> Option<SecretString> {
+    let thumbs = &item["thumbs"];
+    for candidate in [
+        &thumbs["url4"],
+        &thumbs["url3"],
+        &thumbs["url2"],
+        &thumbs["url1"],
+        &item["tlink"],
+    ] {
+        if let Some(raw) = candidate.as_str().map(str::trim).filter(|s| !s.is_empty())
+            && is_trusted_share_thumbnail_url(raw, https_only)
+        {
+            return Some(SecretString::new(raw));
+        }
+    }
+    None
+}
+
+fn parse_shared_files(list: &[Value], https_only: bool) -> Vec<SharedFileEntry> {
     list.iter()
         .filter_map(|item| {
             let raw_id = json_u64(item.get("fs_id").unwrap_or(&item["fsid"]));
@@ -149,12 +240,23 @@ fn parse_shared_files(list: &[Value]) -> Vec<SharedFileEntry> {
             if name.is_empty() && path.is_empty() {
                 return None;
             }
+            let is_dir = json_flag(&item["isdir"]);
+            let raw_category = item["category"].as_i64().unwrap_or(0);
+            let display_name = if name.is_empty() { &path } else { &name };
+            let category = map_share_category(is_dir, raw_category, display_name);
+            let thumb_url = if is_dir {
+                None
+            } else {
+                extract_share_thumb_url(item, https_only)
+            };
             Some(SharedFileEntry {
                 fs_id,
                 name,
                 path,
                 size_bytes: json_u64(&item["size"]),
-                is_dir: json_flag(&item["isdir"]),
+                is_dir,
+                category,
+                thumb_url,
             })
         })
         .collect()
@@ -503,7 +605,7 @@ pub async fn resolve_share_link(
 
     if html.contains("platform-non-found")
         || html.contains("error-404")
-        || html.contains(r#""share_page_type":"error""#)
+        || extract_json_string_field(&html, "share_page_type").as_deref() == Some("error")
     {
         return Err(CoreError::NotFound("分享链接不存在或已失效".to_owned()));
     }
@@ -512,7 +614,9 @@ pub async fn resolve_share_link(
         || html.contains("accesscode")
         || html.contains("verify-form");
 
-    let share_id = extract_json_digits_field(&html, "shareid").unwrap_or_default();
+    let share_id = extract_json_digits_field(&html, "shareid")
+        .or_else(|| extract_json_digits_field(&html, "share_id"))
+        .unwrap_or_default();
     let uk = extract_json_digits_field(&html, "uk").unwrap_or_default();
     let share_uk = extract_json_digits_field(&html, "share_uk").unwrap_or(uk);
     let bdstoken = extract_json_string_field(&html, "bdstoken")
@@ -593,11 +697,8 @@ pub async fn resolve_share_link(
         .await
         .map_err(|err| sanitize_reqwest_error("解析分享文件列表失败", &err))?;
 
-    let errno = json["errno"].as_i64().unwrap_or(-1);
-    if errno != 0 {
-        return Err(map_share_errno(errno, "获取分享文件列表失败"));
-    }
-
+    let https_only = endpoints.share_list.starts_with("https://");
+    let files = share_file_list(&json, "获取分享文件列表失败", randsk.is_some(), https_only)?;
     let resp_uk = json_str_or_num(&json["uk"]).unwrap_or(share_uk);
     let resp_share_id = json_str_or_num(&json["share_id"]).unwrap_or(share_id);
     let title = json["title"]
@@ -605,10 +706,6 @@ pub async fn resolve_share_link(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let files = json["list"]
-        .as_array()
-        .map(|arr| parse_shared_files(arr))
-        .unwrap_or_default();
 
     Ok(ResolvedShare {
         short_key: parsed.short_key,
@@ -678,8 +775,18 @@ async fn verify_share_code(
     if errno != 0 {
         return Err(map_share_errno(errno, "验证提取码失败"));
     }
-    let randsk = json["randsk"].as_str().unwrap_or_default().to_owned();
-    Ok(randsk)
+    // 验证响应必须能作为单个 Cookie 值原样传递，保留已有的百分号编码。
+    json["randsk"]
+        .as_str()
+        .map(str::trim)
+        .filter(|sk| {
+            !sk.is_empty()
+                && sk
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b';' | b'\\'))
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| CoreError::Network("提取码验证响应不完整，请重新解析分享链接".to_owned()))
 }
 
 /// 列出已解析分享内指定子目录的文件条目。
@@ -733,15 +840,174 @@ pub async fn list_share_subdir(
         .await
         .map_err(|err| sanitize_reqwest_error("解析分享子目录响应失败", &err))?;
 
+    let https_only = endpoints.share_list.starts_with("https://");
+    share_file_list(
+        &json,
+        "获取分享子目录失败",
+        resolved.randsk.is_some(),
+        https_only,
+    )
+}
+
+fn share_file_list(
+    json: &Value,
+    context: &str,
+    verified: bool,
+    https_only: bool,
+) -> Result<Vec<SharedFileEntry>, CoreError> {
     let errno = json["errno"].as_i64().unwrap_or(-1);
     if errno != 0 {
-        return Err(map_share_errno(errno, "获取分享子目录失败"));
+        tracing::debug!(stage = "list", errno, verified, "{context}");
+        if errno == -9 {
+            let hint = if verified {
+                "提取码已通过验证，请在百度网盘确认分享仍可访问。"
+            } else {
+                "请确认分享仍有效，如需提取码请填写后重新解析。"
+            };
+            return Err(CoreError::Auth(format!("{context}（errno=-9）。{hint}")));
+        }
+        return Err(map_share_errno(errno, context));
+    }
+    let rows = json["list"]
+        .as_array()
+        .ok_or_else(|| CoreError::Network("分享响应缺少文件列表，请稍后重试".to_owned()))?;
+    let files = parse_shared_files(rows, https_only);
+    if files.len() != rows.len() {
+        return Err(CoreError::Network(
+            "分享文件列表不完整，请重新解析".to_owned(),
+        ));
+    }
+    Ok(files)
+}
+
+/// 分享缩略图单次请求超时时间（秒）。
+const SHARE_THUMB_TIMEOUT_SECS: u64 = 8;
+
+/// 分享缩略图乐观高清改写尺寸桶。
+const SHARE_HD_THUMB_BUCKET: &str = "c1600_u1200";
+
+/// 分享缩略图乐观高清改写质量参数。
+const SHARE_HD_THUMB_QUALITY: u8 = 95;
+
+async fn fetch_share_thumbnail_bytes(client: &Client, url: &str) -> Result<Vec<u8>, CoreError> {
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(SHARE_THUMB_TIMEOUT_SECS))
+        .send()
+        .await
+        .map_err(|err| sanitize_reqwest_error("拉取分享预览图失败", &err))?;
+
+    if response.status() != StatusCode::OK {
+        return Err(CoreError::Network(format!(
+            "分享预览图返回 HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_IMAGE_PREVIEW_BYTES as u64)
+    {
+        return Err(CoreError::InvalidInput(
+            "分享预览图体积超过 4 MiB 安全上限".to_owned(),
+        ));
     }
 
-    Ok(json["list"]
-        .as_array()
-        .map(|arr| parse_shared_files(arr))
-        .unwrap_or_default())
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| sanitize_reqwest_error("读取分享预览图数据失败", &err))?
+    {
+        if chunk.len() > MAX_IMAGE_PREVIEW_BYTES.saturating_sub(bytes.len()) {
+            return Err(CoreError::InvalidInput(
+                "分享预览图体积超过 4 MiB 安全上限".to_owned(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn share_unsupported_reason(entry: &SharedFileEntry) -> String {
+    if is_zip_previewable(&entry.name) {
+        return "分享页暂不支持直接浏览压缩包目录，可点击「转存此文件」到网盘后在线预览。"
+            .to_owned();
+    }
+    if is_text_previewable(&entry.name) {
+        return "百度分享接口未提供此文本文件的预览图，可点击「转存此文件」到网盘后查看完整正文。"
+            .to_owned();
+    }
+    match entry.category {
+        FileCategory::Document => {
+            "该文档暂无可用的分享封面预览，可点击「转存此文件」到网盘后查看或下载。".to_owned()
+        }
+        FileCategory::Video => {
+            "该视频暂无可用的分享封面缩略图，可点击「转存此文件」到网盘后下载播放。".to_owned()
+        }
+        FileCategory::Audio => {
+            "分享页暂不支持在线播放音频，可点击「转存此文件」到网盘后下载收听。".to_owned()
+        }
+        _ => "该文件暂无可用的分享预览图，可点击「转存此文件」到网盘后查看或下载。".to_owned(),
+    }
+}
+
+/// 获取分享中单个文件的在线缩略图/封面预览（零凭据、禁重定向、不写盘、不转存）。
+///
+/// # Errors
+/// 网络错误、超时、非 200 响应或超限时返回对应 `CoreError`。
+pub async fn fetch_shared_file_preview(
+    client: &Client,
+    entry: &SharedFileEntry,
+    https_only: bool,
+) -> Result<FilePreview, CoreError> {
+    if entry.is_dir {
+        return Ok(FilePreview::Unsupported {
+            reason: "文件夹不支持预览，请双击或点击「打开」进入目录。".to_owned(),
+        });
+    }
+    let Some(thumb_secret) = entry.thumb_url.as_ref() else {
+        return Ok(FilePreview::Unsupported {
+            reason: share_unsupported_reason(entry),
+        });
+    };
+    let raw_url = thumb_secret.expose_secret();
+    if !is_trusted_share_thumbnail_url(raw_url, https_only) {
+        return Ok(FilePreview::Unsupported {
+            reason: "分享预览地址不在受信任的百度缩略图域名范围内，已安全拦截。".to_owned(),
+        });
+    }
+
+    // 生产域名下先乐观尝试高清尺寸桶，若上游不支持则无感回退至原始缩略图地址。
+    if https_only
+        && let Some(hd_url) =
+            rewrite_thumb_size_raw(raw_url, SHARE_HD_THUMB_BUCKET, SHARE_HD_THUMB_QUALITY)
+        && hd_url != raw_url
+        && is_trusted_share_thumbnail_url(&hd_url, true)
+        && let Ok(bytes) = fetch_share_thumbnail_bytes(client, &hd_url).await
+        && let Some(format) = detect_image_format(&bytes)
+    {
+        let natural_size = parse_image_dimensions(&bytes, format);
+        return Ok(FilePreview::Image {
+            bytes,
+            format,
+            is_thumbnail: true,
+            natural_size,
+        });
+    }
+
+    let bytes = fetch_share_thumbnail_bytes(client, raw_url).await?;
+    let Some(format) = detect_image_format(&bytes) else {
+        return Ok(FilePreview::Unsupported {
+            reason: "分享预览响应不是受支持的图片格式，可转存到网盘后查看。".to_owned(),
+        });
+    };
+    let natural_size = parse_image_dimensions(&bytes, format);
+    Ok(FilePreview::Image {
+        bytes,
+        format,
+        is_thumbnail: true,
+        natural_size,
+    })
 }
 
 /// 将已解析分享中的指定文件转存到当前账号网盘目录。
@@ -841,4 +1107,159 @@ pub async fn save_share_files(
         )));
     }
     Err(map_share_errno(errno, "转存分享文件失败"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::baidu::client::build_http_client;
+    use crate::baidu::preview::PreviewImageFormat;
+
+    #[test]
+    fn share_thumbnail_validation_and_redaction_work() {
+        let url = "https://thumbnail0.baidupcs.com/thumbnail/mock_image?size=c850_u580";
+        let files = parse_shared_files(
+            &[
+                json!({"fs_id": 1, "isdir": 1, "server_filename": "folder.jpg", "thumbs": {"url4": url}}),
+                json!({"fs_id": 2, "path": "/nested/A.jpeg", "server_filename": "A.jpeg", "category": 3, "thumbs": {"url4": url}}),
+                json!({"fs_id": 3, "server_filename": "B.JPG", "thumbs": {"icon": url}}),
+                json!({"fs_id": 4, "server_filename": "C.png", "tlink": url}),
+                json!({"fs_id": 5, "server_filename": "D.pdf", "category": 4}),
+            ],
+            true,
+        );
+        assert!(!files[0].has_thumbnail());
+        assert!(files[1].has_thumbnail());
+        assert_eq!(files[1].category, FileCategory::Image);
+        assert!(!files[2].has_thumbnail());
+        assert!(files[3].has_thumbnail());
+        assert!(!files[4].has_thumbnail());
+        assert_eq!(files[4].category, FileCategory::Document);
+
+        let serialized = serde_json::to_string(&files).expect("serialize shared files");
+        assert!(!serialized.contains("mock_image"));
+        assert!(!format!("{files:?}").contains("mock_image"));
+
+        assert!(is_trusted_share_thumbnail_url(url, true));
+        assert!(is_trusted_share_thumbnail_url(
+            "https://pcsdata.baidu.com/thumbnail/xyz",
+            true
+        ));
+        for bad in [
+            "http://thumbnail0.baidupcs.com/thumbnail/x",
+            "https://pcsdata.baidu.com/file/x",
+            "https://thumbnail0.baidupcs.com.example.org/thumbnail/x",
+            "https://localhost/thumbnail/x",
+            "https://pcsdata.baidu.com:9999/thumbnail/x",
+            "https://u@pcsdata.baidu.com/thumbnail/x",
+            "https://pcsdata.baidu.com/thumbnail/x#frag",
+        ] {
+            assert!(!is_trusted_share_thumbnail_url(bad, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_shared_file_preview_reads_bounded_image_without_credentials_or_redirects() {
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0xB4, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ];
+        let png_for_server = png_bytes.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for mode in ["ok", "redirect", "denied", "large"] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = stream.read_buf(&mut req).await.expect("read");
+                    assert!(n > 0 && req.len() < 4096);
+                }
+                let headers = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                assert!(!headers.contains("cookie:"));
+                assert!(!headers.contains("authorization:"));
+                let (status, body, length) = match mode {
+                    "ok" => ("200 OK", png_for_server.as_slice(), png_for_server.len()),
+                    "redirect" => ("302 Found", &b"moved"[..], 5),
+                    "denied" => ("403 Forbidden", &b"no"[..], 2),
+                    _ => ("200 OK", &b"ok"[..], MAX_IMAGE_PREVIEW_BYTES + 1),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nLocation: /other\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).await.expect("write head");
+                stream.write_all(body).await.expect("write body");
+            }
+        });
+
+        let client = build_http_client(None, false, None).expect("build client");
+        let mk_entry = |suffix: &str| SharedFileEntry {
+            fs_id: FsId::new(10),
+            name: "photo.png".to_owned(),
+            path: "/photo.png".to_owned(),
+            size_bytes: 1024,
+            is_dir: false,
+            category: FileCategory::Image,
+            thumb_url: Some(SecretString::new(format!(
+                "http://{address}/thumbnail/{suffix}"
+            ))),
+        };
+
+        let preview = fetch_shared_file_preview(&client, &mk_entry("ok"), false)
+            .await
+            .expect("valid png preview");
+        match preview {
+            FilePreview::Image {
+                bytes,
+                format,
+                is_thumbnail,
+                natural_size,
+            } => {
+                assert_eq!(bytes, png_bytes);
+                assert_eq!(format, PreviewImageFormat::Png);
+                assert!(is_thumbnail);
+                assert_eq!(natural_size, Some((320, 180)));
+            }
+            other => panic!("expected Image preview, got {other:?}"),
+        }
+
+        assert!(
+            fetch_shared_file_preview(&client, &mk_entry("redirect"), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            fetch_shared_file_preview(&client, &mk_entry("denied"), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            fetch_shared_file_preview(&client, &mk_entry("large"), false)
+                .await
+                .is_err()
+        );
+
+        let no_thumb = SharedFileEntry {
+            fs_id: FsId::new(11),
+            name: "archive.zip".to_owned(),
+            path: "/archive.zip".to_owned(),
+            size_bytes: 2048,
+            is_dir: false,
+            category: FileCategory::Archive,
+            thumb_url: None,
+        };
+        let unsupported = fetch_shared_file_preview(&client, &no_thumb, false)
+            .await
+            .expect("no thumb should return unsupported");
+        assert!(matches!(unsupported, FilePreview::Unsupported { .. }));
+
+        server.await.expect("server join");
+    }
 }

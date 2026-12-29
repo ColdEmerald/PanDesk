@@ -66,6 +66,9 @@ const EVENT_CHANNEL_CAP: usize = 128;
 /// 优雅退出等待超时（秒）。
 const SHUTDOWN_TIMEOUT_SECS: u64 = 2;
 
+/// 限制一次完整解析的等待时间，避免多个请求的超时逐个累加。
+const SHARE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 由 UI 线程发送给后台 Tokio 运行时的命令。
 #[derive(Debug)]
 pub enum BackendCmd {
@@ -251,6 +254,7 @@ pub enum BackendCmd {
     },
     /// 解析外部百度网盘分享链接。
     ResolveShare {
+        generation: u64,
         /// 原始分享链接或含提取码文案。
         input: String,
         /// 可选覆盖提取码。
@@ -258,10 +262,18 @@ pub enum BackendCmd {
     },
     /// 浏览已解析分享的指定子目录。
     ListShareSubdir {
+        generation: u64,
         /// 已解析分享上下文。
         resolved: ResolvedShare,
         /// 远端分享内目录路径。
         dir: String,
+    },
+    /// 在线预览已解析分享中的单个文件（仅读取受信任缩略图并在后台解码，不写盘、不转存）。
+    LoadSharePreview {
+        /// 预览请求代际号（防止慢响应覆盖新选中文件或已离开目录）。
+        generation: u64,
+        /// 目标分享文件条目快照。
+        entry: SharedFileEntry,
     },
     /// 转存分享中的指定文件到当前账号目录。
     SaveShareFiles {
@@ -553,9 +565,13 @@ pub enum BackendEvent {
         count: usize,
     },
     /// 分享链接解析成功。
-    ShareResolved(ResolvedShare),
+    ShareResolved {
+        generation: u64,
+        resolved: ResolvedShare,
+    },
     /// 分享子目录加载成功。
     ShareSubdirLoaded {
+        generation: u64,
         /// 子目录路径。
         dir: String,
         /// 子目录条目。
@@ -563,6 +579,25 @@ pub enum BackendEvent {
     },
     /// 分享链接解析或浏览失败。
     ShareResolveFailed {
+        generation: u64,
+        /// 脱敏错误消息。
+        message: String,
+    },
+    /// 分享文件在线预览加载完成。
+    SharePreviewReady {
+        /// 请求代际号。
+        generation: u64,
+        /// 目标文件 ID。
+        fs_id: FsId,
+        /// 已在后台线程池预解码完成的预览数据。
+        preview: ReadyPreview,
+    },
+    /// 分享文件在线预览加载失败。
+    SharePreviewFailed {
+        /// 请求代际号。
+        generation: u64,
+        /// 目标文件 ID。
+        fs_id: FsId,
         /// 脱敏错误消息。
         message: String,
     },
@@ -1911,32 +1946,29 @@ impl BackendRuntime {
                                 });
                             }
                             BackendCmd::ResolveShare {
+                                generation,
                                 input,
                                 extract_code,
                             } => {
                                 let svc = Arc::clone(&service);
                                 let tx = event_tx.clone();
                                 tokio::spawn(async move {
-                                    match svc
-                                        .resolve_active_share(&input, extract_code.as_deref())
-                                        .await
-                                    {
-                                        Ok(resolved) => {
-                                            let _ = tx
-                                                .send(BackendEvent::ShareResolved(resolved))
-                                                .await;
+                                    let resolve = svc.resolve_active_share(&input, extract_code.as_deref());
+                                    let event = match tokio::time::timeout(SHARE_RESOLVE_TIMEOUT, resolve).await {
+                                        Ok(Ok(resolved)) => BackendEvent::ShareResolved { generation, resolved },
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(category = err.category(), "分享链接解析失败");
+                                            BackendEvent::ShareResolveFailed { generation, message: err.to_string() }
                                         }
-                                        Err(err) => {
-                                            let _ = tx
-                                                .send(BackendEvent::ShareResolveFailed {
-                                                    message: err.to_string(),
-                                                })
-                                                .await;
-                                        }
-                                    }
+                                        Err(_) => BackendEvent::ShareResolveFailed {
+                                            generation,
+                                            message: "解析超时，请检查网络或代理后重试。".to_owned(),
+                                        },
+                                    };
+                                    let _ = tx.send(event).await;
                                 });
                             }
-                            BackendCmd::ListShareSubdir { resolved, dir } => {
+                            BackendCmd::ListShareSubdir { generation, resolved, dir } => {
                                 let svc = Arc::clone(&service);
                                 let tx = event_tx.clone();
                                 tokio::spawn(async move {
@@ -1944,6 +1976,7 @@ impl BackendRuntime {
                                         Ok(files) => {
                                             let _ = tx
                                                 .send(BackendEvent::ShareSubdirLoaded {
+                                                    generation,
                                                     dir,
                                                     files,
                                                 })
@@ -1952,6 +1985,92 @@ impl BackendRuntime {
                                         Err(err) => {
                                             let _ = tx
                                                 .send(BackendEvent::ShareResolveFailed {
+                                                    generation,
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::LoadSharePreview { generation, entry } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let fs_id = entry.fs_id;
+                                    match svc.preview_shared_file(&entry).await {
+                                        Ok(raw_preview) => {
+                                            let ready_res = match raw_preview {
+                                                FilePreview::Image {
+                                                    bytes,
+                                                    format,
+                                                    is_thumbnail,
+                                                    natural_size,
+                                                } => tokio::task::spawn_blocking(move || {
+                                                    let decoded =
+                                                        crate::image_decode::decode_preview_image(
+                                                            bytes,
+                                                            format,
+                                                            crate::image_decode::MAX_PREVIEW_TEXTURE_EDGE,
+                                                        )?;
+                                                    Ok::<ReadyPreview, String>(
+                                                        ReadyPreview::Image {
+                                                            image: decoded.image,
+                                                            is_thumbnail,
+                                                            natural_size,
+                                                        },
+                                                    )
+                                                })
+                                                .await
+                                                .unwrap_or_else(|_| {
+                                                    Err("分享预览图解码任务异常中断".to_owned())
+                                                }),
+                                                FilePreview::Text {
+                                                    content,
+                                                    truncated,
+                                                    total_bytes,
+                                                } => Ok(ReadyPreview::Text {
+                                                    content,
+                                                    truncated,
+                                                    total_bytes,
+                                                }),
+                                                FilePreview::Archive {
+                                                    entries,
+                                                    total_entries,
+                                                } => Ok(ReadyPreview::Archive {
+                                                    entries,
+                                                    total_entries,
+                                                }),
+                                                FilePreview::Unsupported { reason } => {
+                                                    Ok(ReadyPreview::Unsupported { reason })
+                                                }
+                                            };
+                                            match ready_res {
+                                                Ok(preview) => {
+                                                    let _ = tx
+                                                        .send(BackendEvent::SharePreviewReady {
+                                                            generation,
+                                                            fs_id,
+                                                            preview,
+                                                        })
+                                                        .await;
+                                                }
+                                                Err(message) => {
+                                                    let _ = tx
+                                                        .send(BackendEvent::SharePreviewFailed {
+                                                            generation,
+                                                            fs_id,
+                                                            message,
+                                                        })
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::SharePreviewFailed {
+                                                    generation,
+                                                    fs_id,
                                                     message: err.to_string(),
                                                 })
                                                 .await;

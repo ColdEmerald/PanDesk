@@ -1,6 +1,7 @@
 //! 系统设置页面（Antigravity 风格双栏布局：左侧二级分类导航 + 右侧左对齐聚焦内容区）。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::AnyElement;
 use gpui_kit::App;
@@ -16,8 +17,10 @@ use gpui_kit::component::Disableable;
 use gpui_kit::component::Icon;
 use gpui_kit::component::IconName;
 use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::div;
+use gpui_kit::list;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::px;
 use gpui_kit::relative;
@@ -1198,73 +1201,63 @@ fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> 
         })
         .collect();
 
-    let dir_controls =
-        div()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(spacing::XS)
-            .child(render_path_slot(log_dir_label, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(spacing::XS)
-                    .child(outline_button("logs-open-dir").label("打开目录").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_local_directory(log_dir.clone(), cx);
-                        }),
-                    )),
-            );
-
-    let config_group = setting_group(
-        "日志记录",
-        vec![
-            setting_group_row(
-                "写入本地日志文件",
-                "按自然日自动轮转保存（保留最近 7 天），所有凭据信息均已脱敏。",
-                render_switch_with_state(
+    let config_group = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(radius::L)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(tokens.card_bg)
+        .px(spacing::M)
+        .py(spacing::XS)
+        .gap(spacing::XS)
+        .text_size(font_size::BODY)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(spacing::S)
+                .child("输出级别（切换后立即生效）")
+                .child(segmented_control(level_items, cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(spacing::S)
+                .child("写入文件（保留 7 天）")
+                .child(render_switch_with_state(
                     "switch-log-enabled",
                     file_enabled,
                     |this, checked: &bool, _, cx| {
                         this.set_logging_enabled(*checked, cx);
                     },
                     cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(font_size::MICRO)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(log_dir_label.clone()),
+                )
+                .child(
+                    outline_button("logs-open-dir")
+                        .label("打开目录")
+                        .tooltip(log_dir_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_local_directory(log_dir.clone(), cx);
+                        })),
                 ),
-                false,
-                cx,
-            ),
-            setting_group_row(
-                "日志输出级别",
-                "排障时可切换至 DEBUG，切换后立即生效，无需重启。",
-                segmented_control(level_items, cx),
-                false,
-                cx,
-            ),
-            setting_group_row(
-                "日志文件目录",
-                "便携模式下默认保存在程序目录旁的 logs 文件夹。",
-                dir_controls.into_any_element(),
-                true,
-                cx,
-            ),
-        ],
-        cx,
-    );
+        );
 
     let log_filter = shell.log_filter;
-    let visible: Vec<&LogEntry> = shell
-        .recent_logs
-        .iter()
-        .filter(|e| log_filter.is_none_or(|lv| e.level == lv))
-        .collect();
-    let visible_count = visible.len();
-    let all_logs_text = visible
-        .iter()
-        .map(|e| e.raw.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let visible_count = shell.visible_log_indices.len();
     let count_of = |lv: LogLevel| shell.recent_logs.iter().filter(|e| e.level == lv).count();
     let filter_items: Vec<AnyElement> = [
         (None, "全部".to_owned(), "log-filter-all"),
@@ -1302,11 +1295,11 @@ fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> 
         )
     })
     .collect();
-    let mono_family = cx.theme().mono_font_family.clone();
-
     let viewer_card = div()
         .flex()
         .flex_col()
+        .flex_auto()
+        .flex_shrink_0()
         .w_full()
         .rounded(radius::L)
         .bg(tokens.card_bg)
@@ -1317,9 +1310,12 @@ fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> 
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .flex_shrink_0()
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap(spacing::S)
                 .px(spacing::M)
                 .py(spacing::S)
                 .bg(cx.theme().table_head)
@@ -1330,9 +1326,7 @@ fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> 
                         .text_size(font_size::MICRO)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(format!(
-                            "近期日志 {visible_count} / {line_count} 条（最多保留 500 条）"
-                        )),
+                        .child(format!("近期日志 {visible_count} / {line_count} 条")),
                 )
                 .child(segmented_control(filter_items, cx))
                 .child(
@@ -1354,12 +1348,8 @@ fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> 
                                 .icon(IconName::Copy)
                                 .label("复制全部")
                                 .disabled(visible_count == 0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_text_with_notice(
-                                        all_logs_text.clone(),
-                                        "已复制当前显示的日志到剪贴板",
-                                        cx,
-                                    );
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_visible_logs(cx);
                                 })),
                         )
                         .child(
@@ -1374,91 +1364,151 @@ fn render_logs_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> 
                         ),
                 ),
         )
-        .child(if line_count == 0 {
-            div()
-                .flex()
-                .w_full()
-                .h(px(160.0))
-                .items_center()
-                .justify_center()
-                .text_size(font_size::BODY)
-                .text_color(cx.theme().muted_foreground)
-                .child("暂无日志记录")
-                .into_any_element()
-        } else {
-            let line_els: Vec<AnyElement> = visible
-                .iter()
-                .map(|entry| {
-                    let colors = match entry.level {
-                        LogLevel::Error => tokens.badge_danger,
-                        LogLevel::Warn => tokens.badge_warning,
-                        LogLevel::Info => tokens.badge_vip,
-                        LogLevel::Debug => tokens.badge_neutral,
-                    };
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .w_full()
-                        .gap(spacing::M)
-                        .py(px(4.0))
-                        .border_b_1()
-                        .border_color(tokens.border_subtle)
-                        .child(
-                            div()
-                                .w(px(92.0))
-                                .flex_shrink_0()
-                                .pt(px(2.0))
-                                .font_family(mono_family.clone())
-                                .text_size(font_size::MICRO)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(entry.time.clone()),
-                        )
-                        .child(div().w(px(64.0)).flex_shrink_0().child(semantic_badge(
-                            entry.level.label(),
-                            colors,
-                            false,
-                        )))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono_family.clone())
-                                .text_size(font_size::MONO)
-                                .text_color(cx.theme().foreground)
-                                .child(entry.message.clone()),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            div()
-                .id("settings-logs-scroll")
-                .flex()
-                .flex_col()
-                .w_full()
-                .h(px(440.0))
-                .px(spacing::M)
-                .pt(spacing::S)
-                .pb(spacing::L)
-                .bg(cx.theme().muted)
-                .track_scroll(&shell.logs_scroll)
-                .overflow_y_scroll()
-                .children(line_els)
-                .into_any_element()
-        });
+        .child(render_log_viewport(shell, cx));
 
     div()
         .flex()
         .flex_col()
-        .w_full()
-        .gap(spacing::XL)
-        .child(render_section_header(
-            "运行日志",
-            "每秒自动同步最新运行日志（本地时间），管理本地日志文件与输出级别，所有日志均已脱敏。",
-            cx,
-        ))
-        .child(config_group)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .px(spacing::L)
+        .py(spacing::M)
+        .gap(spacing::M)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .h_auto()
+                .gap(spacing::XS)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(font_size::TITLE_1)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("运行日志"),
+                        )
+                        .child(
+                            div()
+                                .text_size(font_size::MICRO)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("每秒刷新 · 最近 500 条"),
+                        ),
+                )
+                .child(config_group)
+                .overflow_y_scrollbar()
+                .id("settings-logs-config"),
+        )
         .child(viewer_card)
+        .into_any_element()
+}
+
+fn render_log_viewport(shell: &PanDeskShell, cx: &App) -> AnyElement {
+    let viewport = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .w_full()
+        .min_h(layout::SETTINGS_LOGS_MIN_HEIGHT + spacing::S + spacing::L)
+        .pt(spacing::S)
+        .pb(spacing::L)
+        .bg(cx.theme().muted);
+    if shell.visible_log_indices.is_empty() {
+        let message = if shell.recent_logs.is_empty() {
+            "暂无日志记录"
+        } else {
+            "没有符合当前筛选条件的日志"
+        };
+        return viewport
+            .items_center()
+            .justify_center()
+            .text_size(font_size::BODY)
+            .text_color(cx.theme().muted_foreground)
+            .child(message)
+            .into_any_element();
+    }
+
+    let entries = Arc::clone(&shell.recent_logs);
+    let indices = Arc::clone(&shell.visible_log_indices);
+    let list_state = shell.logs_list.clone();
+    let previous_width = list_state.viewport_bounds().size.width;
+    viewport
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .on_children_prepainted(move |_, _, _| {
+                    // GPUI 在宽度变化时清除离屏行的高度提示；在滚动条布局前补回估值。
+                    if list_state.viewport_bounds().size.width != previous_width {
+                        list_state
+                            .clone()
+                            .with_uniform_item_height(layout::LOG_ROW_ESTIMATED_HEIGHT);
+                    }
+                })
+                .child(
+                    list(shell.logs_list.clone(), move |index, _, cx| {
+                        render_log_row(&entries[indices[index]], cx)
+                    })
+                    .flex_1()
+                    .w_full()
+                    .pl(spacing::M)
+                    .pr(spacing::XL),
+                ),
+        )
+        .child(Scrollbar::vertical(&shell.logs_list).mode(ScrollbarMode::Always))
+        .into_any_element()
+}
+
+fn render_log_row(entry: &LogEntry, cx: &App) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let mono_family = cx.theme().mono_font_family.clone();
+    let colors = match entry.level {
+        LogLevel::Error => tokens.badge_danger,
+        LogLevel::Warn => tokens.badge_warning,
+        LogLevel::Info => tokens.badge_vip,
+        LogLevel::Debug => tokens.badge_neutral,
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .w_full()
+        .gap(spacing::M)
+        .py(spacing::XS)
+        .border_b_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .w(layout::LOG_TIME_WIDTH)
+                .flex_shrink_0()
+                .font_family(mono_family.clone())
+                .text_size(font_size::MICRO)
+                .text_color(cx.theme().muted_foreground)
+                .child(entry.time.clone()),
+        )
+        .child(
+            div()
+                .w(layout::LOG_LEVEL_WIDTH)
+                .flex_shrink_0()
+                .child(semantic_badge(entry.level.label(), colors, false)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .font_family(mono_family)
+                .text_size(font_size::MONO)
+                .text_color(cx.theme().foreground)
+                .child(entry.message.clone()),
+        )
         .into_any_element()
 }
 
@@ -1687,7 +1737,9 @@ pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
         .size_full()
         .overflow_hidden()
         .child(subnav)
-        .child(
+        .child(if active == SettingsSection::Logs {
+            content
+        } else {
             div()
                 .id("settings-content-scroll")
                 .flex_1()
@@ -1698,15 +1750,12 @@ pub fn render_settings_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>
                         .flex()
                         .flex_col()
                         .w_full()
-                        .max_w(if active == SettingsSection::Logs {
-                            layout::SETTINGS_LOGS_MAX_WIDTH
-                        } else {
-                            layout::SETTINGS_CONTENT_MAX_WIDTH
-                        })
+                        .max_w(layout::SETTINGS_CONTENT_MAX_WIDTH)
                         .px(px(36.0))
                         .py(px(28.0))
                         .child(content),
-                ),
-        )
+                )
+                .into_any_element()
+        })
         .into_any_element()
 }

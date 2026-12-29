@@ -10,7 +10,9 @@ use encoding_rs::GB18030;
 use encoding_rs::UTF_16BE;
 use encoding_rs::UTF_16LE;
 use reqwest::Client;
+use reqwest::StatusCode;
 use reqwest::Url;
+use reqwest::header::CONTENT_RANGE;
 use reqwest::header::LOCATION;
 use reqwest::header::RANGE;
 use reqwest::header::REFERER;
@@ -731,12 +733,27 @@ fn normalize_locate_url_scheme(raw: &str, https_only: bool) -> String {
     raw.to_owned()
 }
 
+enum PreviewRange {
+    BestEffort(u64, u64),
+    Exact { start: u64, end: u64, total: u64 },
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let (unit, range) = header.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (bounds, total) = range.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+}
+
 struct FetchBytesOptions<'a> {
     initial_url: &'a str,
     auth_cookie: &'a str,
     user_agent: &'a str,
     referer: Option<&'a str>,
-    range: Option<(u64, u64)>,
+    range: Option<PreviewRange>,
     max_bytes: usize,
     truncate_on_limit: bool,
     https_only: bool,
@@ -746,6 +763,15 @@ async fn fetch_bytes_with_safe_redirects(
     client: &Client,
     opts: FetchBytesOptions<'_>,
 ) -> Result<Vec<u8>, CoreError> {
+    let exact_range = match opts.range {
+        Some(PreviewRange::Exact { start, end, total }) => {
+            if start > end || end >= total || end - start >= opts.max_bytes as u64 {
+                return Err(CoreError::Network("ZIP 预览请求区间异常".to_owned()));
+            }
+            Some((start, end, total))
+        }
+        _ => None,
+    };
     let mut current_url = Url::parse(opts.initial_url)
         .map_err(|_| CoreError::InvalidInput("预览地址格式无效".to_owned()))?;
 
@@ -769,7 +795,9 @@ async fn fetch_bytes_with_safe_redirects(
             let cookie_header = build_sensitive_cookie_header(opts.auth_cookie)?;
             req = req.header("Cookie", cookie_header);
         }
-        if let Some((start, end)) = opts.range {
+        if let Some(PreviewRange::BestEffort(start, end) | PreviewRange::Exact { start, end, .. }) =
+            opts.range
+        {
             req = req.header(RANGE, format!("bytes={start}-{end}"));
         }
 
@@ -801,9 +829,34 @@ async fn fetch_bytes_with_safe_redirects(
             )));
         }
 
-        if !opts.truncate_on_limit
-            && let Some(content_len) = resp.content_length()
-            && content_len > opts.max_bytes as u64
+        let body_limit = if let Some((start, end, total)) = exact_range {
+            if status != StatusCode::PARTIAL_CONTENT {
+                return Err(CoreError::Network(format!(
+                    "ZIP 预览需要 HTTP 206 分段响应（收到 HTTP {}）",
+                    status.as_u16()
+                )));
+            }
+            let actual_range = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range);
+            if actual_range != Some((start, end, total)) {
+                return Err(CoreError::Network("ZIP 预览响应区间不匹配".to_owned()));
+            }
+            let expected_len = end - start + 1;
+            if resp.content_length().is_some_and(|len| len != expected_len) {
+                return Err(CoreError::Network("ZIP 预览响应长度不匹配".to_owned()));
+            }
+            expected_len as usize
+        } else {
+            opts.max_bytes
+        };
+        if exact_range.is_none()
+            && !opts.truncate_on_limit
+            && resp
+                .content_length()
+                .is_some_and(|len| len > body_limit as u64)
         {
             return Err(CoreError::Network("预览图片超过大小上限".to_owned()));
         }
@@ -814,8 +867,11 @@ async fn fetch_bytes_with_safe_redirects(
             .await
             .map_err(|err| sanitize_reqwest_error("读取预览数据流失败", &err))?
         {
-            let remaining = opts.max_bytes.saturating_sub(data.len());
+            let remaining = body_limit.saturating_sub(data.len());
             if chunk.len() > remaining {
+                if exact_range.is_some() {
+                    return Err(CoreError::Network("ZIP 预览响应长度不匹配".to_owned()));
+                }
                 if opts.truncate_on_limit {
                     data.extend_from_slice(&chunk[..remaining]);
                     break;
@@ -823,9 +879,12 @@ async fn fetch_bytes_with_safe_redirects(
                 return Err(CoreError::Network("预览图片超过大小上限".to_owned()));
             }
             data.extend_from_slice(&chunk);
-            if data.len() >= opts.max_bytes {
+            if exact_range.is_none() && data.len() >= body_limit {
                 break;
             }
+        }
+        if exact_range.is_some() && data.len() != body_limit {
+            return Err(CoreError::Network("ZIP 预览响应长度不匹配".to_owned()));
         }
         return Ok(data);
     }
@@ -1137,7 +1196,7 @@ async fn fetch_single_range_chunk(req: RangeChunkRequest<'_>) -> Option<(Vec<u8>
             auth_cookie: req.auth_cookie,
             user_agent: req.user_agent,
             referer: None,
-            range: Some((req.start, req.end)),
+            range: Some(PreviewRange::BestEffort(req.start, req.end)),
             max_bytes: req.expected_len,
             truncate_on_limit: false,
             https_only: req.https_only,
@@ -1543,7 +1602,10 @@ pub async fn fetch_file_preview_with_tracker(
                 auth_cookie: &auth_cookie,
                 user_agent: MOBILE_USER_AGENT,
                 referer: None,
-                range: Some((0, MAX_TEXT_PREVIEW_BYTES.saturating_sub(1) as u64)),
+                range: Some(PreviewRange::BestEffort(
+                    0,
+                    MAX_TEXT_PREVIEW_BYTES.saturating_sub(1) as u64,
+                )),
                 max_bytes: MAX_TEXT_PREVIEW_BYTES,
                 truncate_on_limit: true,
                 https_only,
@@ -1583,7 +1645,11 @@ pub async fn fetch_file_preview_with_tracker(
                 auth_cookie: &auth_cookie,
                 user_agent: MOBILE_USER_AGENT,
                 referer: None,
-                range: Some((tail_start, tail_end)),
+                range: Some(PreviewRange::Exact {
+                    start: tail_start,
+                    end: tail_end,
+                    total: entry.size_bytes,
+                }),
                 max_bytes: ZIP_TAIL_READ_BYTES,
                 truncate_on_limit: false,
                 https_only,
@@ -1617,9 +1683,8 @@ pub async fn fetch_file_preview_with_tracker(
         }
 
         let cd_end = cd_offset.saturating_add(cd_size);
-        let actual_tail_start = entry.size_bytes.saturating_sub(tail_bytes.len() as u64);
-        let cd_bytes = if cd_offset >= actual_tail_start && cd_end <= entry.size_bytes {
-            let local_start = usize::try_from(cd_offset - actual_tail_start).unwrap_or(0);
+        let cd_bytes = if cd_offset >= tail_start && cd_end <= entry.size_bytes {
+            let local_start = usize::try_from(cd_offset - tail_start).unwrap_or(0);
             let local_len = usize::try_from(cd_size).unwrap_or(0);
             let Some(local_end) = local_start.checked_add(local_len) else {
                 return Ok(FilePreview::Unsupported {
@@ -1642,7 +1707,11 @@ pub async fn fetch_file_preview_with_tracker(
                     auth_cookie: &auth_cookie,
                     user_agent: MOBILE_USER_AGENT,
                     referer: None,
-                    range: Some((cd_offset, cd_end.saturating_sub(1))),
+                    range: Some(PreviewRange::Exact {
+                        start: cd_offset,
+                        end: cd_end.saturating_sub(1),
+                        total: entry.size_bytes,
+                    }),
                     max_bytes: ZIP_MAX_CD_BYTES,
                     truncate_on_limit: false,
                     https_only,
@@ -1677,7 +1746,10 @@ pub async fn fetch_file_preview_with_tracker(
                 auth_cookie: &auth_cookie,
                 user_agent: MOBILE_USER_AGENT,
                 referer: None,
-                range: Some((0, MAX_TEXT_PREVIEW_BYTES.saturating_sub(1) as u64)),
+                range: Some(PreviewRange::BestEffort(
+                    0,
+                    MAX_TEXT_PREVIEW_BYTES.saturating_sub(1) as u64,
+                )),
                 max_bytes: MAX_TEXT_PREVIEW_BYTES,
                 truncate_on_limit: true,
                 https_only,

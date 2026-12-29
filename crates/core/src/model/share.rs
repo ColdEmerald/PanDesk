@@ -4,8 +4,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::error::CoreError;
+use crate::model::FileCategory;
 use crate::model::FsId;
 use crate::model::RemotePath;
+use crate::secret::SecretString;
 
 /// 分享链接有效期枚举（对齐百度网盘网页端 `/share/pset`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +164,20 @@ pub struct SharedFileEntry {
     pub size_bytes: u64,
     /// 是否为目录。
     pub is_dir: bool,
+    /// 文件业务分类（图片 / 视频 / 文档 / 压缩包等）。
+    #[serde(default)]
+    pub category: FileCategory,
+    /// 分享列表附带的受信任缩略图/封面地址（仅内存持有，严禁序列化、落盘或打印）。
+    #[serde(skip)]
+    pub thumb_url: Option<SecretString>,
+}
+
+impl SharedFileEntry {
+    /// 当前条目是否具备可在线预览的受信任缩略图地址。
+    #[must_use]
+    pub fn has_thumbnail(&self) -> bool {
+        !self.is_dir && self.thumb_url.is_some()
+    }
 }
 
 /// 已解析且可直接浏览或转存的分享上下文。

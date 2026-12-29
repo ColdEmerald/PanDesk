@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use pandesk_core::AuthService;
 use pandesk_core::BaiduEndpoints;
+use pandesk_core::CoreError;
 use pandesk_core::FileCategory;
 use pandesk_core::FileEntry;
 use pandesk_core::FilePreview;
@@ -263,13 +264,10 @@ fn build_mock_zip_with_prefix(prefix_len: usize, entries: &[(&str, u32)]) -> (Ve
     (out, total_len)
 }
 
-#[tokio::test]
-async fn zip_preview_reads_tail_via_range_and_lists_entries() {
-    let (zip_data, zip_len) = build_mock_zip_with_prefix(
-        1024,
-        &[("src/", 0), ("src/main.rs", 2048), ("Cargo.toml", 512)],
-    );
-    let zip_clone = zip_data.clone();
+async fn fetch_mock_zip_preview<F>(zip_len: u64, serve_zip: F) -> Result<FilePreview, CoreError>
+where
+    F: Fn(String) -> (String, String, Vec<u8>) + Send + Sync + 'static,
+{
     let base = spawn_preview_mock(move |req, base_url| {
         let first_line = req.lines().next().unwrap_or("");
         if first_line.starts_with("POST /rest/2.0/pcs/file?") {
@@ -287,17 +285,7 @@ async fn zip_preview_reads_tail_via_range_and_lists_entries() {
             );
         }
         if first_line.starts_with("GET /dlink/77.zip ") {
-            let req_lower = req.to_ascii_lowercase();
-            let expected = format!("range: bytes=0-{}", zip_len - 1);
-            assert!(
-                req_lower.contains(&expected),
-                "zip preview must request tail range: expected {expected}"
-            );
-            return (
-                "206 Partial Content".to_owned(),
-                "Content-Type: application/zip\r\n".to_owned(),
-                zip_clone.clone(),
-            );
+            return serve_zip(req.to_ascii_lowercase());
         }
         (
             "404 Not Found".to_owned(),
@@ -328,9 +316,27 @@ async fn zip_preview_reads_tail_via_range_and_lists_entries() {
         bduss: &bduss,
         stoken: None,
     };
-    let preview = fetch_file_preview(&client, &endpoints, &auth, &entry, PreviewMode::Auto, false)
-        .await
-        .expect("zip preview");
+    fetch_file_preview(&client, &endpoints, &auth, &entry, PreviewMode::Auto, false).await
+}
+
+#[tokio::test]
+async fn zip_preview_reads_tail_via_range_and_lists_entries() {
+    let (zip_data, zip_len) = build_mock_zip_with_prefix(
+        1024,
+        &[("src/", 0), ("src/main.rs", 2048), ("Cargo.toml", 512)],
+    );
+    let preview = fetch_mock_zip_preview(zip_len, move |req| {
+        let end = zip_len - 1;
+        let expected = format!("range: bytes=0-{end}");
+        assert!(req.lines().any(|line| line == expected));
+        (
+            "206 Partial Content".to_owned(),
+            format!("Content-Type: application/zip\r\nContent-Range: bytes 0-{end}/{zip_len}\r\n"),
+            zip_data.clone(),
+        )
+    })
+    .await
+    .expect("zip preview");
 
     match preview {
         FilePreview::Archive {
@@ -346,6 +352,107 @@ async fn zip_preview_reads_tail_via_range_and_lists_entries() {
             assert_eq!(entries[2].size_bytes, 2048);
         }
         other => panic!("expected archive preview, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn zip_preview_rejects_full_or_misaligned_range_responses() {
+    let (zip_data, zip_len) = build_mock_zip_with_prefix(1024, &[("file.txt", 32)]);
+    let end = zip_len - 1;
+    let valid = format!("Content-Range: bytes 0-{end}/{zip_len}\r\n");
+    let cases = [
+        ("200 OK", String::new(), zip_len, "status 200"),
+        (
+            "206 Partial Content",
+            String::new(),
+            zip_len,
+            "missing Content-Range",
+        ),
+        (
+            "206 Partial Content",
+            format!("Content-Range: bytes 1-{end}/{zip_len}\r\n"),
+            zip_len,
+            "wrong range",
+        ),
+        (
+            "206 Partial Content",
+            format!("Content-Range: bytes 0-{end}/{}\r\n", zip_len + 1),
+            zip_len,
+            "wrong total",
+        ),
+        (
+            "206 Partial Content",
+            valid.clone(),
+            zip_len - 1,
+            "short body",
+        ),
+        ("206 Partial Content", valid, zip_len + 1, "long body"),
+    ];
+    for (status, headers, body_len, label) in cases {
+        let mut body = zip_data.clone();
+        body.resize(body_len as usize, 0);
+        let result = fetch_mock_zip_preview(zip_len, move |_| {
+            (status.to_owned(), headers.clone(), body.clone())
+        })
+        .await;
+        assert!(
+            matches!(result, Err(CoreError::Network(_))),
+            "{label}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn zip_preview_validates_separate_central_directory_range() {
+    let large_name = "a".repeat(35 * 1024);
+    let prefix_len = 1024;
+    let (zip_data, zip_len) = build_mock_zip_with_prefix(
+        prefix_len,
+        &[(&large_name, 32), (&large_name.replace('a', "b"), 64)],
+    );
+    let cd_end = zip_data.len() - 22;
+    let tail_start = zip_data.len() - 64 * 1024;
+    let cd = zip_data[prefix_len..cd_end].to_vec();
+    let tail = zip_data[tail_start..].to_vec();
+
+    for cd_status in ["206 Partial Content", "200 OK"] {
+        let cd = cd.clone();
+        let tail = tail.clone();
+        let result = fetch_mock_zip_preview(zip_len, move |req| {
+            let last_byte = zip_len - 1;
+            let tail_range = format!("range: bytes={tail_start}-{last_byte}");
+            if req.lines().any(|line| line == tail_range) {
+                return (
+                    "206 Partial Content".to_owned(),
+                    format!("Content-Range: bytes {tail_start}-{last_byte}/{zip_len}\r\n"),
+                    tail.clone(),
+                );
+            }
+            let cd_last = cd_end - 1;
+            let cd_range = format!("range: bytes={prefix_len}-{cd_last}");
+            assert!(req.lines().any(|line| line == cd_range));
+            (
+                cd_status.to_owned(),
+                format!("Content-Range: bytes {prefix_len}-{cd_last}/{zip_len}\r\n"),
+                cd.clone(),
+            )
+        })
+        .await;
+
+        if cd_status == "206 Partial Content" {
+            let FilePreview::Archive {
+                entries,
+                total_entries,
+            } = result.expect("ZIP preview")
+            else {
+                panic!("expected archive preview");
+            };
+            assert_eq!(total_entries, 2);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[1].size_bytes, 64);
+        } else {
+            assert!(matches!(result, Err(CoreError::Network(_))), "{result:?}");
+        }
     }
 }
 
