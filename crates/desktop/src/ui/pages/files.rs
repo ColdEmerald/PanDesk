@@ -592,25 +592,34 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                     let selected = filter == active_filter;
                     div()
                         .id(("files-filter-chip", idx))
-                        .px(spacing::S)
+                        .px(px(10.0))
                         .py(px(3.0))
-                        .rounded(radius::PILL)
+                        .rounded(radius::M)
+                        .border_1()
+                        .border_color(if selected {
+                            tokens.accent_border
+                        } else {
+                            cx.theme().transparent
+                        })
                         .cursor_pointer()
                         .text_size(font_size::MICRO)
                         .font_weight(if selected {
-                            FontWeight::SEMIBOLD
+                            FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
                         })
                         .bg(if selected {
-                            cx.theme().primary
+                            tokens.accent_soft_bg
                         } else {
-                            cx.theme().muted
+                            cx.theme().transparent
                         })
                         .text_color(if selected {
-                            cx.theme().primary_foreground
+                            tokens.nav_indicator
                         } else {
                             cx.theme().muted_foreground
+                        })
+                        .when(!selected, |el| {
+                            el.hover(|style| style.bg(tokens.row_hover_bg))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_file_category_filter(filter, cx);
@@ -1338,6 +1347,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                     };
 
                     let row_inner = div()
+                        .relative()
                         .flex()
                         .flex_row()
                         .size_full()
@@ -1348,6 +1358,18 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                         .border_1()
                         .border_color(row_border)
                         .bg(row_bg)
+                        .when(is_selected && !is_renaming, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(8.0))
+                                    .w(px(2.5))
+                                    .h(px(20.0))
+                                    .rounded(px(2.0))
+                                    .bg(row_tokens.nav_indicator),
+                            )
+                        })
                         .hover(move |style| {
                             if is_renaming {
                                 style

@@ -283,9 +283,11 @@ pub fn setting_group(title: &'static str, rows: Vec<AnyElement>, cx: &App) -> An
                 .flex_col()
                 .w_full()
                 .rounded(radius::L)
-                .bg(tokens.card_bg)
+                .bg(tokens.elevated_bg)
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(tokens.border_subtle)
+                .overflow_hidden()
+                .child(div().w_full().h(px(1.0)).bg(tokens.border_highlight))
                 .children(rows),
         )
         .into_any_element()
@@ -306,11 +308,11 @@ pub fn setting_group_row(
         .items_center()
         .justify_between()
         .gap(spacing::L)
-        .min_h(px(58.0))
+        .min_h(px(54.0))
         .px(spacing::L)
         .py(spacing::M)
         .when(!is_last, |el| {
-            el.border_b_1().border_color(tokens.border_subtle)
+            el.border_b_1().border_color(tokens.border_hairline)
         })
         .child(
             div()

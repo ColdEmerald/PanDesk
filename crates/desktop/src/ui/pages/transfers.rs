@@ -397,6 +397,142 @@ pub fn render_transfers_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell
         .py(spacing::M)
         .child(segmented_control(tab_items, cx));
 
+    // Argus / FluxDown 风格顶部遥测总览带（实时大号速率 + 36 柱火花图 + 全局控制）
+    let peak_speed = shell
+        .download_speed_history
+        .iter()
+        .chain(shell.upload_speed_history.iter())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(1024);
+    let spark_bars: Vec<AnyElement> = shell
+        .download_speed_history
+        .iter()
+        .zip(shell.upload_speed_history.iter())
+        .map(|(&dl, &ul)| {
+            let dominant = dl.max(ul);
+            let bar_color = if dl >= ul {
+                tokens.spark_download
+            } else {
+                tokens.spark_upload
+            };
+            let h_px = if dominant == 0 {
+                3.0
+            } else {
+                ((dominant as f32 / peak_speed as f32) * 44.0).clamp(4.0, 44.0)
+            };
+            let bg = if dominant == 0 {
+                tokens.border_hairline
+            } else {
+                bar_color
+            };
+            div()
+                .w(px(4.0))
+                .h(px(h_px))
+                .rounded_t(px(2.0))
+                .bg(bg)
+                .into_any_element()
+        })
+        .collect();
+
+    let telemetry_strip = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(spacing::L)
+        .w_full()
+        .h(px(82.0))
+        .mt(spacing::M)
+        .px(spacing::L)
+        .rounded(radius::L)
+        .bg(tokens.elevated_bg)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::XL)
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("实时下行"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(tokens.spark_download)
+                                .child(format_speed(summary.download_speed_bps)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("实时上行"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.spark_upload)
+                                .child(format_speed(summary.upload_speed_bps)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .justify_center()
+                .flex_1()
+                .min_w_0()
+                .h(px(48.0))
+                .gap(px(2.0))
+                .children(spark_bars),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .flex_shrink_0()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(font_size::MICRO)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(format!(
+                            "进行中 {} 项",
+                            summary.active_downloads + summary.active_uploads
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("限速：{speed_limit}")),
+                ),
+        );
+
     let body: AnyElement = if filtered.is_empty() {
         match shell.transfer_tab {
             TransferTab::Downloading => empty_state(
@@ -454,9 +590,11 @@ pub fn render_transfers_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell
                     .flex_col()
                     .w_full()
                     .rounded(radius::L)
-                    .bg(tokens.card_bg)
+                    .bg(tokens.elevated_bg)
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(tokens.border_subtle)
+                    .overflow_hidden()
+                    .child(div().w_full().h(px(1.0)).bg(tokens.border_highlight))
                     .children(rows),
             )
             .into_any_element()
@@ -476,6 +614,7 @@ pub fn render_transfers_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell
             Some(controls.into_any_element()),
             cx,
         ))
+        .child(telemetry_strip)
         .child(tab_bar)
         .child(body)
         .into_any_element()

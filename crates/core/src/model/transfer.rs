@@ -17,6 +17,12 @@ impl TaskId {
         Self(Uuid::new_v4())
     }
 
+    /// 从已有 UUID 构造任务 ID（用于跨端 FFI 反序列化任务标识）。
+    #[must_use]
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+
     /// 返回底层 UUID。
     #[must_use]
     pub const fn as_uuid(self) -> Uuid {

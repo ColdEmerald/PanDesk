@@ -448,6 +448,34 @@ pub struct PanDeskTokens {
     pub row_selected_hover_bg: Hsla,
     /// 内嵌胶囊行选中且悬浮描边色。
     pub row_selected_hover_border: Hsla,
+    /// 内嵌工作井底色（Stream-Tube-Desktop 主画布与外壳分离）。
+    pub work_well_bg: Hsla,
+    /// 抬升卡片底色（设置卡 / 遥测卡 / 配额卡）。
+    pub elevated_bg: Hsla,
+    /// 极弱内部发丝分割线。
+    pub border_hairline: Hsla,
+    /// 卡片顶部 1px 微高光边界。
+    pub border_highlight: Hsla,
+    /// 导航栏激活态低饱和底色（Argus 风格）。
+    pub nav_active_bg: Hsla,
+    /// 导航栏左侧激活指示条与选中行竖条色。
+    pub nav_indicator: Hsla,
+    /// 品牌色极淡背景（筛选胶囊选中态）。
+    pub accent_soft_bg: Hsla,
+    /// 品牌色柔和描边（筛选胶囊选中态）。
+    pub accent_border: Hsla,
+    /// 配额分段色：视频。
+    pub quota_video: Hsla,
+    /// 配额分段色：图片。
+    pub quota_image: Hsla,
+    /// 配额分段色：文档。
+    pub quota_doc: Hsla,
+    /// 配额分段色：其他。
+    pub quota_other: Hsla,
+    /// 传输速率火花柱：下行。
+    pub spark_download: Hsla,
+    /// 传输速率火花柱：上行。
+    pub spark_upload: Hsla,
 }
 
 impl PanDeskTokens {
@@ -463,12 +491,12 @@ impl PanDeskTokens {
         if is_dark {
             Self {
                 is_dark: true,
-                card_bg: rgb(0x181C24).into(),
-                border_subtle: rgb(0x1F242D).into(),
-                secondary_border: rgb(0x343C4B).into(),
-                segmented_track: rgb(0x12151B).into(),
-                segmented_thumb: rgb(0x262C38).into(),
-                segmented_thumb_border: rgb(0x343C4B).into(),
+                card_bg: rgb(0x1D2127).into(),
+                border_subtle: gpui_kit::hsla(0.0, 0.0, 1.0, 0.06),
+                secondary_border: rgb(0x2E3540).into(),
+                segmented_track: rgb(0x0F1114).into(),
+                segmented_thumb: rgb(0x1D2127).into(),
+                segmented_thumb_border: gpui_kit::hsla(0.0, 0.0, 1.0, 0.10),
                 badge_svip: BadgeColors {
                     bg: rgb(0x2D2312).into(),
                     border: rgb(0x5C4318).into(),
@@ -482,12 +510,12 @@ impl PanDeskTokens {
                 badge_success: BadgeColors {
                     bg: rgb(0x10281E).into(),
                     border: rgb(0x1D4D39).into(),
-                    fg: rgb(0x34D399).into(),
+                    fg: rgb(0x34C77B).into(),
                 },
                 badge_warning: BadgeColors {
                     bg: rgb(0x2C210E).into(),
                     border: rgb(0x5A4014).into(),
-                    fg: rgb(0xFCD34D).into(),
+                    fg: rgb(0xE5A53E).into(),
                 },
                 badge_danger: BadgeColors {
                     bg: rgb(0x2E1518).into(),
@@ -495,29 +523,43 @@ impl PanDeskTokens {
                     fg: rgb(0xFCA5A5).into(),
                 },
                 badge_neutral: BadgeColors {
-                    bg: rgb(0x222732).into(),
-                    border: rgb(0x343C4B).into(),
+                    bg: rgb(0x1D2127).into(),
+                    border: gpui_kit::hsla(0.0, 0.0, 1.0, 0.09),
                     fg: rgb(0x9AA4B2).into(),
                 },
-                status_online_dot: rgb(0x34D399).into(),
-                quota_normal: rgb(0x2B68E0).into(),
-                quota_warning: rgb(0xF59E0B).into(),
-                quota_danger: rgb(0xEF4444).into(),
-                row_hover_bg: rgb(0x1E232D).into(),
-                row_selected_bg: rgb(0x1A263D).into(),
-                row_selected_border: rgb(0x273D64).into(),
-                row_selected_hover_bg: rgb(0x202F4C).into(),
-                row_selected_hover_border: rgb(0x314C7A).into(),
+                status_online_dot: rgb(0x34C77B).into(),
+                quota_normal: rgb(0x4F8EF7).into(),
+                quota_warning: rgb(0xE5A53E).into(),
+                quota_danger: rgb(0xE85D5D).into(),
+                row_hover_bg: gpui_kit::hsla(0.0, 0.0, 1.0, 0.04),
+                row_selected_bg: gpui_kit::hsla(0.605, 0.91, 0.64, 0.12),
+                row_selected_border: gpui_kit::hsla(0.605, 0.91, 0.64, 0.28),
+                row_selected_hover_bg: gpui_kit::hsla(0.605, 0.91, 0.64, 0.17),
+                row_selected_hover_border: gpui_kit::hsla(0.605, 0.91, 0.64, 0.36),
+                work_well_bg: rgb(0x15181C).into(),
+                elevated_bg: rgb(0x1D2127).into(),
+                border_hairline: gpui_kit::hsla(0.0, 0.0, 1.0, 0.04),
+                border_highlight: gpui_kit::hsla(0.0, 0.0, 1.0, 0.055),
+                nav_active_bg: gpui_kit::hsla(0.605, 0.91, 0.64, 0.12),
+                nav_indicator: rgb(0x4F8EF7).into(),
+                accent_soft_bg: gpui_kit::hsla(0.605, 0.91, 0.64, 0.12),
+                accent_border: gpui_kit::hsla(0.605, 0.91, 0.64, 0.30),
+                quota_video: rgb(0x4F8EF7).into(),
+                quota_image: rgb(0x34C77B).into(),
+                quota_doc: rgb(0x8B7CF6).into(),
+                quota_other: rgb(0x586272).into(),
+                spark_download: rgb(0x4F8EF7).into(),
+                spark_upload: rgb(0x34C77B).into(),
             }
         } else {
             Self {
                 is_dark: false,
                 card_bg: rgb(0xFFFFFF).into(),
-                border_subtle: rgb(0xECEFF4).into(),
-                secondary_border: rgb(0xCBD2DC).into(),
-                segmented_track: rgb(0xE9ECF1).into(),
+                border_subtle: gpui_kit::hsla(0.0, 0.0, 0.06, 0.08),
+                secondary_border: rgb(0xC8D0DB).into(),
+                segmented_track: rgb(0xE6EAF0).into(),
                 segmented_thumb: rgb(0xFFFFFF).into(),
-                segmented_thumb_border: rgb(0xD5DCE6).into(),
+                segmented_thumb_border: rgb(0xD3DAE4).into(),
                 badge_svip: BadgeColors {
                     bg: rgb(0xFEF3C7).into(),
                     border: rgb(0xF5D08A).into(),
@@ -531,32 +573,46 @@ impl PanDeskTokens {
                 badge_success: BadgeColors {
                     bg: rgb(0xECFDF5).into(),
                     border: rgb(0xA7F3D0).into(),
-                    fg: rgb(0x047857).into(),
+                    fg: rgb(0x1E9E5D).into(),
                 },
                 badge_warning: BadgeColors {
                     bg: rgb(0xFFFBEB).into(),
                     border: rgb(0xFDE68A).into(),
-                    fg: rgb(0xB45309).into(),
+                    fg: rgb(0xC98218).into(),
                 },
                 badge_danger: BadgeColors {
                     bg: rgb(0xFEF2F2).into(),
                     border: rgb(0xFECACA).into(),
-                    fg: rgb(0xB91C1C).into(),
+                    fg: rgb(0xD64545).into(),
                 },
                 badge_neutral: BadgeColors {
                     bg: rgb(0xF1F3F6).into(),
-                    border: rgb(0xE2E6EC).into(),
-                    fg: rgb(0x596373).into(),
+                    border: rgb(0xDCE1E8).into(),
+                    fg: rgb(0x4E5968).into(),
                 },
-                status_online_dot: rgb(0x10B981).into(),
-                quota_normal: rgb(0x2563EB).into(),
-                quota_warning: rgb(0xD97706).into(),
-                quota_danger: rgb(0xDC2626).into(),
-                row_hover_bg: rgb(0xF3F5F8).into(),
-                row_selected_bg: rgb(0xEAF2FE).into(),
-                row_selected_border: rgb(0xCFE0FC).into(),
-                row_selected_hover_bg: rgb(0xE1ECFD).into(),
-                row_selected_hover_border: rgb(0xBED4FA).into(),
+                status_online_dot: rgb(0x1E9E5D).into(),
+                quota_normal: rgb(0x3B7DF0).into(),
+                quota_warning: rgb(0xC98218).into(),
+                quota_danger: rgb(0xD64545).into(),
+                row_hover_bg: gpui_kit::hsla(0.0, 0.0, 0.06, 0.035),
+                row_selected_bg: gpui_kit::hsla(0.606, 0.85, 0.59, 0.10),
+                row_selected_border: gpui_kit::hsla(0.606, 0.85, 0.59, 0.28),
+                row_selected_hover_bg: gpui_kit::hsla(0.606, 0.85, 0.59, 0.14),
+                row_selected_hover_border: gpui_kit::hsla(0.606, 0.85, 0.59, 0.36),
+                work_well_bg: rgb(0xFFFFFF).into(),
+                elevated_bg: rgb(0xFFFFFF).into(),
+                border_hairline: gpui_kit::hsla(0.0, 0.0, 0.06, 0.05),
+                border_highlight: gpui_kit::hsla(0.0, 0.0, 1.0, 0.80),
+                nav_active_bg: gpui_kit::hsla(0.606, 0.85, 0.59, 0.10),
+                nav_indicator: rgb(0x3B7DF0).into(),
+                accent_soft_bg: gpui_kit::hsla(0.606, 0.85, 0.59, 0.10),
+                accent_border: gpui_kit::hsla(0.606, 0.85, 0.59, 0.28),
+                quota_video: rgb(0x3B7DF0).into(),
+                quota_image: rgb(0x1E9E5D).into(),
+                quota_doc: rgb(0x7363E8).into(),
+                quota_other: rgb(0x9AA4B2).into(),
+                spark_download: rgb(0x3B7DF0).into(),
+                spark_upload: rgb(0x1E9E5D).into(),
             }
         }
     }
@@ -739,12 +795,12 @@ mod tests {
         let mut theme = Theme::default();
         theme.apply_config(&dark_cfg);
         let dark_bg = theme.background;
-        assert_eq!(dark_bg.to_hex().to_uppercase(), "#0F1115");
+        assert_eq!(dark_bg.to_hex().to_uppercase(), "#0F1114");
         assert_eq!(theme.primary_foreground.to_hex().to_uppercase(), "#FFFFFF");
 
         theme.apply_config(&light_cfg);
         let light_bg = theme.background;
-        assert_eq!(light_bg.to_hex().to_uppercase(), "#F5F6F8");
+        assert_eq!(light_bg.to_hex().to_uppercase(), "#F1F3F6");
         assert_eq!(theme.primary_foreground.to_hex().to_uppercase(), "#FFFFFF");
         assert_ne!(dark_bg, light_bg);
     }

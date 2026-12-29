@@ -1,9 +1,14 @@
-//! PanDesk 跨端 FFI 薄适配层（占位）。
+//! PanDesk 跨端 FFI 薄适配层（Flutter Rust Bridge v2）。
 //!
-//! 后续 Android Flutter 端接入 `flutter_rust_bridge` 时，本 crate 只负责
-//! 强类型 DTO 转换、异步运行时桥接与错误语义映射，严禁写入业务规则。
+//! 负责将 `pandesk-core` 的零 UI 业务能力以强类型 DTO 与异步接口暴露给 Flutter Android 端，
+//! 严禁在本 crate 中重复编写业务规则。
 
-mod dto;
+/// 供 `flutter_rust_bridge` 扫描并生成的跨端 API。
+pub mod api;
+/// 跨端强类型 DTO 定义。
+pub mod dto;
+mod frb_generated;
+mod runtime;
 
 pub use dto::ConfigSummaryDto;
 pub use dto::CoreInfoDto;

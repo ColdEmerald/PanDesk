@@ -9,10 +9,23 @@ logs/
 accounts.json
 transfers.json
 uploads.json
+backups.json
+vault.json
 config.toml
 *.part
 *.tmp
 *.log
+
+# Android / Flutter 构建产物、原生 .so 与签名密钥（严禁提交）
+apps/android/build/
+apps/android/.dart_tool/
+apps/android/.flutter-plugins-dependencies
+apps/android/android/.gradle/
+apps/android/android/local.properties
+apps/android/android/app/src/main/jniLibs/
+*.keystore
+*.jks
+key.properties
 
 # 编辑器与系统临时文件
 .vscode/

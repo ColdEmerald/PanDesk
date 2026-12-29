@@ -364,6 +364,10 @@ pub struct PanDeskShell {
     lightbox_open: bool,
     /// 传输队列当前 Tab。
     pub transfer_tab: TransferTab,
+    /// 最近 36 帧实时下行速率历史（供传输页 Argus/FluxDown 火花柱渲染）。
+    pub download_speed_history: VecDeque<u64>,
+    /// 最近 36 帧实时上行速率历史（供传输页 Argus/FluxDown 火花柱渲染）。
+    pub upload_speed_history: VecDeque<u64>,
     /// 离线下载源链接输入框。
     pub cloud_dl_url_input: Entity<InputState>,
     /// 离线下载保存目录输入框。
@@ -742,6 +746,8 @@ impl PanDeskShell {
             preview_cache: VecDeque::with_capacity(PREVIEW_CACHE_CAPACITY),
             lightbox_open: false,
             transfer_tab: TransferTab::default(),
+            download_speed_history: VecDeque::from(vec![0_u64; 36]),
+            upload_speed_history: VecDeque::from(vec![0_u64; 36]),
             cloud_dl_url_input,
             cloud_dl_save_dir_input,
             cloud_dl_tasks: Vec::new(),
@@ -1211,6 +1217,16 @@ impl PanDeskShell {
             BackendEvent::TransfersUpdated { tasks, summary } => {
                 self.snapshot.transfers = tasks;
                 self.snapshot.transfer_summary = summary;
+                if self.download_speed_history.len() >= 36 {
+                    let _ = self.download_speed_history.pop_front();
+                }
+                self.download_speed_history
+                    .push_back(summary.download_speed_bps);
+                if self.upload_speed_history.len() >= 36 {
+                    let _ = self.upload_speed_history.pop_front();
+                }
+                self.upload_speed_history
+                    .push_back(summary.upload_speed_bps);
             }
             BackendEvent::FolderDownloadEnqueued {
                 folder_name,
@@ -5609,12 +5625,50 @@ impl PanDeskShell {
             );
 
         let show_inspector_toggle = self.section_supports_inspector();
+        let tokens = PanDeskTokens::from_app(cx);
+        let summary = self.snapshot.transfer_summary;
+        let has_live_transfer = summary.active_downloads + summary.active_uploads > 0;
+        let live_speed_pill = has_live_transfer.then(|| {
+            let speed_label = if summary.download_speed_bps >= summary.upload_speed_bps {
+                format!("↓ {}", format_speed(summary.download_speed_bps))
+            } else {
+                format!("↑ {}", format_speed(summary.upload_speed_bps))
+            };
+            div()
+                .id("titlebar-live-speed-pill")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(24.0))
+                .px(spacing::S)
+                .rounded(radius::PILL)
+                .bg(tokens.accent_soft_bg)
+                .border_1()
+                .border_color(tokens.accent_border)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens.nav_indicator)
+                .cursor_pointer()
+                .hover(|style| style.bg(tokens.row_selected_hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate_to(NavSection::Transfers, cx);
+                }))
+                .child(
+                    div()
+                        .size(px(5.0))
+                        .rounded(radius::PILL)
+                        .bg(tokens.nav_indicator),
+                )
+                .child(speed_label)
+        });
         let right_actions = div()
             .occlude()
             .flex()
             .flex_row()
             .items_center()
             .gap(spacing::XS)
+            .when_some(live_speed_pill, |el, pill| el.child(pill))
             .child(
                 Button::new("titlebar-toggle-theme")
                     .ghost()
@@ -5639,8 +5693,6 @@ impl PanDeskShell {
         TitleBar::new()
             .h(layout::TITLE_BAR_HEIGHT)
             .bg(cx.theme().title_bar)
-            .border_b_1()
-            .border_color(cx.theme().title_bar_border)
             .child(
                 div()
                     .flex()
@@ -5661,10 +5713,10 @@ impl PanDeskShell {
         let active_section = self.snapshot.active_section;
         let active_transfer_count = self.snapshot.transfer_summary.active_downloads
             + self.snapshot.transfer_summary.active_uploads;
-        let nav_items = NavSection::ALL.into_iter().map(|section| {
+        let build_nav_item = |section: NavSection, cx: &mut Context<Self>| {
             let is_active = section == active_section;
             let icon_color = if is_active {
-                cx.theme().primary
+                tokens.nav_indicator
             } else {
                 cx.theme().sidebar_foreground
             };
@@ -5674,7 +5726,7 @@ impl PanDeskShell {
                 cx.theme().sidebar_foreground
             };
             let bg = if is_active {
-                cx.theme().sidebar_accent
+                tokens.nav_active_bg
             } else {
                 cx.theme().transparent
             };
@@ -5682,26 +5734,43 @@ impl PanDeskShell {
 
             div()
                 .id(format!("nav-{}", section.label()))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .h(px(34.0))
                 .gap(spacing::S)
-                .px(spacing::M)
-                .py(spacing::S)
-                .rounded(radius::M)
+                .px(px(10.0))
+                .rounded(radius::S)
                 .bg(bg)
-                .hover(|style| style.bg(cx.theme().sidebar_accent))
+                .when(!is_active, |el| {
+                    el.hover(|style| style.bg(tokens.row_hover_bg))
+                })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.navigate_to(section, cx);
                 }))
+                .when(is_active, |el| {
+                    // Argus 风格左侧 3px 品牌蓝垂直选中指示条
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(9.0))
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded(px(2.0))
+                            .bg(tokens.nav_indicator),
+                    )
+                })
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(spacing::M)
+                        .gap(px(10.0))
+                        .pl(px(2.0))
                         .child(
                             Icon::new(Self::nav_icon(section))
                                 .size(icon_size::STANDARD)
@@ -5711,7 +5780,7 @@ impl PanDeskShell {
                             div()
                                 .text_size(font_size::BODY)
                                 .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
+                                    FontWeight::MEDIUM
                                 } else {
                                     FontWeight::NORMAL
                                 })
@@ -5726,7 +5795,54 @@ impl PanDeskShell {
                         false,
                     ))
                 })
-        });
+                .into_any_element()
+        };
+
+        let nav_group = |title: &'static str, sections: &[NavSection], cx: &mut Context<Self>| {
+            let items: Vec<AnyElement> = sections.iter().map(|&s| build_nav_item(s, cx)).collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .pb(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(title),
+                )
+                .children(items)
+        };
+
+        let nav_groups = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(nav_group(
+                "核心工作区",
+                &[NavSection::Files, NavSection::RecycleBin],
+                cx,
+            ))
+            .child(nav_group(
+                "传输与同步",
+                &[
+                    NavSection::Transfers,
+                    NavSection::CloudDownload,
+                    NavSection::AutoBackup,
+                ],
+                cx,
+            ))
+            .child(nav_group(
+                "协作与系统",
+                &[
+                    NavSection::Shares,
+                    NavSection::Accounts,
+                    NavSection::Settings,
+                ],
+                cx,
+            ));
 
         let active_account = self.snapshot.accounts.iter().find(|acc| acc.is_active);
         let (
@@ -5796,11 +5912,11 @@ impl PanDeskShell {
             .flex()
             .flex_col()
             .gap(spacing::S)
-            .p(spacing::M)
-            .rounded(radius::L)
-            .bg(tokens.card_bg)
+            .p(px(10.0))
+            .rounded(radius::M)
+            .bg(tokens.elevated_bg)
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(tokens.border_subtle)
             .hover(|style| style.bg(cx.theme().secondary_hover))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
@@ -5875,21 +5991,68 @@ impl PanDeskShell {
                             .text_color(cx.theme().muted_foreground),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(6.0))
-                    .rounded(radius::PILL)
-                    .bg(cx.theme().muted)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui_kit::relative(quota_ratio))
-                            .rounded(radius::PILL)
-                            .bg(quota_color),
-                    ),
-            )
+            .child({
+                // disktree 风格多段分类容量条；超 85% 时自动切换警示色
+                if quota_ratio >= 0.85 {
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(cx.theme().muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(quota_ratio))
+                                .rounded(px(3.0))
+                                .bg(quota_color),
+                        )
+                        .into_any_element()
+                } else {
+                    let v = quota_ratio * 0.44;
+                    let i = quota_ratio * 0.24;
+                    let d = quota_ratio * 0.17;
+                    let o = quota_ratio * 0.15;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(1.5))
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(cx.theme().muted)
+                        .overflow_hidden()
+                        .when(v > 0.001, |el| {
+                            el.child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(v))
+                                    .bg(tokens.quota_video),
+                            )
+                        })
+                        .when(i > 0.001, |el| {
+                            el.child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(i))
+                                    .bg(tokens.quota_image),
+                            )
+                        })
+                        .when(d > 0.001, |el| {
+                            el.child(div().h_full().w(gpui_kit::relative(d)).bg(tokens.quota_doc))
+                        })
+                        .when(o > 0.001, |el| {
+                            el.child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(o))
+                                    .bg(tokens.quota_other),
+                            )
+                        })
+                        .into_any_element()
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -6030,10 +6193,10 @@ impl PanDeskShell {
             .justify_between()
             .w(layout::SIDEBAR_WIDTH)
             .h_full()
-            .p(spacing::M)
+            .px(spacing::S)
+            .pt(spacing::S)
+            .pb(px(10.0))
             .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
             .child(
                 div()
                     .flex()
@@ -6041,7 +6204,7 @@ impl PanDeskShell {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(div().flex().flex_col().gap(spacing::XS).children(nav_items))
+                    .child(nav_groups)
                     .when_some(pinned_section, |el, sec| el.child(sec)),
             )
             .child(account_card)
@@ -6877,6 +7040,7 @@ impl PanDeskShell {
             }
         });
 
+        let tokens = PanDeskTokens::from_app(cx);
         div()
             .flex()
             .flex_col()
@@ -6884,7 +7048,9 @@ impl PanDeskShell {
             .h_full()
             .min_w_0()
             .min_h_0()
-            .bg(cx.theme().sidebar)
+            .bg(tokens.work_well_bg)
+            .border_l_1()
+            .border_color(tokens.border_subtle)
             .child(
                 div()
                     .flex()
@@ -7916,41 +8082,56 @@ impl Render for PanDeskShell {
                             .flex_1()
                             .min_h_0()
                             .child(self.render_sidebar(cx))
-                            .child(
-                                div().flex().flex_1().min_w_0().min_h_0().child(
-                                    h_resizable("main-workspace-split")
-                                        .with_state(&self.workspace_split_state)
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(
-                                                    layout::MAIN_CONTENT_MIN_WIDTH..Pixels::MAX,
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .size_full()
-                                                        .min_w_0()
-                                                        .min_h_0()
-                                                        .overflow_hidden()
-                                                        .child(self.render_active_page(window, cx)),
-                                                ),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .visible(
-                                                    self.inspector_open
-                                                        && self.section_supports_inspector(),
-                                                )
-                                                .size(layout::INSPECTOR_WIDTH)
-                                                .size_range(
-                                                    layout::INSPECTOR_MIN_WIDTH
-                                                        ..layout::INSPECTOR_MAX_WIDTH,
-                                                )
-                                                .fixed()
-                                                .child(self.render_inspector(window, cx)),
-                                        ),
-                                ),
-                            ),
+                            .child({
+                                let tokens = PanDeskTokens::from_app(cx);
+                                // Stream-Tube-Desktop 风格内嵌圆角工作井容器
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .bg(tokens.work_well_bg)
+                                    .rounded_tl(px(10.0))
+                                    .border_t_1()
+                                    .border_l_1()
+                                    .border_color(tokens.border_subtle)
+                                    .overflow_hidden()
+                                    .child(
+                                        h_resizable("main-workspace-split")
+                                            .with_state(&self.workspace_split_state)
+                                            .child(
+                                                resizable_panel()
+                                                    .size_range(
+                                                        layout::MAIN_CONTENT_MIN_WIDTH..Pixels::MAX,
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .size_full()
+                                                            .min_w_0()
+                                                            .min_h_0()
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                self.render_active_page(window, cx),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                resizable_panel()
+                                                    .visible(
+                                                        self.inspector_open
+                                                            && self.section_supports_inspector(),
+                                                    )
+                                                    .size(layout::INSPECTOR_WIDTH)
+                                                    .size_range(
+                                                        layout::INSPECTOR_MIN_WIDTH
+                                                            ..layout::INSPECTOR_MAX_WIDTH,
+                                                    )
+                                                    .fixed()
+                                                    .child(self.render_inspector(window, cx)),
+                                            ),
+                                    )
+                            }),
                     )
                     .child(self.render_footer(cx))
                     .when_some(lightbox_overlay, |this, overlay| this.child(overlay)),

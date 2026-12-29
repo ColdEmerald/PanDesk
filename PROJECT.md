@@ -2,7 +2,9 @@
 
 ## 1. 产品定位
 
-**PanDesk** 是基于 **Rust + GPUI (`gpui-kit`)** 构建的独立百度网盘桌面客户端（首期目标平台 Windows），参考 `BaiduPCS-Rust` 的协议与能力模型，采用 **模式 C（Dual-Platform Shared Core）** 架构，为后续 Flutter Android 客户端共享纯 Rust 核心。
+**PanDesk** 是基于 **Rust + GPUI (`gpui-kit`)** 构建的独立百度网盘桌面客户端（Windows）与 **Flutter + Material 3** Android 移动端，参考 `BaiduPCS-Rust` 的协议与能力模型，采用 **模式 C（Dual-Platform Shared Core）** 架构，双端 100% 共享纯 Rust 业务核心（`crates/core`）。
+
+- **Android 移动端状态管理方案**（遵循 `FLUTTER_ANDROID.md` 固定唯一主力方案）：采用 Flutter 官方轻量化 `ChangeNotifier` + `ListenableBuilder`（零重型第三方状态框架），通过 `flutter_rust_bridge v2`（`crates/ffi`）异步调用 `crates/core`。
 
 ## 2. 视觉与主题覆写
 
