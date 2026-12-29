@@ -231,123 +231,136 @@ class _FilesPageState extends State<FilesPage> {
     final tokens = context.tokens;
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       useSafeArea: true,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.only(bottom: AppSpacing.l),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: FileTypeBadge(
-                  category: entry.category,
-                  isDir: entry.isDir,
-                  isEncrypted: entry.isEncrypted,
-                ),
-                title: Text(
-                  entry.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Text(
-                  entry.isDir
-                      ? entry.path
-                      : '${AppFormatters.formatBigBytes(entry.sizeBytes)} · ${AppFormatters.formatUnixSeconds(entry.modifiedAt)}',
-                ),
-              ),
-              const Divider(height: 1),
-              if (!entry.isDir)
-                ListTile(
-                  leading: const Icon(Icons.visibility_rounded),
-                  title: const Text('在线预览'),
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => FilePreviewPage(
-                          entry: entry,
-                          controller: widget.controller,
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ListTile(
-                leading: const Icon(Icons.download_rounded),
-                title: Text(entry.isDir ? '下载整个文件夹' : '多线程下载到本地'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  try {
-                    await widget.controller.enqueueDownload(entry);
-                    if (!mounted) return;
-                    HapticFeedback.lightImpact();
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('已加入下载队列：${entry.name}')),
-                    );
-                  } catch (err) {
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text('下载失败：$err')));
-                  }
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.share_rounded),
-                title: const Text('创建分享链接（7 天有效）'),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  await _createQuickShare(entry);
-                },
-              ),
-              if (entry.isDir)
-                ListTile(
-                  leading: const Icon(Icons.push_pin_rounded),
-                  title: Text(
-                    (widget.controller.config?.pinnedDirs.contains(
-                              entry.path,
-                            ) ??
-                            false)
-                        ? '取消收藏此目录'
-                        : '收藏为常用目录',
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: AppSpacing.l),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ListTile(
+                    leading: FileTypeBadge(
+                      category: entry.category,
+                      isDir: entry.isDir,
+                      isEncrypted: entry.isEncrypted,
+                    ),
+                    title: Text(
+                      entry.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      entry.isDir
+                          ? entry.path
+                          : '${AppFormatters.formatBigBytes(entry.sizeBytes)} · ${AppFormatters.formatUnixSeconds(entry.modifiedAt)}',
+                    ),
                   ),
-                  onTap: () async {
-                    Navigator.of(ctx).pop();
-                    await widget.controller.togglePinnedDir(entry.path);
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(
-                      context,
-                    ).showSnackBar(const SnackBar(content: Text('已更新常用目录收藏')));
-                  },
-                ),
-              ListTile(
-                leading: const Icon(Icons.drive_file_rename_outline_rounded),
-                title: const Text('重命名'),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  unawaited(_promptRename(entry));
-                },
+                  const Divider(height: 1),
+                  if (!entry.isDir)
+                    ListTile(
+                      leading: const Icon(Icons.visibility_rounded),
+                      title: const Text('在线预览'),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => FilePreviewPage(
+                              entry: entry,
+                              controller: widget.controller,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ListTile(
+                    leading: const Icon(Icons.download_rounded),
+                    title: Text(entry.isDir ? '下载整个文件夹' : '多线程下载到本地'),
+                    onTap: () async {
+                      Navigator.of(ctx).pop();
+                      try {
+                        await widget.controller.enqueueDownload(entry);
+                        if (!mounted) return;
+                        HapticFeedback.lightImpact();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('已加入下载队列：${entry.name}')),
+                        );
+                      } catch (err) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context)
+                            .showSnackBar(SnackBar(content: Text('下载失败：$err')));
+                      }
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.share_rounded),
+                    title: const Text('创建分享链接（7 天有效）'),
+                    onTap: () async {
+                      Navigator.of(ctx).pop();
+                      await _createQuickShare(entry);
+                    },
+                  ),
+                  if (entry.isDir)
+                    ListTile(
+                      leading: const Icon(Icons.push_pin_rounded),
+                      title: Text(
+                        (widget.controller.config?.pinnedDirs.contains(
+                                  entry.path,
+                                ) ??
+                                false)
+                            ? '取消收藏此目录'
+                            : '收藏为常用目录',
+                      ),
+                      onTap: () async {
+                        Navigator.of(ctx).pop();
+                        await widget.controller.togglePinnedDir(entry.path);
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('已更新常用目录收藏')),
+                        );
+                      },
+                    ),
+                  ListTile(
+                    leading: const Icon(
+                      Icons.drive_file_rename_outline_rounded,
+                    ),
+                    title: const Text('重命名'),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(_promptRename(entry));
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.drive_file_move_rounded),
+                    title: const Text('移动到其他目录'),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(_promptMove(entry));
+                    },
+                  ),
+                  ListTile(
+                    leading: Icon(
+                      Icons.delete_outline_rounded,
+                      color: tokens.danger,
+                    ),
+                    title: Text(
+                      '移入回收站',
+                      style: TextStyle(color: tokens.danger),
+                    ),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(_confirmDelete(entry));
+                    },
+                  ),
+                ],
               ),
-              ListTile(
-                leading: const Icon(Icons.drive_file_move_rounded),
-                title: const Text('移动到其他目录'),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  unawaited(_promptMove(entry));
-                },
-              ),
-              ListTile(
-                leading: Icon(
-                  Icons.delete_outline_rounded,
-                  color: tokens.danger,
-                ),
-                title: Text('移入回收站', style: TextStyle(color: tokens.danger)),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  unawaited(_confirmDelete(entry));
-                },
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -649,33 +662,41 @@ class _FilesPageState extends State<FilesPage> {
   Future<void> _showQuickCreateSheet() async {
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       useSafeArea: true,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.only(bottom: AppSpacing.l),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.upload_file_rounded),
-                title: const Text('上传手机本地文件'),
-                subtitle: Text('目标目录：$_currentPath（支持秒传与断点续传）'),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  unawaited(_pickAndUploadFiles());
-                },
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: AppSpacing.l),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.upload_file_rounded),
+                    title: const Text('上传手机本地文件'),
+                    subtitle: Text('目标目录：$_currentPath（支持秒传与断点续传）'),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(_pickAndUploadFiles());
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.create_new_folder_rounded),
+                    title: const Text('新建文件夹'),
+                    subtitle: Text('在 $_currentPath 下创建子目录'),
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      unawaited(_promptCreateFolder());
+                    },
+                  ),
+                ],
               ),
-              ListTile(
-                leading: const Icon(Icons.create_new_folder_rounded),
-                title: const Text('新建文件夹'),
-                subtitle: Text('在 $_currentPath 下创建子目录'),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  unawaited(_promptCreateFolder());
-                },
-              ),
-            ],
+            ),
           ),
         ),
       ),

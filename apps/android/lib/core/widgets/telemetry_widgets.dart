@@ -27,6 +27,7 @@ class SegmentedQuotaBar extends StatelessWidget {
               alignment: Alignment.centerLeft,
               child: FractionallySizedBox(
                 widthFactor: clamped,
+                heightFactor: 1.0,
                 child: ColoredBox(color: fillColor),
               ),
             ),
@@ -42,11 +43,13 @@ class SegmentedQuotaBar extends StatelessWidget {
         child: ColoredBox(
           color: tokens.surfaceActive,
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (clamped > 0.002)
                 Expanded(
                   flex: (clamped * 1000).round().clamp(1, 1000),
                   child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
                         flex: 44,
