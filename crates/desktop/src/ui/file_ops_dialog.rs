@@ -185,12 +185,21 @@ pub fn can_drop_entries_into(entries: &[FileEntry], dest_dir: &RemotePath, is_co
     })
 }
 
-/// 渲染工具栏下方的轻量化行内操作条（回收站确认条或剪贴板粘贴条）。
+/// 渲染工具栏下方的轻量化行内操作条（风控验证条、回收站确认条、剪贴板粘贴条或撤销条）。
 pub fn render_file_action_banner(
     shell: &PanDeskShell,
     cx: &mut Context<PanDeskShell>,
 ) -> Option<AnyElement> {
     let busy = shell.file_op_busy;
+
+    if let Some(verify_msg) = shell.risk_verify_banner.as_ref() {
+        return Some(render_risk_verify_banner(
+            verify_msg,
+            !shell.risk_verify_retry_paths.is_empty(),
+            busy,
+            cx,
+        ));
+    }
 
     if !shell.pending_delete.is_empty() {
         let prompt = if shell.pending_delete.len() == 1 {
@@ -476,4 +485,84 @@ pub fn render_file_action_banner(
     }
 
     None
+}
+
+fn render_risk_verify_banner(
+    verify_msg: &str,
+    has_retry: bool,
+    busy: bool,
+    cx: &mut Context<PanDeskShell>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(spacing::M)
+        .mb(spacing::S)
+        .px(spacing::M)
+        .py(spacing::S)
+        .rounded(radius::M)
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().danger)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .gap(spacing::S)
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .size(icon_size::STANDARD)
+                        .text_color(cx.theme().danger)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(font_size::BODY)
+                        .text_color(cx.theme().foreground)
+                        .child(verify_msg.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap(spacing::S)
+                .child(
+                    Button::new("banner-open-risk-verify")
+                        .primary()
+                        .label("去网页版删除/验证")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_baidu_verify_in_browser(cx);
+                        })),
+                )
+                .child(
+                    outline_button("banner-retry-risk-verify")
+                        .label(if has_retry {
+                            "已完成验证，重试删除"
+                        } else {
+                            "刷新会话"
+                        })
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.retry_after_risk_verify(cx);
+                        })),
+                )
+                .child(
+                    outline_button("banner-dismiss-risk-verify")
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_risk_verify_banner(cx);
+                        })),
+                ),
+        )
+        .into_any_element()
 }

@@ -60,6 +60,7 @@ use gpui_kit::px;
 use pandesk_core::AccountId;
 use pandesk_core::AppConfig;
 use pandesk_core::AppSnapshot;
+use pandesk_core::CloudDownloadTask;
 use pandesk_core::CreatedShare;
 use pandesk_core::DailyQuestionOutcome;
 use pandesk_core::DailyTasksSummary;
@@ -148,6 +149,7 @@ use crate::ui::file_ops_dialog::InlineFileEdit;
 use crate::ui::file_ops_dialog::can_drop_entries_into;
 use crate::ui::pages::accounts::render_accounts_page;
 use crate::ui::pages::backup::render_backup_page;
+use crate::ui::pages::cloud_dl::CloudDlFilter;
 use crate::ui::pages::cloud_dl::render_cloud_dl_page;
 use crate::ui::pages::files::render_files_page;
 use crate::ui::pages::settings::SettingsSection;
@@ -274,6 +276,24 @@ pub struct PanDeskShell {
     lightbox_open: bool,
     /// 传输队列当前 Tab。
     pub transfer_tab: TransferTab,
+    /// 离线下载源链接输入框。
+    pub cloud_dl_url_input: Entity<InputState>,
+    /// 离线下载保存目录输入框。
+    pub cloud_dl_save_dir_input: Entity<InputState>,
+    /// 离线下载任务列表（按创建时间倒序）。
+    pub cloud_dl_tasks: Vec<CloudDownloadTask>,
+    /// 离线下载状态筛选标签。
+    pub cloud_dl_filter: CloudDlFilter,
+    /// 是否正在加载离线下载列表。
+    pub cloud_dl_loading: bool,
+    /// 是否正在提交离线下载任务。
+    pub cloud_dl_submitting: bool,
+    /// 当前账号是否已完成至少一次离线下载列表加载。
+    pub cloud_dl_loaded_once: bool,
+    /// 离线下载页行内错误提示。
+    pub cloud_dl_error: Option<String>,
+    /// 离线下载活跃任务自动轮询节拍计数（每 3 秒静默刷新一次）。
+    cloud_dl_poll_tick: u8,
     /// 分享页当前视图标签。
     pub share_tab: ShareTab,
     /// 分享链接输入框（多行，完整保留百度网盘分享文案）。
@@ -383,6 +403,10 @@ pub struct PanDeskShell {
     undo_banner_gen: u64,
     /// 近期可撤销操作轻提示条 `(generation, message)`。
     pub undo_banner: Option<(u64, String)>,
+    /// 触发百度风控安全验证（`errno=132/133`）时的行内引导横幅。
+    pub risk_verify_banner: Option<String>,
+    /// 最近一次待删除路径（触发风控中断时保留，供「已完成验证，重试删除」一键续删）。
+    pub risk_verify_retry_paths: Vec<RemotePath>,
     /// 文件列表空白区框选状态。
     pub marquee: Option<MarqueeDrag>,
     /// 刚完成框选时吞掉松手瞬间触发的行 `on_click`。
@@ -438,6 +462,28 @@ impl PanDeskShell {
         let cookie_input = Self::build_cookie_input(window, cx);
         let search_input = Self::build_search_input(window, cx);
         let inline_edit_input = Self::build_inline_edit_input(window, cx);
+        let cloud_dl_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴 HTTP / HTTPS / FTP / ed2k 或磁力链（magnet:?xt=...）")
+        });
+        let cloud_dl_save_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 / 或 /离线下载")
+                .default_value("/")
+        });
+        cx.subscribe_in(
+            &cloud_dl_url_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) && this.cloud_dl_error.is_some() {
+                    this.cloud_dl_error = None;
+                    cx.notify();
+                } else if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_cloud_dl_task(window, cx);
+                }
+            },
+        )
+        .detach();
         let share_link_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("粘贴百度网盘分享链接（支持整段含提取码的多行文案）")
@@ -504,6 +550,15 @@ impl PanDeskShell {
             preview_cache: VecDeque::with_capacity(PREVIEW_CACHE_CAPACITY),
             lightbox_open: false,
             transfer_tab: TransferTab::default(),
+            cloud_dl_url_input,
+            cloud_dl_save_dir_input,
+            cloud_dl_tasks: Vec::new(),
+            cloud_dl_filter: CloudDlFilter::default(),
+            cloud_dl_loading: false,
+            cloud_dl_submitting: false,
+            cloud_dl_loaded_once: false,
+            cloud_dl_error: None,
+            cloud_dl_poll_tick: 0,
             share_tab: ShareTab::default(),
             share_link_input,
             share_code_input,
@@ -559,6 +614,8 @@ impl PanDeskShell {
             undo_in_flight: false,
             undo_banner_gen: 0,
             undo_banner: None,
+            risk_verify_banner: None,
+            risk_verify_retry_paths: Vec::new(),
             marquee: None,
             suppress_next_row_click: false,
             files_loading: false,
@@ -598,10 +655,22 @@ impl PanDeskShell {
                 let alive = this.update(cx, |shell, cx| {
                     let on_logs = shell.snapshot.active_section == NavSection::Settings
                         && shell.active_settings_section == SettingsSection::Logs;
-                    if !on_logs {
-                        return;
+                    if on_logs {
+                        shell.refresh_recent_logs(cx);
                     }
-                    shell.refresh_recent_logs(cx);
+                    let on_cloud_dl = shell.snapshot.active_section == NavSection::CloudDownload
+                        && shell.last_active_account_id.is_some();
+                    if on_cloud_dl
+                        && !shell.cloud_dl_loading
+                        && shell.cloud_dl_tasks.iter().any(|t| t.status.is_running())
+                    {
+                        shell.cloud_dl_poll_tick = shell.cloud_dl_poll_tick.wrapping_add(1);
+                        if shell.cloud_dl_poll_tick.is_multiple_of(3) {
+                            shell.refresh_cloud_dl_tasks(true, cx);
+                        }
+                    } else {
+                        shell.cloud_dl_poll_tick = 0;
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -687,6 +756,8 @@ impl PanDeskShell {
                     self.file_clipboard = None;
                     self.pending_delete.clear();
                     self.undo_banner = None;
+                    self.risk_verify_banner = None;
+                    self.risk_verify_retry_paths.clear();
                     self.undo_in_flight = false;
                     self.marquee = None;
                     self.preview_cache.clear();
@@ -700,6 +771,12 @@ impl PanDeskShell {
                     self.shares_loaded_once = false;
                     self.reset_share_resolution();
                     self.share_saving = false;
+                    self.cloud_dl_tasks.clear();
+                    self.cloud_dl_loaded_once = false;
+                    self.cloud_dl_loading = false;
+                    self.cloud_dl_submitting = false;
+                    self.cloud_dl_error = None;
+                    self.cloud_dl_poll_tick = 0;
                     self.creating_share_paths = None;
                     self.create_share_submitting = false;
                     self.last_created_share = None;
@@ -926,6 +1003,9 @@ impl PanDeskShell {
                     let _ = self.backend.send(BackendCmd::RefreshActiveQuota);
                 }
             }
+            BackendEvent::FileOpProgress { message } => {
+                self.notice = Some(message);
+            }
             BackendEvent::FileOpCompleted {
                 account_id,
                 message,
@@ -937,6 +1017,8 @@ impl PanDeskShell {
                 self.inline_edit_submitting = false;
                 self.inline_edit_error = None;
                 self.pending_delete.clear();
+                self.risk_verify_banner = None;
+                self.risk_verify_retry_paths.clear();
                 self.file_op_busy = false;
                 let was_undo = self.undo_in_flight;
                 self.undo_in_flight = false;
@@ -1108,10 +1190,17 @@ impl PanDeskShell {
                     }
                 }
             }
-            BackendEvent::FileOpFailed { message } => {
+            BackendEvent::FileOpFailed {
+                message,
+                requires_risk_verify,
+            } => {
                 self.inline_edit_submitting = false;
                 self.file_op_busy = false;
                 self.undo_in_flight = false;
+                if requires_risk_verify {
+                    self.risk_verify_banner = Some(message.clone());
+                    self.pending_delete.clear();
+                }
                 if self.inline_edit.is_some() {
                     self.inline_edit_error = Some(message);
                 } else {
@@ -1344,6 +1433,34 @@ impl PanDeskShell {
                 self.daily_question_running = false;
                 self.notice = Some(message);
             }
+            BackendEvent::CloudDlTasksLoaded { tasks } => {
+                self.cloud_dl_loading = false;
+                self.cloud_dl_loaded_once = true;
+                self.cloud_dl_tasks = tasks;
+            }
+            BackendEvent::CloudDlTaskAdded { outcome } => {
+                self.cloud_dl_submitting = false;
+                self.cloud_dl_error = None;
+                self.notice = Some(if outcome.rapid_download {
+                    format!("离线任务 #{} 秒传完成", outcome.task_id)
+                } else {
+                    format!("已提交离线任务 #{}，百度云端下载中", outcome.task_id)
+                });
+                self.refresh_cloud_dl_tasks(true, cx);
+            }
+            BackendEvent::CloudDlActionDone { message } => {
+                self.cloud_dl_error = None;
+                self.notice = Some(message);
+                self.refresh_cloud_dl_tasks(true, cx);
+            }
+            BackendEvent::CloudDlFailed { message, silent } => {
+                self.cloud_dl_loading = false;
+                self.cloud_dl_submitting = false;
+                if !silent {
+                    self.cloud_dl_error = Some(message.clone());
+                    self.notice = Some(message);
+                }
+            }
             BackendEvent::Error(message) => {
                 self.clearing_cache = false;
                 self.notice = Some(message);
@@ -1458,8 +1575,152 @@ impl PanDeskShell {
             {
                 self.load_shares_page(1, cx);
             }
+            if section == NavSection::CloudDownload
+                && !self.cloud_dl_loaded_once
+                && !self.cloud_dl_loading
+                && self.last_active_account_id.is_some()
+            {
+                self.refresh_cloud_dl_tasks(false, cx);
+            }
             cx.notify();
         }
+    }
+
+    /// 切换离线下载状态筛选标签。
+    pub fn set_cloud_dl_filter(&mut self, filter: CloudDlFilter, cx: &mut Context<Self>) {
+        if self.cloud_dl_filter != filter {
+            self.cloud_dl_filter = filter;
+            cx.notify();
+        }
+    }
+
+    /// 刷新当前活跃账号的离线下载任务列表。
+    pub fn refresh_cloud_dl_tasks(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.last_active_account_id.is_none() || self.cloud_dl_loading {
+            return;
+        }
+        match self.backend.send(BackendCmd::ListCloudDlTasks { silent }) {
+            Ok(()) => {
+                self.cloud_dl_loading = true;
+                if !silent {
+                    self.cloud_dl_error = None;
+                }
+            }
+            Err(msg) => {
+                self.cloud_dl_loading = false;
+                if !silent {
+                    self.cloud_dl_error = Some(msg.to_owned());
+                    self.notice = Some(msg.to_owned());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 将剪贴板文本填入离线下载链接输入框。
+    pub fn paste_cloud_dl_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            self.notice = Some("剪贴板中未读取到文本内容".to_owned());
+            cx.notify();
+            return;
+        };
+        self.cloud_dl_error = None;
+        self.cloud_dl_url_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 校验并提交新的离线下载任务。
+    pub fn submit_cloud_dl_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_dl_submitting || self.last_active_account_id.is_none() {
+            return;
+        }
+        let source_url = self.cloud_dl_url_input.read(cx).value().trim().to_owned();
+        if let Err(err) = pandesk_core::normalize_cloud_dl_source_url(&source_url) {
+            self.cloud_dl_error = Some(err.to_string());
+            self.notice = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        let raw_dir = self.cloud_dl_save_dir_input.read(cx).value().to_string();
+        let dir_str = if raw_dir.trim().is_empty() {
+            "/"
+        } else {
+            raw_dir.trim()
+        };
+        let save_path = match RemotePath::try_new(dir_str) {
+            Ok(path) => path,
+            Err(err) => {
+                self.cloud_dl_error = Some(err.to_string());
+                self.notice = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.cloud_dl_error = None;
+        match self.backend.send(BackendCmd::AddCloudDlTask {
+            source_url,
+            save_path,
+        }) {
+            Ok(()) => {
+                self.cloud_dl_submitting = true;
+                self.notice = Some("正在提交离线下载任务…".to_owned());
+                self.cloud_dl_url_input.update(cx, |input, cx| {
+                    input.set_value(String::new(), window, cx);
+                });
+            }
+            Err(msg) => {
+                self.cloud_dl_submitting = false;
+                self.cloud_dl_error = Some(msg.to_owned());
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 取消一条进行中的离线下载任务。
+    pub fn cancel_cloud_dl_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if let Err(msg) = self.backend.send(BackendCmd::CancelCloudDlTask { task_id }) {
+            self.cloud_dl_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        } else {
+            self.notice = Some("正在取消离线下载任务…".to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 删除一条已结束或已取消的离线下载记录。
+    pub fn delete_cloud_dl_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if let Err(msg) = self.backend.send(BackendCmd::DeleteCloudDlTask { task_id }) {
+            self.cloud_dl_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        } else {
+            self.notice = Some("正在删除离线下载记录…".to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 清空全部已结束的离线下载记录。
+    pub fn clear_cloud_dl_tasks(&mut self, cx: &mut Context<Self>) {
+        if let Err(msg) = self.backend.send(BackendCmd::ClearCloudDlTasks) {
+            self.cloud_dl_error = Some(msg.to_owned());
+            self.notice = Some(msg.to_owned());
+        } else {
+            self.notice = Some("正在清空已结束的离线记录…".to_owned());
+        }
+        cx.notify();
+    }
+
+    /// 跳转到「全部文件」页并打开离线任务的保存目录。
+    pub fn open_cloud_dl_save_dir(&mut self, dir: RemotePath, cx: &mut Context<Self>) {
+        self.navigate_to(NavSection::Files, cx);
+        self.open_directory(dir, cx);
     }
 
     /// 将文本写入系统剪贴板并提示状态。
@@ -2067,6 +2328,11 @@ impl PanDeskShell {
                 .create_share_code_input
                 .focus_handle(cx)
                 .is_focused(window)
+            || self.cloud_dl_url_input.focus_handle(cx).is_focused(window)
+            || self
+                .cloud_dl_save_dir_input
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     fn sort_file_entries(entries: &mut [FileEntry], field: SortField, order: SortOrder) {
@@ -2444,6 +2710,63 @@ impl PanDeskShell {
         cx.notify();
     }
 
+    /// 在系统默认浏览器打开百度网盘网页版，由用户在真实浏览器中完成官方安全验证。
+    pub fn open_baidu_verify_in_browser(&mut self, cx: &mut Context<Self>) {
+        let url = if self.snapshot.current_path.is_root() {
+            "https://pan.baidu.com/disk/main".to_owned()
+        } else {
+            let mut encoded = String::new();
+            for &byte in self.snapshot.current_path.as_str().as_bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    encoded.push(char::from(byte));
+                } else {
+                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    encoded.push('%');
+                    encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                    encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+                }
+            }
+            format!("https://pan.baidu.com/disk/main#/index?category=all&path={encoded}")
+        };
+        cx.open_url(&url);
+        self.notice = Some(
+            "已在浏览器打开百度网盘，请直接在网页版中删除目标文件/文件夹以完成安全验证".to_owned(),
+        );
+        cx.notify();
+    }
+
+    /// 刷新网盘会话并重试此前因风控中断的删除操作。
+    pub fn retry_after_risk_verify(&mut self, cx: &mut Context<Self>) {
+        if self.file_op_busy {
+            return;
+        }
+        let Some(account_id) = self.last_active_account_id.clone() else {
+            return;
+        };
+        let retry_delete_paths = self.risk_verify_retry_paths.clone();
+        match self.backend.send(BackendCmd::RefreshWebSessionForVerify {
+            account_id,
+            retry_delete_paths,
+        }) {
+            Ok(()) => {
+                self.file_op_busy = !self.risk_verify_retry_paths.is_empty();
+                self.risk_verify_banner = None;
+                self.notice = Some("正在刷新网盘会话并重试操作...".to_owned());
+            }
+            Err(msg) => {
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 关闭安全验证提示横幅。
+    pub fn dismiss_risk_verify_banner(&mut self, cx: &mut Context<Self>) {
+        self.risk_verify_banner = None;
+        self.risk_verify_retry_paths.clear();
+        cx.notify();
+    }
+
     fn show_undo_banner(&mut self, label: String, cx: &mut Context<Self>) {
         self.undo_banner_gen = self.undo_banner_gen.saturating_add(1);
         let banner_gen = self.undo_banner_gen;
@@ -2741,6 +3064,7 @@ impl PanDeskShell {
         }
         self.inline_edit = None;
         self.inline_edit_error = None;
+        self.risk_verify_banner = None;
         self.pending_delete = valid;
         cx.notify();
     }
@@ -2766,6 +3090,7 @@ impl PanDeskShell {
             return;
         }
         let paths: Vec<RemotePath> = self.pending_delete.iter().map(|e| e.path.clone()).collect();
+        self.risk_verify_retry_paths = paths.clone();
         match self
             .backend
             .send(BackendCmd::DeleteEntries { account_id, paths })

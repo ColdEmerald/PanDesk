@@ -1,6 +1,8 @@
 //! 多账号鉴权与配额管理统一异步门面（串行写盘 + 代际取消 + 并发竞态防护）。
 
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +18,10 @@ use crate::auth::qrcode::QrPollState;
 use crate::auth::qrcode::QrSessionClient;
 use crate::baidu::BaiduEndpoints;
 use crate::baidu::CdnHostTracker;
+use crate::baidu::DEFAULT_DELETE_BATCH_DELAY_MS;
+use crate::baidu::DELETE_CHUNK_SIZE;
+use crate::baidu::DeletePhase;
+use crate::baidu::DeleteProgress;
 use crate::baidu::DirectoryListing;
 use crate::baidu::FilePreview;
 use crate::baidu::FolderScanner;
@@ -31,11 +37,15 @@ use crate::baidu::QR_POLL_INTERVAL_MS;
 use crate::baidu::TransferOpera;
 use crate::baidu::TransferOptions;
 use crate::baidu::WarmedPanSession;
+use crate::baidu::add_cloud_dl_task;
 use crate::baidu::build_http_client;
 use crate::baidu::build_http1_client;
+use crate::baidu::cancel_cloud_dl_task;
 use crate::baidu::cancel_shares;
+use crate::baidu::clear_cloud_dl_tasks;
 use crate::baidu::create_folder;
 use crate::baidu::create_share;
+use crate::baidu::delete_cloud_dl_task;
 use crate::baidu::delete_entries;
 use crate::baidu::detect_image_format;
 use crate::baidu::fetch_file_list;
@@ -47,6 +57,7 @@ use crate::baidu::fetch_shared_file_preview;
 use crate::baidu::fetch_user_profile;
 use crate::baidu::is_text_previewable;
 use crate::baidu::is_zip_previewable;
+use crate::baidu::list_cloud_dl_tasks;
 use crate::baidu::list_share_records;
 use crate::baidu::list_share_subdir;
 use crate::baidu::move_or_copy_entries;
@@ -58,6 +69,7 @@ use crate::baidu::run_daily_question_task;
 use crate::baidu::save_share_files;
 use crate::baidu::search_files;
 use crate::baidu::should_sniff_legacy_doc;
+use crate::baidu::sort_dirs_deepest_first;
 use crate::baidu::warmup_pan_session;
 use crate::cache::PreviewCacheKind;
 use crate::cache::PreviewDiskCache;
@@ -67,6 +79,8 @@ use crate::model::AccountHealth;
 use crate::model::AccountId;
 use crate::model::AccountSummary;
 use crate::model::CheckinOutcome;
+use crate::model::CloudDownloadAddOutcome;
+use crate::model::CloudDownloadTask;
 use crate::model::CreatedShare;
 use crate::model::DailyQuestionOutcome;
 use crate::model::DailyTasksSummary;
@@ -142,6 +156,28 @@ struct FolderScanContext {
     bduss: SecretString,
     stoken: Option<SecretString>,
     switch_epoch: u64,
+}
+
+/// 大文件夹分块删除单轮扫描的目录数上限（避免超大目录一次内存膨胀）。
+const MAX_DELETE_SCAN_DIRS_PER_ROUND: usize = 500;
+
+/// 单个目录分块删除枚举时的最大翻页数（每页 1000 条）。
+const MAX_DELETE_PAGES_PER_DIR: u32 = 200;
+
+/// 分块删除每页拉取条目数。
+const DELETE_SCAN_PAGE_SIZE: u32 = 1000;
+
+/// 超大目录多轮接力分块删除的最大轮数。
+const MAX_DELETE_ROUNDS: usize = 10;
+
+/// 单轮大文件夹分块删除扫描结果。
+struct DeleteRoundPlan {
+    leaf_files: Vec<RemotePath>,
+    complete_sub_dirs: Vec<RemotePath>,
+    confirmed_empty_dirs: Vec<RemotePath>,
+    direct_files: Vec<RemotePath>,
+    complete_top_dirs: Vec<RemotePath>,
+    incomplete_top_dirs: Vec<RemotePath>,
 }
 
 /// 预览大图与并发分片拉取专用超时（秒）。
@@ -1243,16 +1279,54 @@ impl AuthService {
 
     /// 使用当前活跃账号批量删除文件或文件夹（移入回收站）。
     ///
+    /// 当删除包含大量文件的大文件夹命中百度 `errno=132` 阈值限制时，
+    /// 会自动展开目录结构，先按每批最多 100 项删除叶子文件与深层空目录，最后再删顶层空壳目录。
+    ///
     /// # Errors
-    /// 无活跃账号、含根目录或网络异常返回对应 `CoreError`。
+    /// 无活跃账号、含根目录、触发账号级安全验证或网络异常返回对应 `CoreError`。
     pub async fn delete_active_entries(&self, paths: &[RemotePath]) -> Result<(), CoreError> {
+        self.delete_active_entries_with_progress(paths, |_| {})
+            .await
+    }
+
+    /// 使用当前活跃账号批量删除文件或文件夹，并在触发大文件夹分块删除时回调实时进度。
+    ///
+    /// # Errors
+    /// 无活跃账号、含根目录、触发账号级安全验证或网络异常返回对应 `CoreError`。
+    pub async fn delete_active_entries_with_progress<F>(
+        &self,
+        paths: &[RemotePath],
+        mut on_progress: F,
+    ) -> Result<(), CoreError>
+    where
+        F: FnMut(DeleteProgress),
+    {
         let client = self.http_client()?;
+        match self.delete_batch_once(&client, paths).await {
+            Ok(()) => Ok(()),
+            Err(CoreError::RiskControl(initial_msg)) => {
+                tracing::info!(
+                    target_count = paths.len(),
+                    "整批删除命中风控阈值（errno=132），尝试展开大文件夹分批删除"
+                );
+                self.delete_entries_chunked(&client, paths, initial_msg, &mut on_progress)
+                    .await
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn delete_batch_once(
+        &self,
+        client: &Client,
+        paths: &[RemotePath],
+    ) -> Result<(), CoreError> {
         let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
-        let first = delete_entries(&client, &self.endpoints, &creds, Some(&warm), paths).await;
+        let first = delete_entries(client, &self.endpoints, &creds, Some(&warm), paths).await;
         if matches!(first, Err(CoreError::SessionExpired(_))) {
             let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
             return delete_entries(
-                &client,
+                client,
                 &self.endpoints,
                 &fresh_creds,
                 Some(&fresh_warm),
@@ -1261,6 +1335,285 @@ impl AuthService {
             .await;
         }
         first
+    }
+
+    async fn list_dir_children_for_delete(
+        &self,
+        client: &Client,
+        dir: &RemotePath,
+    ) -> Result<Option<Vec<FileEntry>>, CoreError> {
+        let (_, mut creds, mut warm) = self.ensure_active_pan_web_session(false).await?;
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut page = 1_u32;
+
+        loop {
+            if page > MAX_DELETE_PAGES_PER_DIR {
+                break;
+            }
+            let options = ListOptions {
+                dir,
+                page,
+                page_size: DELETE_SCAN_PAGE_SIZE,
+                sort_field: SortField::Name,
+                sort_order: SortOrder::Asc,
+            };
+            let stoken = warm
+                .pan_stoken
+                .as_ref()
+                .or_else(|| creds.preferred_pan_stoken());
+            let first =
+                fetch_file_list(client, &self.endpoints, &creds.bduss, stoken, &options).await;
+            let entries = match first {
+                Ok(list) => list,
+                Err(CoreError::SessionExpired(_)) => {
+                    let (_, fresh_creds, fresh_warm) =
+                        self.ensure_active_pan_web_session(true).await?;
+                    creds = fresh_creds;
+                    warm = fresh_warm;
+                    let fresh_stoken = warm
+                        .pan_stoken
+                        .as_ref()
+                        .or_else(|| creds.preferred_pan_stoken());
+                    fetch_file_list(
+                        client,
+                        &self.endpoints,
+                        &creds.bduss,
+                        fresh_stoken,
+                        &options,
+                    )
+                    .await?
+                }
+                Err(
+                    err @ (CoreError::RateLimited(_)
+                    | CoreError::RiskControl(_)
+                    | CoreError::Network(_)),
+                ) => return Err(err),
+                Err(_) => {
+                    if page == 1 {
+                        return Ok(None);
+                    }
+                    break;
+                }
+            };
+
+            let fetched_len = entries.len();
+            let prev_len = all.len();
+            for entry in entries {
+                if seen.insert(entry.path.as_str().to_owned()) {
+                    all.push(entry);
+                }
+            }
+            if fetched_len < DELETE_SCAN_PAGE_SIZE as usize || all.len() == prev_len {
+                break;
+            }
+            page += 1;
+        }
+
+        Ok(Some(all))
+    }
+
+    async fn scan_delete_round(
+        &self,
+        client: &Client,
+        targets: &[RemotePath],
+    ) -> Result<DeleteRoundPlan, CoreError> {
+        let mut plan = DeleteRoundPlan {
+            leaf_files: Vec::new(),
+            complete_sub_dirs: Vec::new(),
+            confirmed_empty_dirs: Vec::new(),
+            direct_files: Vec::new(),
+            complete_top_dirs: Vec::new(),
+            incomplete_top_dirs: Vec::new(),
+        };
+        let mut dirs_scanned = 0_usize;
+
+        for target in targets {
+            let Some(root_children) = self.list_dir_children_for_delete(client, target).await?
+            else {
+                plan.direct_files.push(target.clone());
+                continue;
+            };
+            dirs_scanned += 1;
+
+            let mut queue = VecDeque::new();
+            let mut local_leaf_files = Vec::new();
+            let mut local_sub_dirs = Vec::new();
+            let mut local_empty_dirs = Vec::new();
+
+            if root_children.is_empty() {
+                plan.complete_top_dirs.push(target.clone());
+                continue;
+            }
+            for item in root_children {
+                if item.is_dir {
+                    local_sub_dirs.push(item.path.clone());
+                    queue.push_back(item.path);
+                } else {
+                    local_leaf_files.push(item.path);
+                }
+            }
+
+            let mut truncated = false;
+            while let Some(sub_dir) = queue.pop_front() {
+                if dirs_scanned >= MAX_DELETE_SCAN_DIRS_PER_ROUND {
+                    truncated = true;
+                    break;
+                }
+                dirs_scanned += 1;
+                let Some(children) = self.list_dir_children_for_delete(client, &sub_dir).await?
+                else {
+                    continue;
+                };
+                if children.is_empty() {
+                    local_empty_dirs.push(sub_dir);
+                    continue;
+                }
+                for item in children {
+                    if item.is_dir {
+                        local_sub_dirs.push(item.path.clone());
+                        queue.push_back(item.path);
+                    } else {
+                        local_leaf_files.push(item.path);
+                    }
+                }
+            }
+
+            plan.leaf_files.extend(local_leaf_files);
+            if truncated {
+                plan.confirmed_empty_dirs.extend(local_empty_dirs);
+                plan.incomplete_top_dirs.push(target.clone());
+            } else {
+                plan.complete_sub_dirs.extend(local_sub_dirs);
+                plan.complete_top_dirs.push(target.clone());
+            }
+        }
+
+        Ok(plan)
+    }
+
+    async fn delete_entries_chunked<F>(
+        &self,
+        client: &Client,
+        initial_targets: &[RemotePath],
+        initial_risk_msg: String,
+        on_progress: &mut F,
+    ) -> Result<(), CoreError>
+    where
+        F: FnMut(DeleteProgress),
+    {
+        let batch_delay = if self.https_only {
+            Duration::from_millis(DEFAULT_DELETE_BATCH_DELAY_MS)
+        } else {
+            Duration::ZERO
+        };
+
+        let mut remaining_targets: Vec<RemotePath> = initial_targets.to_vec();
+        let mut total_deleted = 0_usize;
+
+        for round in 0..MAX_DELETE_ROUNDS {
+            on_progress(DeleteProgress {
+                phase: DeletePhase::Scanning,
+                completed_batches: 0,
+                total_batches: 0,
+                deleted_items: total_deleted,
+                total_items: 0,
+            });
+
+            let mut plan = self.scan_delete_round(client, &remaining_targets).await?;
+            let needs_chunking = !plan.leaf_files.is_empty()
+                || plan.complete_sub_dirs.len() > DELETE_CHUNK_SIZE
+                || !plan.incomplete_top_dirs.is_empty()
+                || plan.direct_files.len() > DELETE_CHUNK_SIZE
+                || plan.complete_top_dirs.len() > DELETE_CHUNK_SIZE;
+
+            if round == 0 && !needs_chunking {
+                return Err(CoreError::RiskControl(initial_risk_msg));
+            }
+
+            sort_dirs_deepest_first(&mut plan.complete_sub_dirs);
+            sort_dirs_deepest_first(&mut plan.confirmed_empty_dirs);
+            sort_dirs_deepest_first(&mut plan.complete_top_dirs);
+
+            let mut round_batches: Vec<&[RemotePath]> = Vec::new();
+            round_batches.extend(plan.leaf_files.chunks(DELETE_CHUNK_SIZE));
+            // 子目录数超过单批上限时才自底向上分批清理空子目录；少量空子目录留给顶层空壳目录一并删除，减少写请求次数。
+            if plan.complete_sub_dirs.len() > DELETE_CHUNK_SIZE {
+                round_batches.extend(plan.complete_sub_dirs.chunks(DELETE_CHUNK_SIZE));
+            }
+            if plan.leaf_files.is_empty() && !plan.incomplete_top_dirs.is_empty() {
+                round_batches.extend(plan.confirmed_empty_dirs.chunks(DELETE_CHUNK_SIZE));
+            }
+            round_batches.extend(plan.direct_files.chunks(DELETE_CHUNK_SIZE));
+            round_batches.extend(plan.complete_top_dirs.chunks(DELETE_CHUNK_SIZE));
+
+            if round_batches.is_empty() {
+                if plan.incomplete_top_dirs.is_empty() {
+                    return Ok(());
+                }
+                return Err(CoreError::RiskControl(format!(
+                    "删除失败：目录层级过深且已分批移入回收站 {total_deleted} 项，请前往百度网盘网页版（pan.baidu.com）继续清理剩余空目录"
+                )));
+            }
+
+            let total_batches = round_batches.len();
+            let round_total_items: usize = round_batches.iter().map(|batch| batch.len()).sum();
+            let mut round_deleted = 0_usize;
+
+            tracing::info!(
+                round = round + 1,
+                total_batches,
+                round_total_items,
+                incomplete_dirs = plan.incomplete_top_dirs.len(),
+                "开始执行大文件夹分块删除"
+            );
+
+            for (idx, batch) in round_batches.iter().enumerate() {
+                match self.delete_batch_once(client, batch).await {
+                    Ok(()) => {
+                        total_deleted += batch.len();
+                        round_deleted += batch.len();
+                        on_progress(DeleteProgress {
+                            phase: DeletePhase::Deleting,
+                            completed_batches: idx + 1,
+                            total_batches,
+                            deleted_items: total_deleted,
+                            total_items: round_total_items,
+                        });
+                    }
+                    Err(CoreError::RiskControl(_)) => {
+                        let progress_hint = if total_deleted > 0 {
+                            format!("已分批移入回收站 {total_deleted} 项，但")
+                        } else {
+                            String::new()
+                        };
+                        return Err(CoreError::RiskControl(format!(
+                            "删除失败：{progress_hint}当前账号触发百度安全验证（errno=132），请先在百度网盘网页版（pan.baidu.com）或官方 App 完成验证后重试"
+                        )));
+                    }
+                    Err(other) => return Err(other),
+                }
+
+                if idx + 1 < total_batches && !batch_delay.is_zero() {
+                    tokio::time::sleep(batch_delay).await;
+                }
+            }
+
+            if plan.incomplete_top_dirs.is_empty() {
+                tracing::info!(total_deleted, "大文件夹分块删除全部完成");
+                return Ok(());
+            }
+            if round_deleted == 0 {
+                return Err(CoreError::RiskControl(format!(
+                    "删除失败：分块删除未推进（已移入回收站 {total_deleted} 项），请前往百度网盘网页版（pan.baidu.com）处理剩余文件"
+                )));
+            }
+            remaining_targets = plan.incomplete_top_dirs;
+        }
+
+        Err(CoreError::RiskControl(format!(
+            "删除失败：大文件夹超深，已完成 {MAX_DELETE_ROUNDS} 轮分批删除（累计 {total_deleted} 项），请重试以继续清理剩余目录"
+        )))
     }
 
     /// 拉取当前活跃账号「我的分享」分页列表（遇 `SessionExpired` 自动重热一次）。
@@ -1512,6 +1865,128 @@ impl AuthService {
             question,
             growth,
         })
+    }
+
+    /// 查询当前活跃账号的离线下载任务列表（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn list_active_cloud_dl_tasks(&self) -> Result<Vec<CloudDownloadTask>, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = list_cloud_dl_tasks(&client, &self.endpoints, &creds, Some(&warm)).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return list_cloud_dl_tasks(&client, &self.endpoints, &fresh_creds, Some(&fresh_warm))
+                .await;
+        }
+        first
+    }
+
+    /// 为当前活跃账号提交新的离线下载任务（遇 `SessionExpired` 自动重热一次）。
+    ///
+    /// # Errors
+    /// 链接无效、无活跃账号、空间不足或网络错误时返回对应 `CoreError`。
+    pub async fn add_active_cloud_dl_task(
+        &self,
+        source_url: &str,
+        save_path: &RemotePath,
+    ) -> Result<CloudDownloadAddOutcome, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = add_cloud_dl_task(
+            &client,
+            &self.endpoints,
+            &creds,
+            Some(&warm),
+            source_url,
+            save_path,
+        )
+        .await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return add_cloud_dl_task(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                source_url,
+                save_path,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 取消当前活跃账号下的一条进行中离线下载任务。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn cancel_active_cloud_dl_task(&self, task_id: &str) -> Result<(), CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first =
+            cancel_cloud_dl_task(&client, &self.endpoints, &creds, Some(&warm), task_id).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return cancel_cloud_dl_task(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                task_id,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 删除当前活跃账号下的一条已结束离线下载记录。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn delete_active_cloud_dl_task(&self, task_id: &str) -> Result<(), CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first =
+            delete_cloud_dl_task(&client, &self.endpoints, &creds, Some(&warm), task_id).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return delete_cloud_dl_task(
+                &client,
+                &self.endpoints,
+                &fresh_creds,
+                Some(&fresh_warm),
+                task_id,
+            )
+            .await;
+        }
+        first
+    }
+
+    /// 清空当前活跃账号全部已结束的离线下载记录。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络错误时返回对应 `CoreError`。
+    pub async fn clear_active_cloud_dl_tasks(&self) -> Result<usize, CoreError> {
+        let client = self.http_client()?;
+        let (_, creds, warm) = self.ensure_active_pan_web_session(false).await?;
+        let first = clear_cloud_dl_tasks(&client, &self.endpoints, &creds, Some(&warm)).await;
+        if matches!(first, Err(CoreError::SessionExpired(_))) {
+            let (_, fresh_creds, fresh_warm) = self.ensure_active_pan_web_session(true).await?;
+            return clear_cloud_dl_tasks(&client, &self.endpoints, &fresh_creds, Some(&fresh_warm))
+                .await;
+        }
+        first
+    }
+
+    /// 强制刷新当前活跃账号的网盘 Web 预热会话（用于用户完成网页版安全验证后重试操作）。
+    ///
+    /// # Errors
+    /// 无活跃账号、会话失效或网络异常返回对应 `CoreError`。
+    pub async fn refresh_active_web_session(&self) -> Result<(), CoreError> {
+        let _ = self.ensure_active_pan_web_session(true).await?;
+        Ok(())
     }
 
     async fn upsert_and_persist(

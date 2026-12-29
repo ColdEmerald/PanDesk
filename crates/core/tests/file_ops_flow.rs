@@ -2,11 +2,16 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use pandesk_core::AccountId;
 use pandesk_core::AuthService;
 use pandesk_core::BaiduEndpoints;
+use pandesk_core::CoreError;
+use pandesk_core::DELETE_CHUNK_SIZE;
+use pandesk_core::DeletePhase;
 use pandesk_core::FolderIndexStore;
 use pandesk_core::FolderSizeSummary;
 use pandesk_core::FsId;
@@ -110,6 +115,12 @@ fn form_field(body: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn query_field(first_line: &str, key: &str) -> Option<String> {
+    let target = first_line.split_whitespace().nth(1)?;
+    let (_, query) = target.split_once('?')?;
+    form_field(query, key)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -345,4 +356,224 @@ async fn rename_move_copy_delete_and_error_mapping() {
         .expect("invalidate idx");
     assert_eq!(stats.entry_count, 1);
     assert_eq!(idx_store.load_account(&acc)[0].path.as_str(), "/keep");
+}
+
+#[tokio::test]
+async fn large_folder_delete_errno_132_falls_back_to_chunked_bottom_up_delete() {
+    let leaf_count = DELETE_CHUNK_SIZE + 25;
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_srv = Arc::clone(&delete_calls);
+    let (base, captured) = spawn_capture_server(move |req| {
+        if req.first_line.contains("/rest/2.0/membership/user/info") {
+            let body = r#"{"errno":0,"user_info":{"uk":20003,"username":"chunk","is_svip":0},"total":1024,"used":10}"#;
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+        } else if req.first_line.contains("/disk/home") {
+            (
+                "200 OK".to_owned(),
+                "Set-Cookie: PANPSC=MOCK_PANPSC; Path=/\r\nContent-Type: text/html\r\n".to_owned(),
+                b"<html></html>".to_vec(),
+            )
+        } else if req.first_line.contains("/api/loginStatus") {
+            let body = r#"{"errno":0,"login_info":{"bdstoken":"MOCK_BDS"}}"#;
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+        } else if req.first_line.contains("/rest/2.0/xpan/file") {
+            let dir = query_field(&req.first_line, "dir").unwrap_or_default();
+            let list = match dir.as_str() {
+                "/big_dir" => serde_json::json!([
+                    { "fs_id": 10, "server_filename": "sub", "path": "/big_dir/sub", "isdir": 1, "size": 0, "server_mtime": 1 },
+                    { "fs_id": 11, "server_filename": "root.txt", "path": "/big_dir/root.txt", "isdir": 0, "size": 10, "server_mtime": 1 }
+                ]),
+                "/big_dir/sub" => serde_json::json!([
+                    { "fs_id": 12, "server_filename": "deep", "path": "/big_dir/sub/deep", "isdir": 1, "size": 0, "server_mtime": 1 }
+                ]),
+                "/big_dir/sub/deep" => {
+                    let entries: Vec<Value> = (0..leaf_count)
+                        .map(|i| {
+                            serde_json::json!({
+                                "fs_id": 1000 + i as u64,
+                                "server_filename": format!("f{i:03}.bin"),
+                                "path": format!("/big_dir/sub/deep/f{i:03}.bin"),
+                                "isdir": 0,
+                                "size": 128,
+                                "server_mtime": 1
+                            })
+                        })
+                        .collect();
+                    Value::Array(entries)
+                }
+                _ => Value::Null,
+            };
+            if list.is_null() {
+                let body = r#"{"errno":-9}"#;
+                ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+            } else {
+                let body = serde_json::json!({ "errno": 0, "list": list }).to_string();
+                ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.into_bytes())
+            }
+        } else if req.first_line.contains("opera=delete") {
+            let call_idx = delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let filelist_raw = form_field(&req.body, "filelist").unwrap_or_default();
+            let parsed: Vec<String> = serde_json::from_str(&filelist_raw).unwrap_or_default();
+            if call_idx == 0 {
+                // 首次整删大文件夹触发 errno=132。
+                assert_eq!(parsed, vec!["/big_dir"]);
+                (
+                    "200 OK".to_owned(),
+                    "Content-Type: application/json\r\n".to_owned(),
+                    br#"{"errno":132,"verify_scene":2}"#.to_vec(),
+                )
+            } else {
+                assert!(parsed.len() <= DELETE_CHUNK_SIZE);
+                (
+                    "200 OK".to_owned(),
+                    "Content-Type: application/json\r\n".to_owned(),
+                    br#"{"errno":0,"info":[]}"#.to_vec(),
+                )
+            }
+        } else {
+            ("404 Not Found".to_owned(), String::new(), Vec::new())
+        }
+    })
+    .await;
+
+    let service = setup_logged_in_service(&base).await;
+    let big_dir = RemotePath::try_new("/big_dir").expect("big dir");
+    let mut phases = Vec::new();
+    let mut last_deleted = 0_usize;
+    service
+        .delete_active_entries_with_progress(std::slice::from_ref(&big_dir), |progress| {
+            phases.push(progress.phase);
+            last_deleted = progress.deleted_items;
+        })
+        .await
+        .expect("chunked delete should succeed");
+
+    // 叶子文件 126 个（2 批）+ 顶层空壳目录 1 个（子目录仅 2 个 ≤ 100，随顶层一并删除）= 127 项，3 批分块 + 1 次初始尝试 = 4 次调用。
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(last_deleted, leaf_count + 1 + 1);
+    assert_eq!(phases.first(), Some(&DeletePhase::Scanning));
+    assert_eq!(phases.last(), Some(&DeletePhase::Deleting));
+
+    let reqs = captured.lock().expect("lock captured");
+    let delete_batches: Vec<Vec<String>> = reqs
+        .iter()
+        .filter(|r| r.first_line.contains("opera=delete"))
+        .map(|r| {
+            let raw = form_field(&r.body, "filelist").expect("filelist");
+            serde_json::from_str(&raw).expect("parse filelist")
+        })
+        .collect();
+    assert_eq!(delete_batches.len(), 4);
+    // 第 1、2 批全为叶子文件（共 126 个：100 + 26）。
+    assert_eq!(delete_batches[1].len(), DELETE_CHUNK_SIZE);
+    assert_eq!(delete_batches[2].len(), 26);
+    // 最后 1 批才删已清空的顶层目录 /big_dir。
+    assert_eq!(delete_batches[3], vec!["/big_dir"]);
+}
+
+#[tokio::test]
+async fn single_file_errno_132_returns_risk_control_without_chunk_retry() {
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_srv = Arc::clone(&delete_calls);
+    let (base, _captured) = spawn_capture_server(move |req| {
+        if req.first_line.contains("/rest/2.0/membership/user/info") {
+            let body = r#"{"errno":0,"user_info":{"uk":20004,"username":"single","is_svip":0},"total":1024,"used":10}"#;
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+        } else if req.first_line.contains("/disk/home") {
+            (
+                "200 OK".to_owned(),
+                "Set-Cookie: PANPSC=MOCK_PANPSC; Path=/\r\nContent-Type: text/html\r\n".to_owned(),
+                b"<html></html>".to_vec(),
+            )
+        } else if req.first_line.contains("/api/loginStatus") {
+            let body = r#"{"errno":0,"login_info":{"bdstoken":"MOCK_BDS"}}"#;
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+        } else if req.first_line.contains("/rest/2.0/xpan/file") {
+            // 普通文件不是目录，list 返回 -9。
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), br#"{"errno":-9}"#.to_vec())
+        } else if req.first_line.contains("opera=delete") {
+            delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+            (
+                "200 OK".to_owned(),
+                "Content-Type: application/json\r\n".to_owned(),
+                br#"{"errno":132}"#.to_vec(),
+            )
+        } else {
+            ("404 Not Found".to_owned(), String::new(), Vec::new())
+        }
+    })
+    .await;
+
+    let service = setup_logged_in_service(&base).await;
+    let single = RemotePath::try_new("/test.iso").expect("single file");
+    let err = service
+        .delete_active_entries(std::slice::from_ref(&single))
+        .await
+        .expect_err("single file 132 must report risk control");
+    assert!(matches!(err, CoreError::RiskControl(_)));
+    assert!(err.to_string().contains("errno=132"));
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn chunked_delete_stops_immediately_when_account_still_returns_132() {
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_srv = Arc::clone(&delete_calls);
+    let (base, _captured) = spawn_capture_server(move |req| {
+        if req.first_line.contains("/rest/2.0/membership/user/info") {
+            let body = r#"{"errno":0,"user_info":{"uk":20005,"username":"stop","is_svip":0},"total":1024,"used":10}"#;
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+        } else if req.first_line.contains("/disk/home") {
+            (
+                "200 OK".to_owned(),
+                "Set-Cookie: PANPSC=MOCK_PANPSC; Path=/\r\nContent-Type: text/html\r\n".to_owned(),
+                b"<html></html>".to_vec(),
+            )
+        } else if req.first_line.contains("/api/loginStatus") {
+            let body = r#"{"errno":0,"login_info":{"bdstoken":"MOCK_BDS"}}"#;
+            ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.as_bytes().to_vec())
+        } else if req.first_line.contains("/rest/2.0/xpan/file") {
+            let dir = query_field(&req.first_line, "dir").unwrap_or_default();
+            if dir == "/huge" {
+                let entries: Vec<Value> = (0..(DELETE_CHUNK_SIZE + 5))
+                    .map(|i| {
+                        serde_json::json!({
+                            "fs_id": 2000 + i as u64,
+                            "server_filename": format!("a{i:03}.txt"),
+                            "path": format!("/huge/a{i:03}.txt"),
+                            "isdir": 0,
+                            "size": 10,
+                            "server_mtime": 1
+                        })
+                    })
+                    .collect();
+                let body = serde_json::json!({ "errno": 0, "list": entries }).to_string();
+                ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), body.into_bytes())
+            } else {
+                ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), br#"{"errno":-9}"#.to_vec())
+            }
+        } else if req.first_line.contains("opera=delete") {
+            let idx = delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if idx == 1 {
+                // 第 1 个分块批次成功（100 个文件），第 2 批再次命中 132 立刻停止。
+                ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), br#"{"errno":0,"info":[]}"#.to_vec())
+            } else {
+                ("200 OK".to_owned(), "Content-Type: application/json\r\n".to_owned(), br#"{"errno":132}"#.to_vec())
+            }
+        } else {
+            ("404 Not Found".to_owned(), String::new(), Vec::new())
+        }
+    })
+    .await;
+
+    let service = setup_logged_in_service(&base).await;
+    let huge = RemotePath::try_new("/huge").expect("huge dir");
+    let err = service
+        .delete_active_entries(std::slice::from_ref(&huge))
+        .await
+        .expect_err("mid-chunk 132 must stop immediately");
+    assert!(matches!(err, CoreError::RiskControl(_)));
+    assert!(err.to_string().contains("100 项"));
+    assert!(err.to_string().contains("errno=132"));
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
 }

@@ -44,6 +44,16 @@ fn main() {
         return;
     }
 
+    // Windows 默认主线程栈仅 1 MiB，GPUI 大型 UI 树在 Debug (opt-level=0) 下容易触顶溢出；
+    // 将主线程栈提升至 8 MiB（与 Zed / Rust GUI 桌面应用惯例一致）。
+    match env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() {
+        Some("msvc") => emit_cargo_line("cargo:rustc-link-arg-bin=pandesk-desktop=/STACK:8388608"),
+        Some("gnu") => {
+            emit_cargo_line("cargo:rustc-link-arg-bin=pandesk-desktop=-Wl,--stack,8388608");
+        }
+        _ => {}
+    }
+
     let rc_file = Path::new("assets/icons/pandesk.rc");
     let ico_file = Path::new("assets/icons/pandesk.ico");
     if !rc_file.is_file() || !ico_file.is_file() {

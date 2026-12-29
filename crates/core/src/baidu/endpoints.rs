@@ -84,6 +84,8 @@ pub struct BaiduEndpoints {
     pub share_list: String,
     /// 分享转存接口。
     pub share_transfer: String,
+    /// 离线下载服务接口（`rest/2.0/services/cloud_dl`）。
+    pub cloud_dl: String,
     /// 会员等级与每日签到接口。
     pub membership_level: String,
     /// 会员成长值查询接口。
@@ -121,6 +123,7 @@ impl Default for BaiduEndpoints {
             share_verify: "https://pan.baidu.com/share/verify".to_owned(),
             share_list: "https://pan.baidu.com/share/list".to_owned(),
             share_transfer: "https://pan.baidu.com/share/transfer".to_owned(),
+            cloud_dl: "https://pan.baidu.com/rest/2.0/services/cloud_dl".to_owned(),
             membership_level: "https://pan.baidu.com/rest/2.0/membership/level".to_owned(),
             membership_growth: "https://pan.baidu.com/rest/2.0/membership/user".to_owned(),
             daily_question: "https://pan.baidu.com/act/v2/membergrowv2/getdailyquestion".to_owned(),
@@ -159,6 +162,7 @@ impl BaiduEndpoints {
             share_verify: format!("{base}/share/verify"),
             share_list: format!("{base}/share/list"),
             share_transfer: format!("{base}/share/transfer"),
+            cloud_dl: format!("{base}/rest/2.0/services/cloud_dl"),
             membership_level: format!("{base}/rest/2.0/membership/level"),
             membership_growth: format!("{base}/rest/2.0/membership/user"),
             daily_question: format!("{base}/act/v2/membergrowv2/getdailyquestion"),

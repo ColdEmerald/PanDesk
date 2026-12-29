@@ -17,10 +17,13 @@ use gpui_kit::RenderImage;
 use pandesk_core::AccountId;
 use pandesk_core::AuthService;
 use pandesk_core::AuthSnapshot;
+use pandesk_core::CloudDownloadAddOutcome;
+use pandesk_core::CloudDownloadTask;
 use pandesk_core::CoreError;
 use pandesk_core::CreatedShare;
 use pandesk_core::DailyQuestionOutcome;
 use pandesk_core::DailyTasksSummary;
+use pandesk_core::DeletePhase;
 use pandesk_core::DirectoryListing;
 use pandesk_core::DownloadConfig;
 use pandesk_core::DownloadManager;
@@ -293,6 +296,37 @@ pub enum BackendCmd {
     },
     /// 单独执行每日答题成长任务。
     RunDailyQuestion,
+    /// 拉取当前活跃账号的离线下载任务列表。
+    ListCloudDlTasks {
+        /// 是否静默轮询（静默失败不弹出干扰提示）。
+        silent: bool,
+    },
+    /// 提交新的离线下载任务（支持 HTTP/HTTPS/FTP/ed2k/磁力链）。
+    AddCloudDlTask {
+        /// 原始来源链接。
+        source_url: String,
+        /// 网盘目标保存目录。
+        save_path: RemotePath,
+    },
+    /// 取消进行中的离线下载任务。
+    CancelCloudDlTask {
+        /// 服务端任务 ID。
+        task_id: String,
+    },
+    /// 删除已结束或已取消的离线下载记录。
+    DeleteCloudDlTask {
+        /// 服务端任务 ID。
+        task_id: String,
+    },
+    /// 清空全部已结束的离线下载记录。
+    ClearCloudDlTasks,
+    /// 强制刷新当前活跃账号 Web 预热会话并可选择重试上次受风控中断的删除。
+    RefreshWebSessionForVerify {
+        /// 所属账号 ID。
+        account_id: AccountId,
+        /// 可选的待续删路径列表（为空时仅刷新会话）。
+        retry_delete_paths: Vec<RemotePath>,
+    },
 }
 
 /// 已在后台线程池预解码完成的 UI 就绪预览数据（零 UI 线程解码阻塞）。
@@ -489,6 +523,11 @@ pub enum BackendEvent {
         /// 最新本地索引统计。
         index_stats: Option<FolderIndexStats>,
     },
+    /// 文件管理长耗时写操作进行中进度提示（例如大文件夹分批删除）。
+    FileOpProgress {
+        /// 当前进度提示文案。
+        message: String,
+    },
     /// 文件管理写操作完成并已同步失效受影响本地索引。
     FileOpCompleted {
         /// 所属账号 ID。
@@ -506,6 +545,8 @@ pub enum BackendEvent {
     FileOpFailed {
         /// 脱敏错误消息。
         message: String,
+        /// 是否触发了百度安全验证风控（`errno=132/133`）。
+        requires_risk_verify: bool,
     },
     /// 文件预览加载成功。
     PreviewLoaded {
@@ -633,6 +674,28 @@ pub enum BackendEvent {
     DailyQuestionFailed {
         /// 脱敏错误消息。
         message: String,
+    },
+    /// 离线下载任务列表加载完成。
+    CloudDlTasksLoaded {
+        /// 离线下载任务列表（按创建时间倒序）。
+        tasks: Vec<CloudDownloadTask>,
+    },
+    /// 离线下载任务提交成功。
+    CloudDlTaskAdded {
+        /// 提交结果。
+        outcome: CloudDownloadAddOutcome,
+    },
+    /// 离线下载取消/删除/清空操作完成。
+    CloudDlActionDone {
+        /// 面向用户的反馈提示。
+        message: String,
+    },
+    /// 离线下载操作失败。
+    CloudDlFailed {
+        /// 脱敏错误消息。
+        message: String,
+        /// 是否来自后台静默轮询。
+        silent: bool,
     },
     /// 常规后台错误提示（不含敏感信息）。
     Error(String),
@@ -1701,6 +1764,10 @@ impl BackendRuntime {
                                             let _ = tx
                                                 .send(BackendEvent::FileOpFailed {
                                                     message: err.to_string(),
+                                                    requires_risk_verify: matches!(
+                                                        err,
+                                                        CoreError::RiskControl(_)
+                                                    ),
                                                 })
                                                 .await;
                                         }
@@ -1746,6 +1813,10 @@ impl BackendRuntime {
                                             let _ = tx
                                                 .send(BackendEvent::FileOpFailed {
                                                     message: err.to_string(),
+                                                    requires_risk_verify: matches!(
+                                                        err,
+                                                        CoreError::RiskControl(_)
+                                                    ),
                                                 })
                                                 .await;
                                         }
@@ -1791,6 +1862,10 @@ impl BackendRuntime {
                                             let _ = tx
                                                 .send(BackendEvent::FileOpFailed {
                                                     message: err.to_string(),
+                                                    requires_risk_verify: matches!(
+                                                        err,
+                                                        CoreError::RiskControl(_)
+                                                    ),
                                                 })
                                                 .await;
                                         }
@@ -1835,6 +1910,10 @@ impl BackendRuntime {
                                             let _ = tx
                                                 .send(BackendEvent::FileOpFailed {
                                                     message: err.to_string(),
+                                                    requires_risk_verify: matches!(
+                                                        err,
+                                                        CoreError::RiskControl(_)
+                                                    ),
                                                 })
                                                 .await;
                                         }
@@ -1846,7 +1925,30 @@ impl BackendRuntime {
                                 let idx = Arc::clone(&folder_index);
                                 let tx = event_tx.clone();
                                 tokio::spawn(async move {
-                                    match svc.delete_active_entries(&paths).await {
+                                    let progress_tx = tx.clone();
+                                    let mut used_chunked = false;
+                                    let mut deleted_chunked_items = 0_usize;
+                                    let result = svc
+                                        .delete_active_entries_with_progress(&paths, |progress| {
+                                            used_chunked = true;
+                                            deleted_chunked_items = progress.deleted_items;
+                                            let message = match progress.phase {
+                                                DeletePhase::Scanning => {
+                                                    "大文件夹触发风控阈值，正在扫描目录准备分批删除..."
+                                                        .to_owned()
+                                                }
+                                                DeletePhase::Deleting => format!(
+                                                    "大文件夹分批删除中：第 {}/{} 批（已移入回收站 {} 项）",
+                                                    progress.completed_batches,
+                                                    progress.total_batches,
+                                                    progress.deleted_items
+                                                ),
+                                            };
+                                            let _ = progress_tx
+                                                .try_send(BackendEvent::FileOpProgress { message });
+                                        })
+                                        .await;
+                                    match result {
                                         Ok(()) => {
                                             let count = paths.len();
                                             let affected = paths.clone();
@@ -1858,12 +1960,17 @@ impl BackendRuntime {
                                             .await
                                             .ok()
                                             .flatten();
+                                            let message = if used_chunked && deleted_chunked_items > count {
+                                                format!(
+                                                    "已分批将 {count} 项（共 {deleted_chunked_items} 个文件/子目录）移入回收站"
+                                                )
+                                            } else {
+                                                format!("已将 {count} 项移入回收站")
+                                            };
                                             let _ = tx
                                                 .send(BackendEvent::FileOpCompleted {
                                                     account_id,
-                                                    message: format!(
-                                                        "已将 {count} 项移入回收站"
-                                                    ),
+                                                    message,
                                                     patch: FileOpPatch::Deleted { paths },
                                                     index_stats,
                                                     should_refresh_quota: true,
@@ -1871,9 +1978,24 @@ impl BackendRuntime {
                                                 .await;
                                         }
                                         Err(err) => {
+                                            if deleted_chunked_items > 0 {
+                                                let affected = paths.clone();
+                                                let acc_for_idx = account_id.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    let _ = idx.invalidate_affected_paths(
+                                                        &acc_for_idx,
+                                                        &affected,
+                                                    );
+                                                })
+                                                .await;
+                                            }
                                             let _ = tx
                                                 .send(BackendEvent::FileOpFailed {
                                                     message: err.to_string(),
+                                                    requires_risk_verify: matches!(
+                                                        err,
+                                                        CoreError::RiskControl(_)
+                                                    ),
                                                 })
                                                 .await;
                                         }
@@ -2149,6 +2271,239 @@ impl BackendRuntime {
                                             let _ = tx
                                                 .send(BackendEvent::DailyQuestionFailed {
                                                     message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ListCloudDlTasks { silent } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.list_active_cloud_dl_tasks().await {
+                                        Ok(tasks) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlTasksLoaded { tasks })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlFailed {
+                                                    message: err.to_string(),
+                                                    silent,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::AddCloudDlTask {
+                                source_url,
+                                save_path,
+                            } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc
+                                        .add_active_cloud_dl_task(&source_url, &save_path)
+                                        .await
+                                    {
+                                        Ok(outcome) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlTaskAdded { outcome })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlFailed {
+                                                    message: err.to_string(),
+                                                    silent: false,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::CancelCloudDlTask { task_id } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.cancel_active_cloud_dl_task(&task_id).await {
+                                        Ok(()) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlActionDone {
+                                                    message: "已取消离线下载任务".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlFailed {
+                                                    message: err.to_string(),
+                                                    silent: false,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::DeleteCloudDlTask { task_id } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.delete_active_cloud_dl_task(&task_id).await {
+                                        Ok(()) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlActionDone {
+                                                    message: "已删除离线下载记录".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlFailed {
+                                                    message: err.to_string(),
+                                                    silent: false,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ClearCloudDlTasks => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match svc.clear_active_cloud_dl_tasks().await {
+                                        Ok(total) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlActionDone {
+                                                    message: format!("已清空 {total} 条已结束离线记录"),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::CloudDlFailed {
+                                                    message: err.to_string(),
+                                                    silent: false,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::RefreshWebSessionForVerify {
+                                account_id,
+                                retry_delete_paths,
+                            } => {
+                                let svc = Arc::clone(&service);
+                                let idx = Arc::clone(&folder_index);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = svc.refresh_active_web_session().await {
+                                        let _ = tx
+                                            .send(BackendEvent::FileOpFailed {
+                                                message: format!("刷新会话失败：{err}"),
+                                                requires_risk_verify: matches!(
+                                                    err,
+                                                    CoreError::RiskControl(_)
+                                                ),
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    if retry_delete_paths.is_empty() {
+                                        let _ = tx
+                                            .send(BackendEvent::FileOpProgress {
+                                                message: "已刷新网盘会话，请重试操作".to_owned(),
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                    let progress_tx = tx.clone();
+                                    let mut used_chunked = false;
+                                    let mut deleted_chunked_items = 0_usize;
+                                    let result = svc
+                                        .delete_active_entries_with_progress(
+                                            &retry_delete_paths,
+                                            |progress| {
+                                                used_chunked = true;
+                                                deleted_chunked_items = progress.deleted_items;
+                                                let message = match progress.phase {
+                                                    DeletePhase::Scanning => {
+                                                        "大文件夹触发风控阈值，正在扫描目录准备分批删除..."
+                                                            .to_owned()
+                                                    }
+                                                    DeletePhase::Deleting => format!(
+                                                        "大文件夹分批删除中：第 {}/{} 批（已移入回收站 {} 项）",
+                                                        progress.completed_batches,
+                                                        progress.total_batches,
+                                                        progress.deleted_items
+                                                    ),
+                                                };
+                                                let _ = progress_tx.try_send(
+                                                    BackendEvent::FileOpProgress { message },
+                                                );
+                                            },
+                                        )
+                                        .await;
+                                    match result {
+                                        Ok(()) => {
+                                            let count = retry_delete_paths.len();
+                                            let affected = retry_delete_paths.clone();
+                                            let acc_for_idx = account_id.clone();
+                                            let index_stats =
+                                                tokio::task::spawn_blocking(move || {
+                                                    idx.invalidate_affected_paths(
+                                                        &acc_for_idx,
+                                                        &affected,
+                                                    )
+                                                    .ok()
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                            let message =
+                                                if used_chunked && deleted_chunked_items > count {
+                                                    format!(
+                                                        "已分批将 {count} 项（共 {deleted_chunked_items} 个文件/子目录）移入回收站"
+                                                    )
+                                                } else {
+                                                    format!("已将 {count} 项移入回收站")
+                                                };
+                                            let _ = tx
+                                                .send(BackendEvent::FileOpCompleted {
+                                                    account_id,
+                                                    message,
+                                                    patch: FileOpPatch::Deleted {
+                                                        paths: retry_delete_paths,
+                                                    },
+                                                    index_stats,
+                                                    should_refresh_quota: true,
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            if deleted_chunked_items > 0 {
+                                                let affected = retry_delete_paths.clone();
+                                                let acc_for_idx = account_id.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    let _ = idx.invalidate_affected_paths(
+                                                        &acc_for_idx,
+                                                        &affected,
+                                                    );
+                                                })
+                                                .await;
+                                            }
+                                            let _ = tx
+                                                .send(BackendEvent::FileOpFailed {
+                                                    message: err.to_string(),
+                                                    requires_risk_verify: matches!(
+                                                        err,
+                                                        CoreError::RiskControl(_)
+                                                    ),
                                                 })
                                                 .await;
                                         }

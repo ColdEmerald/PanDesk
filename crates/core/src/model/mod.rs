@@ -23,6 +23,7 @@ pub use checkin::CheckinOutcome;
 pub use checkin::DailyQuestionOutcome;
 pub use checkin::DailyTasksSummary;
 pub use checkin::GrowthInfo;
+pub use cloud_dl::CloudDownloadAddOutcome;
 pub use cloud_dl::CloudDownloadStatus;
 pub use cloud_dl::CloudDownloadTask;
 pub use file::FileCategory;

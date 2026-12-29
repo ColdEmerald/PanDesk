@@ -9,6 +9,7 @@ use std::time::UNIX_EPOCH;
 use reqwest::Client;
 use serde_json::Value;
 use serde_json::json;
+use tracing::warn;
 
 use crate::auth::SessionCredentials;
 use crate::baidu::client::build_sensitive_cookie_header;
@@ -30,6 +31,47 @@ const PAN_REFERER: &str = "https://pan.baidu.com/disk/main";
 
 /// 百度网盘文件/文件夹名称最大字符数。
 const MAX_ENTRY_NAME_CHARS: usize = 255;
+
+/// 大文件夹分块删除时单批最多提交的路径数（避免触发单次删除文件数风控阈值）。
+pub const DELETE_CHUNK_SIZE: usize = 100;
+
+/// 分块删除批次间默认节流间隔（毫秒）。
+pub const DEFAULT_DELETE_BATCH_DELAY_MS: u64 = 350;
+
+/// 大文件夹分块删除的当前阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletePhase {
+    /// 正在递归枚举大文件夹中的子文件与子目录。
+    Scanning,
+    /// 正在分批移入回收站。
+    Deleting,
+}
+
+/// 大文件夹分块删除的实时进度快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteProgress {
+    /// 当前阶段。
+    pub phase: DeletePhase,
+    /// 本轮已完成批次数。
+    pub completed_batches: usize,
+    /// 本轮预计总批次数。
+    pub total_batches: usize,
+    /// 累计已移入回收站的条目数（含叶子文件与空壳目录）。
+    pub deleted_items: usize,
+    /// 本轮计划删除的总条目数。
+    pub total_items: usize,
+}
+
+/// 按路径层级由深到浅排序目录（同层级按字典序），确保删除空壳子目录时始终自底向上。
+pub fn sort_dirs_deepest_first(dirs: &mut [RemotePath]) {
+    dirs.sort_by(|a, b| {
+        let depth_a = a.as_str().bytes().filter(|&ch| ch == b'/').count();
+        let depth_b = b.as_str().bytes().filter(|&ch| ch == b'/').count();
+        depth_b
+            .cmp(&depth_a)
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
+}
 
 /// 跨目录转移操作类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +144,9 @@ fn map_file_op_errno(errno: i64, context: &str) -> CoreError {
         -6 | 110 | 111 => {
             CoreError::SessionExpired(format!("{context}：登录状态已过期（errno={errno}）"))
         }
-        132 | 133 => {
-            CoreError::RiskControl(format!("{context}：需要完成安全验证（errno={errno}）"))
-        }
+        132 | 133 => CoreError::RiskControl(format!(
+            "{context}：百度网盘要求完成安全验证（errno={errno}），请先在百度网盘网页版（pan.baidu.com）或官方 App 完成验证后重试"
+        )),
         -62 | 9019 | 31066 => {
             CoreError::RateLimited(format!("{context}：请求过于频繁（errno={errno}）"))
         }
@@ -119,11 +161,21 @@ fn map_file_op_errno(errno: i64, context: &str) -> CoreError {
 
 fn check_filemanager_response(json: &Value, context: &str) -> Result<(), CoreError> {
     let top_errno = json["errno"].as_i64().unwrap_or(0);
+    let verify_scene = json.get("verify_scene").and_then(Value::as_i64);
+    let has_authwidget = json.get("authwidget").is_some();
     if top_errno == 0 || top_errno == 12 {
         if let Some(info_list) = json.get("info").and_then(Value::as_array) {
             for item in info_list {
                 let item_errno = item["errno"].as_i64().unwrap_or(0);
                 if item_errno != 0 {
+                    warn!(
+                        context,
+                        top_errno,
+                        item_errno,
+                        verify_scene,
+                        has_authwidget,
+                        "文件管理接口子项返回非零错误码"
+                    );
                     return Err(map_file_op_errno(item_errno, context));
                 }
             }
@@ -132,6 +184,10 @@ fn check_filemanager_response(json: &Value, context: &str) -> Result<(), CoreErr
             return Ok(());
         }
     }
+    warn!(
+        context,
+        top_errno, verify_scene, has_authwidget, "文件管理接口返回非零错误码"
+    );
     Err(map_file_op_errno(top_errno, context))
 }
 
@@ -517,5 +573,33 @@ mod tests {
         assert!(matches!(err, CoreError::InvalidInput(_)));
         assert!(err.to_string().contains("已存在同名"));
         assert!(err.to_string().contains("errno=-8"));
+
+        let risk = json!({
+            "errno": 132,
+            "verify_scene": 2,
+            "authwidget": { "safesign": "secret_should_not_appear" }
+        });
+        let risk_err =
+            check_filemanager_response(&risk, "删除失败").expect_err("expected risk control error");
+        assert!(matches!(risk_err, CoreError::RiskControl(_)));
+        assert!(risk_err.to_string().contains("errno=132"));
+        assert!(risk_err.to_string().contains("pan.baidu.com"));
+        assert!(!risk_err.to_string().contains("secret_should_not_appear"));
+    }
+
+    #[test]
+    fn sort_dirs_deepest_first_orders_nested_paths_bottom_up() {
+        let mut dirs = vec![
+            RemotePath::try_new("/root/a").expect("path"),
+            RemotePath::try_new("/root/a/b/c").expect("path"),
+            RemotePath::try_new("/root/a/b").expect("path"),
+            RemotePath::try_new("/root/b").expect("path"),
+        ];
+        sort_dirs_deepest_first(&mut dirs);
+        let ordered: Vec<&str> = dirs.iter().map(RemotePath::as_str).collect();
+        assert_eq!(
+            ordered,
+            vec!["/root/a/b/c", "/root/a/b", "/root/a", "/root/b"]
+        );
     }
 }
