@@ -35,7 +35,12 @@ use crate::baidu::commit_upload_file;
 use crate::baidu::precreate_upload;
 use crate::baidu::try_rapid_upload;
 use crate::baidu::upload_chunk_superfile2;
+use crate::config::EncryptionConfig;
 use crate::config::UploadConfig;
+use crate::crypto::ENCRYPTED_FILE_EXT;
+use crate::crypto::EncryptionVault;
+use crate::crypto::encrypt_file;
+use crate::crypto::generate_obfuscated_filename;
 use crate::error::CoreError;
 use crate::model::AccountId;
 use crate::model::RemotePath;
@@ -96,6 +101,18 @@ struct RuntimeUploadRecord {
 struct UploadManagerState {
     records: Vec<RuntimeUploadRecord>,
     config: UploadConfig,
+    encryption: EncryptionConfig,
+    vault: Option<Arc<EncryptionVault>>,
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// 单遍流式读取算出的上传哈希与文件时间信息。
@@ -338,7 +355,12 @@ impl UploadManager {
         Arc::new(Self {
             auth_service,
             store,
-            state: Mutex::new(UploadManagerState { records, config }),
+            state: Mutex::new(UploadManagerState {
+                records,
+                config,
+                encryption: EncryptionConfig::default(),
+                vault: None,
+            }),
             notify_tx,
             completed_tx,
             chunk_size: chunk_size.max(1),
@@ -396,47 +418,109 @@ impl UploadManager {
         self.schedule_next();
     }
 
+    /// 绑定端侧加密主密码库与默认加密配置。
+    pub fn attach_encryption(&self, vault: Arc<EncryptionVault>, config: EncryptionConfig) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.vault = Some(vault);
+        guard.encryption = config;
+    }
+
+    /// 更新端侧加密配置（开关、算法、文件名混淆）。
+    pub fn update_encryption_config(&self, config: EncryptionConfig) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.encryption = config;
+    }
+
+    fn encryption_runtime(&self) -> (EncryptionConfig, Option<Arc<EncryptionVault>>) {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.encryption.clone(), guard.vault.clone())
+    }
+
+    fn update_task_total_bytes(&self, id: TaskId, total_bytes: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rec) = guard.records.iter_mut().find(|r| r.persisted.task.id == id) {
+            rec.persisted.task.total_bytes = total_bytes;
+        }
+    }
+
     /// 主动触发一次调度检查（适合应用启动进入 Tokio 运行时后调用）。
     pub fn kick_scheduler(self: &Arc<Self>) {
         self.schedule_next();
     }
 
-    /// 将单个本地文件加入上传队列。
+    /// 将单个本地文件加入上传队列（沿用全局默认加密配置）。
     ///
     /// # Errors
-    /// 本地文件不存在、无权读取或远程路径非法时返回对应 `CoreError`。
+    /// 本地文件不存在、无权读取、启用加密但主密码未解锁或远程路径非法时返回对应 `CoreError`。
     pub fn enqueue_file(
         self: &Arc<Self>,
         account_id: AccountId,
         local_path: &Path,
         remote_parent: &RemotePath,
     ) -> Result<TaskId, CoreError> {
+        self.enqueue_file_with_encryption(account_id, local_path, remote_parent, None)
+    }
+
+    /// 将单个本地文件加入上传队列，可显式指定是否启用端侧加密。
+    ///
+    /// # Errors
+    /// 本地文件不存在、无权读取、启用加密但主密码未解锁或远程路径非法时返回对应 `CoreError`。
+    pub fn enqueue_file_with_encryption(
+        self: &Arc<Self>,
+        account_id: AccountId,
+        local_path: &Path,
+        remote_parent: &RemotePath,
+        force_encrypt: Option<bool>,
+    ) -> Result<TaskId, CoreError> {
         let meta = fs::metadata(local_path)
             .map_err(|err| CoreError::Storage(format!("读取本地文件信息失败：{err}")))?;
         if !meta.is_file() {
             return Err(CoreError::InvalidInput("仅支持上传普通本地文件".to_owned()));
         }
-        let file_name = local_path
+        let orig_file_name = local_path
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| CoreError::InvalidInput("无法解析本地文件名".to_owned()))?
             .to_owned();
-        let remote_path = join_remote_child(remote_parent, &file_name)?;
+
+        let (enc_cfg, vault_opt) = self.encryption_runtime();
+        let should_encrypt = force_encrypt.unwrap_or(enc_cfg.enabled);
+        let upload_file_name = if should_encrypt {
+            let unlocked = vault_opt
+                .as_ref()
+                .and_then(|v| v.active_passphrase())
+                .is_some();
+            if !unlocked {
+                return Err(CoreError::Auth(
+                    "已开启端侧加密上传，请先在「系统设置 → 安全与备份」中设置或解锁主密码"
+                        .to_owned(),
+                ));
+            }
+            if enc_cfg.encrypt_filename {
+                generate_obfuscated_filename()?
+            } else {
+                format!("{orig_file_name}{ENCRYPTED_FILE_EXT}")
+            }
+        } else {
+            orig_file_name
+        };
+
+        let remote_path = join_remote_child(remote_parent, &upload_file_name)?;
         let total_bytes = meta.len();
         let task_id = TaskId::new();
         let persisted = PersistedUploadRecord {
             task: TransferTask {
                 id: task_id,
                 direction: TransferDirection::Upload,
-                file_name,
+                file_name: upload_file_name,
                 remote_path,
                 local_path: local_path.to_string_lossy().into_owned(),
                 total_bytes,
                 transferred_bytes: 0,
                 speed_bps: 0,
                 status: TransferStatus::Pending,
-                encrypted: false,
+                encrypted: should_encrypt,
                 error_message: None,
             },
             account_id,
@@ -827,11 +911,13 @@ async fn run_upload_task(
     enable_rapid_upload: bool,
 ) {
     let task_id = record.task.id;
-    let local_path = PathBuf::from(&record.task.local_path);
+    let orig_local_path = PathBuf::from(&record.task.local_path);
     let remote_path = record.task.remote_path.clone();
     let remote_parent = remote_path.parent().unwrap_or_else(RemotePath::root);
     let file_name = record.task.file_name.clone();
     let chunk_size = record.chunk_size.max(1);
+    let is_encrypted = record.task.encrypted;
+    let enable_rapid_upload = enable_rapid_upload && !is_encrypted;
 
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let cancel_bridge = Arc::clone(&cancelled_flag);
@@ -844,6 +930,72 @@ async fn run_upload_task(
             }
         }
     });
+
+    // 0. 若该任务启用端侧加密，先流式加密到本地临时 .pdesk 文件（退出时 RAII 自动清理）。
+    let mut _temp_cipher_guard = TempFileGuard(None);
+    let local_path = if is_encrypted {
+        let (enc_cfg, vault_opt) = manager.encryption_runtime();
+        let Some(passphrase) = vault_opt.and_then(|v| v.active_passphrase()) else {
+            cancel_watcher.abort();
+            manager.finish_task(
+                task_id,
+                TransferStatus::Failed,
+                Some("端侧加密主密码已锁定，请先在「系统设置 → 安全与备份」解锁后重试".to_owned()),
+                None,
+            );
+            manager.schedule_next();
+            return;
+        };
+        let orig_name = orig_local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let tmp_cipher_path = std::env::temp_dir().join(format!(
+            "pandesk-enc-{}-{}.pdesk",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let src_for_enc = orig_local_path.clone();
+        let dst_for_enc = tmp_cipher_path.clone();
+        let algo = enc_cfg.algorithm;
+        let enc_res = tokio::task::spawn_blocking(move || {
+            encrypt_file(&src_for_enc, &dst_for_enc, &passphrase, algo, &orig_name)
+        })
+        .await;
+        match enc_res {
+            Ok(Ok(enc_meta)) => {
+                _temp_cipher_guard = TempFileGuard(Some(tmp_cipher_path.clone()));
+                manager.update_task_total_bytes(task_id, enc_meta.encrypted_size);
+                manager.emit_change();
+                tmp_cipher_path
+            }
+            Ok(Err(err)) => {
+                cancel_watcher.abort();
+                manager.finish_task(
+                    task_id,
+                    TransferStatus::Failed,
+                    Some(format!("端侧加密失败：{err}")),
+                    None,
+                );
+                manager.schedule_next();
+                return;
+            }
+            Err(_) => {
+                cancel_watcher.abort();
+                manager.finish_task(
+                    task_id,
+                    TransferStatus::Failed,
+                    Some("端侧加密线程异常中断".to_owned()),
+                    None,
+                );
+                manager.schedule_next();
+                return;
+            }
+        }
+    } else {
+        orig_local_path
+    };
 
     // 1. 单遍流式计算文件 MD5、slice-md5 与分片 MD5。
     let path_for_hash = local_path.clone();

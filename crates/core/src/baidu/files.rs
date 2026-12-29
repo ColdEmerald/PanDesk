@@ -20,6 +20,7 @@ use crate::baidu::endpoints::DEFAULT_APP_ID;
 use crate::baidu::endpoints::DEFAULT_CLIENT_TYPE;
 use crate::baidu::endpoints::DEFAULT_USER_AGENT;
 use crate::baidu::profile::map_baidu_errno;
+use crate::crypto::is_encrypted_filename;
 use crate::error::CoreError;
 use crate::model::FileCategory;
 use crate::model::FileEntry;
@@ -168,6 +169,7 @@ fn convert_raw_item(item: RawFileItem) -> Option<FileEntry> {
     } else {
         pick_thumb_url(item.thumbs.as_ref())
     };
+    let is_encrypted = !is_dir && is_encrypted_filename(&name);
     Some(FileEntry {
         fs_id: FsId::new(item.fs_id),
         name,
@@ -178,7 +180,7 @@ fn convert_raw_item(item: RawFileItem) -> Option<FileEntry> {
         modified_at: item.server_mtime,
         md5,
         thumb_url,
-        is_encrypted: false,
+        is_encrypted,
     })
 }
 
@@ -832,9 +834,11 @@ impl CollectedTreeItem {
         let path = self.path.ok_or_else(|| {
             CoreError::Transfer("递归扫描返回无效文件路径，文件夹未加入下载队列".to_owned())
         })?;
+        let name = path.file_name().to_owned();
+        let is_encrypted = !self.is_dir && is_encrypted_filename(&name);
         Ok(FileEntry {
             fs_id: self.fs_id,
-            name: path.file_name().to_owned(),
+            name,
             path,
             is_dir: false,
             category: FileCategory::Other,
@@ -842,7 +846,7 @@ impl CollectedTreeItem {
             modified_at: self.modified_at,
             md5: None,
             thumb_url: None,
-            is_encrypted: false,
+            is_encrypted,
         })
     }
 }

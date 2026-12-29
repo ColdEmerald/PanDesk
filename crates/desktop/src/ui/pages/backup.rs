@@ -338,6 +338,46 @@ fn render_backup_editor_card(shell: &PanDeskShell, cx: &mut Context<PanDeskShell
                 )
                 .child(Input::new(&shell.backup_exclude_input)),
         )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(spacing::M)
+                .px(spacing::M)
+                .py(spacing::S)
+                .rounded(radius::M)
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(spacing::XS)
+                        .child(
+                            div()
+                                .text_size(font_size::BODY)
+                                .text_color(cx.theme().foreground)
+                                .child("启用端侧加密上传（.pdesk）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(font_size::MICRO)
+                                .text_color(cx.theme().muted_foreground)
+                                .child("开启后该规则备份的所有文件将先在本地加密再上传（需先在「系统设置 → 安全与备份」解锁主密码）。"),
+                        ),
+                )
+                .child(
+                    Switch::new("backup-editor-encrypt")
+                        .checked(shell.backup_editor_encrypt)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            this.backup_editor_encrypt = *checked;
+                            cx.notify();
+                        })),
+                ),
+        )
         .when_some(shell.backup_form_error.as_ref(), |el, err| {
             el.child(
                 div()
@@ -490,7 +530,10 @@ fn render_backup_rule_card(
                             rule.mode.label(),
                             tokens.badge_neutral,
                             false,
-                        )),
+                        ))
+                        .when(rule.encrypt, |el| {
+                            el.child(semantic_badge("端侧加密", tokens.badge_svip, false))
+                        }),
                 )
                 .child(
                     div()

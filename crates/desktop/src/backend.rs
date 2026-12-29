@@ -31,6 +31,10 @@ use pandesk_core::DeletePhase;
 use pandesk_core::DirectoryListing;
 use pandesk_core::DownloadConfig;
 use pandesk_core::DownloadManager;
+use pandesk_core::ENCRYPTED_FILE_EXT;
+use pandesk_core::EncryptionAlgorithm;
+use pandesk_core::EncryptionConfig;
+use pandesk_core::EncryptionVault;
 use pandesk_core::FileEntry;
 use pandesk_core::FilePreview;
 use pandesk_core::FolderIndexStats;
@@ -56,7 +60,14 @@ use pandesk_core::TransferSummary;
 use pandesk_core::TransferTask;
 use pandesk_core::UploadConfig;
 use pandesk_core::UploadManager;
+use pandesk_core::VaultState;
 use pandesk_core::ZipPreviewEntry;
+use pandesk_core::decrypt_directory;
+use pandesk_core::decrypt_file;
+use pandesk_core::encrypt_directory;
+use pandesk_core::encrypt_file;
+use pandesk_core::read_encrypted_original_name;
+use pandesk_core::sanitize_restored_filename;
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
@@ -357,6 +368,49 @@ pub enum BackendCmd {
     UpdateBackupSchedule {
         /// 最新备份调度配置。
         config: BackupConfig,
+    },
+    /// 同步端侧加密配置至上传引擎。
+    UpdateEncryptionConfig {
+        /// 最新端侧加密配置。
+        config: EncryptionConfig,
+    },
+    /// 设置并解锁端侧加密主密码。
+    SetupVaultPassphrase {
+        /// 主密码（内存保护，绝不落盘明文）。
+        passphrase: SecretString,
+    },
+    /// 使用主密码解锁当前会话的端侧加密库。
+    UnlockVault {
+        /// 主密码。
+        passphrase: SecretString,
+    },
+    /// 立即锁定端侧加密库并擦除内存口令。
+    LockVault,
+    /// 清除本地主密码验证记录（不影响历史 .pdesk 密文）。
+    ResetVault,
+    /// 使用当前已解锁主密码加密指定本地文件为同目录 `.pdesk` 文件。
+    EncryptLocalFile {
+        /// 待加密本地文件路径。
+        input_path: PathBuf,
+        /// 选用的认证加密算法。
+        algorithm: EncryptionAlgorithm,
+    },
+    /// 使用当前已解锁主密码解密指定本地 `.pdesk` 文件还原到同目录。
+    DecryptLocalFile {
+        /// 待解密 `.pdesk` 本地文件路径。
+        input_path: PathBuf,
+    },
+    /// 使用当前已解锁主密码递归加密指定本地文件夹到同级 `_encrypted` 目录。
+    EncryptLocalFolder {
+        /// 待加密本地文件夹路径。
+        input_dir: PathBuf,
+        /// 选用的认证加密算法。
+        algorithm: EncryptionAlgorithm,
+    },
+    /// 使用当前已解锁主密码递归解密本地文件夹中的所有 `.pdesk` 文件到同级 `_decrypted` 目录。
+    DecryptLocalFolder {
+        /// 待解密本地文件夹路径。
+        input_dir: PathBuf,
     },
 }
 
@@ -743,6 +797,22 @@ pub enum BackendEvent {
         /// 脱敏错误消息。
         message: String,
     },
+    /// 端侧加密主密码库状态变化通知。
+    VaultStateUpdated(VaultState),
+    /// 端侧加密主密码或本地加解密操作完成。
+    VaultActionDone {
+        /// 成功提示文案。
+        message: String,
+        /// 是否需要清空并重建主密码输入框。
+        clear_input: bool,
+        /// 本地加 / 解密生成的目标文件路径（用于在文件管理器中定位）。
+        output_path: Option<PathBuf>,
+    },
+    /// 端侧加密主密码或本地加解密操作失败。
+    VaultFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
     /// 常规后台错误提示（不含敏感信息）。
     Error(String),
 }
@@ -792,6 +862,7 @@ impl BackendRuntime {
         download_manager: Arc<DownloadManager>,
         upload_manager: Arc<UploadManager>,
         backup_manager: Arc<BackupManager>,
+        encryption_vault: Arc<EncryptionVault>,
     ) -> Result<(Self, BackendClient), std::io::Error> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
@@ -813,12 +884,44 @@ impl BackendRuntime {
         // 启动自动备份后台调度与规则状态订阅广播。
         let bm_for_sched = Arc::clone(&backup_manager);
         let shutdown_for_bm = shutdown_rx.clone();
+        // 订阅端侧加密主密码库状态并立即广播初始状态。
+        let vault_for_sub = Arc::clone(&encryption_vault);
+        let tx_for_vault = event_tx.clone();
+        let mut shutdown_for_vault = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = vault_for_sub.subscribe();
+            let initial = vault_for_sub.state();
+            let _ = tx_for_vault
+                .send(BackendEvent::VaultStateUpdated(initial))
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_vault.changed() => {
+                        if changed.is_err() || *shutdown_for_vault.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let state = *rx.borrow();
+                        let _ = tx_for_vault
+                            .send(BackendEvent::VaultStateUpdated(state))
+                            .await;
+                    }
+                }
+            }
+        });
+
         runtime.spawn(async move {
             bm_for_sched.start_scheduler(shutdown_for_bm);
         });
         let bm_for_sub = Arc::clone(&backup_manager);
         let tx_for_bm = event_tx.clone();
         let mut shutdown_for_bm_sub = shutdown_rx.clone();
+
         runtime.spawn(async move {
             let mut rx = bm_for_sub.subscribe();
             let initial = bm_for_sub.rules();
@@ -840,6 +943,37 @@ impl BackendRuntime {
                         let rules = rx.borrow().clone();
                         let _ = tx_for_bm
                             .send(BackendEvent::BackupRulesUpdated { rules })
+                            .await;
+                    }
+                }
+            }
+        });
+
+        // 订阅端侧加密主密码库状态并立即广播初始状态。
+        let vault_for_sub = Arc::clone(&encryption_vault);
+        let tx_for_vault = event_tx.clone();
+        let mut shutdown_for_vault = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = vault_for_sub.subscribe();
+            let initial = vault_for_sub.state();
+            let _ = tx_for_vault
+                .send(BackendEvent::VaultStateUpdated(initial))
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_vault.changed() => {
+                        if changed.is_err() || *shutdown_for_vault.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let state = *rx.borrow();
+                        let _ = tx_for_vault
+                            .send(BackendEvent::VaultStateUpdated(state))
                             .await;
                     }
                 }
@@ -903,12 +1037,44 @@ impl BackendRuntime {
         // 启动自动备份后台调度与规则状态订阅广播。
         let bm_for_sched = Arc::clone(&backup_manager);
         let shutdown_for_bm = shutdown_rx.clone();
+        // 订阅端侧加密主密码库状态并立即广播初始状态。
+        let vault_for_sub = Arc::clone(&encryption_vault);
+        let tx_for_vault = event_tx.clone();
+        let mut shutdown_for_vault = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = vault_for_sub.subscribe();
+            let initial = vault_for_sub.state();
+            let _ = tx_for_vault
+                .send(BackendEvent::VaultStateUpdated(initial))
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_vault.changed() => {
+                        if changed.is_err() || *shutdown_for_vault.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let state = *rx.borrow();
+                        let _ = tx_for_vault
+                            .send(BackendEvent::VaultStateUpdated(state))
+                            .await;
+                    }
+                }
+            }
+        });
+
         runtime.spawn(async move {
             bm_for_sched.start_scheduler(shutdown_for_bm);
         });
         let bm_for_sub = Arc::clone(&backup_manager);
         let tx_for_bm = event_tx.clone();
         let mut shutdown_for_bm_sub = shutdown_rx.clone();
+
         runtime.spawn(async move {
             let mut rx = bm_for_sub.subscribe();
             let initial = bm_for_sub.rules();
@@ -930,6 +1096,37 @@ impl BackendRuntime {
                         let rules = rx.borrow().clone();
                         let _ = tx_for_bm
                             .send(BackendEvent::BackupRulesUpdated { rules })
+                            .await;
+                    }
+                }
+            }
+        });
+
+        // 订阅端侧加密主密码库状态并立即广播初始状态。
+        let vault_for_sub = Arc::clone(&encryption_vault);
+        let tx_for_vault = event_tx.clone();
+        let mut shutdown_for_vault = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = vault_for_sub.subscribe();
+            let initial = vault_for_sub.state();
+            let _ = tx_for_vault
+                .send(BackendEvent::VaultStateUpdated(initial))
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_vault.changed() => {
+                        if changed.is_err() || *shutdown_for_vault.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let state = *rx.borrow();
+                        let _ = tx_for_vault
+                            .send(BackendEvent::VaultStateUpdated(state))
                             .await;
                     }
                 }
@@ -979,12 +1176,44 @@ impl BackendRuntime {
         // 启动自动备份后台调度与规则状态订阅广播。
         let bm_for_sched = Arc::clone(&backup_manager);
         let shutdown_for_bm = shutdown_rx.clone();
+        // 订阅端侧加密主密码库状态并立即广播初始状态。
+        let vault_for_sub = Arc::clone(&encryption_vault);
+        let tx_for_vault = event_tx.clone();
+        let mut shutdown_for_vault = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = vault_for_sub.subscribe();
+            let initial = vault_for_sub.state();
+            let _ = tx_for_vault
+                .send(BackendEvent::VaultStateUpdated(initial))
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_vault.changed() => {
+                        if changed.is_err() || *shutdown_for_vault.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let state = *rx.borrow();
+                        let _ = tx_for_vault
+                            .send(BackendEvent::VaultStateUpdated(state))
+                            .await;
+                    }
+                }
+            }
+        });
+
         runtime.spawn(async move {
             bm_for_sched.start_scheduler(shutdown_for_bm);
         });
         let bm_for_sub = Arc::clone(&backup_manager);
         let tx_for_bm = event_tx.clone();
         let mut shutdown_for_bm_sub = shutdown_rx.clone();
+
         runtime.spawn(async move {
             let mut rx = bm_for_sub.subscribe();
             let initial = bm_for_sub.rules();
@@ -1006,6 +1235,37 @@ impl BackendRuntime {
                         let rules = rx.borrow().clone();
                         let _ = tx_for_bm
                             .send(BackendEvent::BackupRulesUpdated { rules })
+                            .await;
+                    }
+                }
+            }
+        });
+
+        // 订阅端侧加密主密码库状态并立即广播初始状态。
+        let vault_for_sub = Arc::clone(&encryption_vault);
+        let tx_for_vault = event_tx.clone();
+        let mut shutdown_for_vault = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = vault_for_sub.subscribe();
+            let initial = vault_for_sub.state();
+            let _ = tx_for_vault
+                .send(BackendEvent::VaultStateUpdated(initial))
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_vault.changed() => {
+                        if changed.is_err() || *shutdown_for_vault.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let state = *rx.borrow();
+                        let _ = tx_for_vault
+                            .send(BackendEvent::VaultStateUpdated(state))
                             .await;
                     }
                 }
@@ -2772,6 +3032,461 @@ impl BackendRuntime {
                             }
                             BackendCmd::UpdateBackupSchedule { config } => {
                                 backup_manager.update_schedule(config);
+                            }
+                            BackendCmd::UpdateEncryptionConfig { config } => {
+                                upload_manager.update_encryption_config(config);
+                            }
+                            BackendCmd::SetupVaultPassphrase { passphrase } => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        vault.setup_passphrase(passphrase.expose_secret())
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(())) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: "端侧加密主密码已设置并解锁当前会话（请务必牢记密码）".to_owned(),
+                                                    clear_input: true,
+                                                    output_path: None,
+                                                })
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: "设置主密码任务异常中断".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::UnlockVault { passphrase } => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        vault.unlock(passphrase.expose_secret())
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(())) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: "端侧加密主密码已解锁，可进行加密上传与自动解密下载".to_owned(),
+                                                    clear_input: true,
+                                                    output_path: None,
+                                                })
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: "解锁主密码任务异常中断".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::LockVault => {
+                                encryption_vault.lock();
+                                let _ = event_tx
+                                    .send(BackendEvent::VaultActionDone {
+                                        message: "已锁定端侧加密主密码并清除内存口令".to_owned(),
+                                        clear_input: true,
+                                        output_path: None,
+                                    })
+                                    .await;
+                            }
+                            BackendCmd::ResetVault => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match vault.reset_vault() {
+                                        Ok(()) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: "已清除本地主密码验证记录（历史 .pdesk 文件仍需原密码解密）".to_owned(),
+                                                    clear_input: true,
+                                                    output_path: None,
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::EncryptLocalFile {
+                                input_path,
+                                algorithm,
+                            } => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let Some(passphrase) = vault.active_passphrase() else {
+                                        let _ = tx
+                                            .send(BackendEvent::VaultFailed {
+                                                message: "请先设置并解锁主密码后再加密本地文件"
+                                                    .to_owned(),
+                                            })
+                                            .await;
+                                        return;
+                                    };
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let orig_name = input_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("file")
+                                            .to_owned();
+                                        let parent = input_path
+                                            .parent()
+                                            .map(std::path::Path::to_path_buf)
+                                            .unwrap_or_default();
+                                        let mut output_path =
+                                            parent.join(format!("{orig_name}{ENCRYPTED_FILE_EXT}"));
+                                        let mut copy_idx = 1_u32;
+                                        while output_path.exists() {
+                                            output_path = parent.join(format!(
+                                                "{orig_name} ({copy_idx}){ENCRYPTED_FILE_EXT}"
+                                            ));
+                                            copy_idx = copy_idx.saturating_add(1);
+                                        }
+                                        let meta = encrypt_file(
+                                            &input_path,
+                                            &output_path,
+                                            &passphrase,
+                                            algorithm,
+                                            &orig_name,
+                                        )?;
+                                        Ok::<(PathBuf, u64), CoreError>((
+                                            output_path,
+                                            meta.encrypted_size,
+                                        ))
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok((out_path, enc_size))) => {
+                                            let out_name = out_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(".pdesk");
+                                            tracing::info!(
+                                                output_name = %out_name,
+                                                algorithm = ?algorithm,
+                                                encrypted_size = enc_size,
+                                                "本地文件端侧加密完成"
+                                            );
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: format!(
+                                                        "已加密输出至 {}（{}）",
+                                                        out_path.display(),
+                                                        crate::theme::format_bytes(enc_size)
+                                                    ),
+                                                    clear_input: false,
+                                                    output_path: Some(out_path),
+                                                })
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(error = %err, "本地文件端侧加密失败");
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: "本地文件加密线程异常中断".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::DecryptLocalFile { input_path } => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let Some(passphrase) = vault.active_passphrase() else {
+                                        let _ = tx
+                                            .send(BackendEvent::VaultFailed {
+                                                message: "请先解锁主密码后再解密 .pdesk 文件"
+                                                    .to_owned(),
+                                            })
+                                            .await;
+                                        return;
+                                    };
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let orig_name =
+                                            read_encrypted_original_name(&input_path, &passphrase)?;
+                                        let safe_name =
+                                            sanitize_restored_filename(&orig_name, &input_path);
+                                        let parent = input_path
+                                            .parent()
+                                            .map(std::path::Path::to_path_buf)
+                                            .unwrap_or_default();
+                                        let mut output_path = parent.join(&safe_name);
+                                        let mut copy_idx = 1_u32;
+                                        while output_path.exists() {
+                                            output_path = parent.join(format!(
+                                                "decrypted_{copy_idx}_{safe_name}"
+                                            ));
+                                            copy_idx = copy_idx.saturating_add(1);
+                                        }
+                                        let meta =
+                                            decrypt_file(&input_path, &output_path, &passphrase)?;
+                                        Ok::<(PathBuf, u64), CoreError>((
+                                            output_path,
+                                            meta.original_size,
+                                        ))
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok((out_path, plain_size))) => {
+                                            let out_name = out_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("decrypted");
+                                            tracing::info!(
+                                                output_name = %out_name,
+                                                original_size = plain_size,
+                                                "本地 .pdesk 文件端侧解密完成"
+                                            );
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: format!(
+                                                        "已解密还原至 {}（{}）",
+                                                        out_path.display(),
+                                                        crate::theme::format_bytes(plain_size)
+                                                    ),
+                                                    clear_input: false,
+                                                    output_path: Some(out_path),
+                                                })
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(error = %err, "本地 .pdesk 文件端侧解密失败");
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: "本地文件解密线程异常中断".to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::EncryptLocalFolder {
+                                input_dir,
+                                algorithm,
+                            } => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let Some(passphrase) = vault.active_passphrase() else {
+                                        let _ = tx
+                                            .send(BackendEvent::VaultFailed {
+                                                message: "请先设置并解锁主密码后再加密本地文件夹"
+                                                    .to_owned(),
+                                            })
+                                            .await;
+                                        return;
+                                    };
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let folder_name = input_dir
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or("folder")
+                                            .to_owned();
+                                        let parent = input_dir
+                                            .parent()
+                                            .map(std::path::Path::to_path_buf)
+                                            .unwrap_or_default();
+                                        let base = format!("{folder_name}_encrypted");
+                                        let mut output_dir = parent.join(&base);
+                                        let mut idx = 1_u32;
+                                        while output_dir.exists() {
+                                            output_dir = parent.join(format!("{base} ({idx})"));
+                                            idx = idx.saturating_add(1);
+                                        }
+                                        encrypt_directory(
+                                            &input_dir,
+                                            &output_dir,
+                                            &passphrase,
+                                            algorithm,
+                                        )
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(report)) => {
+                                            tracing::info!(
+                                                processed_files = report.processed_files,
+                                                skipped_files = report.skipped_files,
+                                                total_bytes = report.total_bytes,
+                                                algorithm = ?algorithm,
+                                                "本地文件夹批量端侧加密完成"
+                                            );
+                                            let skipped_hint = if report.skipped_files > 0 {
+                                                format!("，跳过 {} 个已有密文", report.skipped_files)
+                                            } else {
+                                                String::new()
+                                            };
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: format!(
+                                                        "已加密 {} 个文件（{}{}），输出目录：{}",
+                                                        report.processed_files,
+                                                        crate::theme::format_bytes(
+                                                            report.total_bytes
+                                                        ),
+                                                        skipped_hint,
+                                                        report.output_dir.display()
+                                                    ),
+                                                    clear_input: false,
+                                                    output_path: Some(report.output_dir),
+                                                })
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(error = %err, "本地文件夹批量端侧加密失败");
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: "本地文件夹加密线程异常中断"
+                                                        .to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::DecryptLocalFolder { input_dir } => {
+                                let vault = Arc::clone(&encryption_vault);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let Some(passphrase) = vault.active_passphrase() else {
+                                        let _ = tx
+                                            .send(BackendEvent::VaultFailed {
+                                                message: "请先解锁主密码后再解密本地文件夹"
+                                                    .to_owned(),
+                                            })
+                                            .await;
+                                        return;
+                                    };
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let raw_name = input_dir
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or("folder");
+                                        let trimmed = raw_name
+                                            .strip_suffix("_encrypted")
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(raw_name);
+                                        let parent = input_dir
+                                            .parent()
+                                            .map(std::path::Path::to_path_buf)
+                                            .unwrap_or_default();
+                                        let base = format!("{trimmed}_decrypted");
+                                        let mut output_dir = parent.join(&base);
+                                        let mut idx = 1_u32;
+                                        while output_dir.exists() {
+                                            output_dir = parent.join(format!("{base} ({idx})"));
+                                            idx = idx.saturating_add(1);
+                                        }
+                                        decrypt_directory(&input_dir, &output_dir, &passphrase)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(report)) => {
+                                            tracing::info!(
+                                                processed_files = report.processed_files,
+                                                skipped_files = report.skipped_files,
+                                                total_bytes = report.total_bytes,
+                                                "本地文件夹批量端侧解密完成"
+                                            );
+                                            let skipped_hint = if report.skipped_files > 0 {
+                                                format!(
+                                                    "，跳过 {} 个非 .pdesk 文件",
+                                                    report.skipped_files
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
+                                            let _ = tx
+                                                .send(BackendEvent::VaultActionDone {
+                                                    message: format!(
+                                                        "已解密还原 {} 个文件（{}{}），输出目录：{}",
+                                                        report.processed_files,
+                                                        crate::theme::format_bytes(
+                                                            report.total_bytes
+                                                        ),
+                                                        skipped_hint,
+                                                        report.output_dir.display()
+                                                    ),
+                                                    clear_input: false,
+                                                    output_path: Some(report.output_dir),
+                                                })
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(error = %err, "本地文件夹批量端侧解密失败");
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx
+                                                .send(BackendEvent::VaultFailed {
+                                                    message: "本地文件夹解密线程异常中断"
+                                                        .to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
                             }
                         }
                     }

@@ -553,10 +553,11 @@ impl BackupManager {
             let remote_full = join_remote_child(&target_parent, file_name)?;
 
             if !in_flight_remote_paths.contains(remote_full.as_str()) {
-                self.upload_manager.enqueue_file(
+                self.upload_manager.enqueue_file_with_encryption(
                     active_account.clone(),
                     &file.local_path,
                     &target_parent,
+                    Some(rule.encrypt),
                 )?;
                 enqueued_files += 1;
             }

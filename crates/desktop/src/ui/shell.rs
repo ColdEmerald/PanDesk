@@ -92,6 +92,7 @@ use pandesk_core::TaskId;
 use pandesk_core::ThemePreference;
 use pandesk_core::UndoStack;
 use pandesk_core::UndoableFileOp;
+use pandesk_core::VaultState;
 use pandesk_core::VipLevel;
 use pandesk_core::ZipPreviewEntry;
 use pandesk_core::default_exclude_patterns;
@@ -318,6 +319,22 @@ pub struct PanDeskShell {
     pub backup_form_error: Option<String>,
     /// 原生目录选择框异步回填的本地路径（下次渲染同步写入输入框）。
     pending_backup_local_dir: Option<PathBuf>,
+    /// 自动备份表单中当前勾选的「端侧加密上传」开关状态。
+    pub backup_editor_encrypt: bool,
+    /// 端侧加密主密码保险库当前状态（未设置 / 已锁定 / 已解锁）。
+    pub vault_state: VaultState,
+    /// 主密码掩码输入框（提交成功后安全重建以清空撤销栈）。
+    pub vault_passphrase_input: Entity<InputState>,
+    /// 是否需要在下次渲染时安全清空并重建主密码输入框。
+    pending_clear_vault_input: bool,
+    /// 主密码派生、解锁或本地加解密是否正在进行。
+    pub vault_busy: bool,
+    /// 当前正在进行的本地加解密进度文案（非空时在工具行下方展示）。
+    pub vault_progress_hint: Option<String>,
+    /// 主密码/端侧加密行内错误提示。
+    pub vault_error: Option<String>,
+    /// 最近一次本地加 / 解密成功结果（文案 + 输出路径，支持页内展示与定位目录）。
+    pub vault_last_result: Option<(String, PathBuf)>,
     /// 分享页当前视图标签。
     pub share_tab: ShareTab,
     /// 分享链接输入框（多行，完整保留百度网盘分享文案）。
@@ -511,6 +528,7 @@ impl PanDeskShell {
                 .placeholder("逗号分隔，如 *.tmp, .git, node_modules")
                 .default_value(default_excludes)
         });
+        let vault_passphrase_input = Self::build_vault_passphrase_input(window, cx);
         cx.subscribe_in(
             &cloud_dl_url_input,
             window,
@@ -608,6 +626,14 @@ impl PanDeskShell {
             backup_exclude_input,
             backup_form_error: None,
             pending_backup_local_dir: None,
+            backup_editor_encrypt: false,
+            vault_state: VaultState::Unconfigured,
+            vault_passphrase_input,
+            pending_clear_vault_input: false,
+            vault_busy: false,
+            vault_progress_hint: None,
+            vault_error: None,
+            vault_last_result: None,
             share_tab: ShareTab::default(),
             share_link_input,
             share_code_input,
@@ -692,6 +718,27 @@ impl PanDeskShell {
                 .placeholder("粘贴完整 Cookie（包含 BDUSS / STOKEN）")
                 .masked(true)
         })
+    }
+
+    fn build_vault_passphrase_input(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入端侧加密主密码（至少 8 位，按回车提交）")
+                .masked(true)
+        });
+        cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.vault_error.is_some() {
+                this.vault_error = None;
+                cx.notify();
+            } else if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_vault_passphrase(cx);
+            }
+        })
+        .detach();
+        input
     }
 
     /// 日志页打开时每秒同步一次；虚拟列表在用户停留于末尾时跟随新日志。
@@ -1521,6 +1568,33 @@ impl PanDeskShell {
                 if self.backup_editor_open {
                     self.backup_form_error = Some(message.clone());
                 }
+                self.notice = Some(message);
+            }
+            BackendEvent::VaultStateUpdated(state) => {
+                self.vault_state = state;
+            }
+            BackendEvent::VaultActionDone {
+                message,
+                clear_input,
+                output_path,
+            } => {
+                self.vault_busy = false;
+                self.vault_progress_hint = None;
+                self.vault_error = None;
+                if clear_input {
+                    self.pending_clear_vault_input = true;
+                }
+                if let Some(path) = output_path {
+                    self.vault_last_result = Some((message.clone(), path));
+                } else if clear_input {
+                    self.vault_last_result = None;
+                }
+                self.notice = Some(message);
+            }
+            BackendEvent::VaultFailed { message } => {
+                self.vault_busy = false;
+                self.vault_progress_hint = None;
+                self.vault_error = Some(message.clone());
                 self.notice = Some(message);
             }
             BackendEvent::Error(message) => {
@@ -2406,6 +2480,10 @@ impl PanDeskShell {
                 .is_focused(window)
             || self
                 .backup_exclude_input
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .vault_passphrase_input
                 .focus_handle(cx)
                 .is_focused(window)
     }
@@ -3862,15 +3940,334 @@ impl PanDeskShell {
     /// 开关默认端侧加密上传并持久化。
     pub fn set_encryption_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.snapshot.config.encryption.enabled = enabled;
-        self.persist_config("端侧加密设置已保存", cx);
+        let _ = self.backend.send(BackendCmd::UpdateEncryptionConfig {
+            config: self.snapshot.config.encryption.clone(),
+        });
+        let msg = if enabled && self.vault_state != VaultState::Unlocked {
+            "已开启默认端侧加密上传（请先在上方解锁主密码后再上传）"
+        } else {
+            "端侧加密设置已保存"
+        };
+        self.persist_config(msg, cx);
     }
 
     /// 切换端侧加密算法并持久化。
     pub fn set_encryption_algorithm(&mut self, algo: EncryptionAlgorithm, cx: &mut Context<Self>) {
         if self.snapshot.config.encryption.algorithm != algo {
             self.snapshot.config.encryption.algorithm = algo;
+            let _ = self.backend.send(BackendCmd::UpdateEncryptionConfig {
+                config: self.snapshot.config.encryption.clone(),
+            });
             self.persist_config("加密算法已保存", cx);
         }
+    }
+
+    /// 开关端侧加密云端文件名混淆并持久化。
+    pub fn set_encryption_filename_obfuscation(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.snapshot.config.encryption.encrypt_filename = enabled;
+        let _ = self.backend.send(BackendCmd::UpdateEncryptionConfig {
+            config: self.snapshot.config.encryption.clone(),
+        });
+        self.persist_config(
+            if enabled {
+                "已开启云端文件名混淆（下载时将自动还原原始文件名）"
+            } else {
+                "已关闭云端文件名混淆（保留原文件名并追加 .pdesk 后缀）"
+            },
+            cx,
+        );
+    }
+
+    /// 提交端侧加密主密码（未设置时首次设定并解锁，已锁定时校验解锁）。
+    pub fn submit_vault_passphrase(&mut self, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        let raw = self.vault_passphrase_input.read(cx).value().to_string();
+        if raw.is_empty() {
+            self.vault_error = Some("请输入端侧加密主密码".to_owned());
+            cx.notify();
+            return;
+        }
+        let passphrase = SecretString::new(raw);
+        let cmd = if self.vault_state == VaultState::Unconfigured {
+            BackendCmd::SetupVaultPassphrase { passphrase }
+        } else {
+            BackendCmd::UnlockVault { passphrase }
+        };
+        match self.backend.send(cmd) {
+            Ok(()) => {
+                self.vault_busy = true;
+                self.vault_error = None;
+                self.notice = Some("正在使用 Argon2id 派生密钥并验证主密码...".to_owned());
+            }
+            Err(msg) => {
+                self.vault_error = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 立即锁定主密码保险库并清除内存口令。
+    pub fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        if let Err(msg) = self.backend.send(BackendCmd::LockVault) {
+            self.notice = Some(msg.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// 重置本地主密码验证记录（方便重新设置主密码）。
+    pub fn reset_vault(&mut self, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        match self.backend.send(BackendCmd::ResetVault) {
+            Ok(()) => {
+                self.vault_busy = true;
+                self.vault_error = None;
+            }
+            Err(msg) => {
+                self.vault_error = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 清除本地加 / 解密结果提示条。
+    pub fn clear_vault_result(&mut self, cx: &mut Context<Self>) {
+        self.vault_last_result = None;
+        cx.notify();
+    }
+
+    /// 选择单个本地文件并立即使用当前主密码与所选算法加密为 `.pdesk` 文件。
+    pub fn pick_and_encrypt_local_file(&mut self, cx: &mut Context<Self>) {
+        if self.vault_state != VaultState::Unlocked {
+            self.vault_error =
+                Some("请先在上方设置并解锁端侧加密主密码后再使用本地工具".to_owned());
+            self.set_notice("请先在上方设置并解锁端侧加密主密码", cx);
+            return;
+        }
+        let algorithm = self.snapshot.config.encryption.algorithm;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要加密的文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "打开本地加密文件选择框失败");
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.vault_error = Some(format!("无法打开文件选择框：{err}"));
+                        shell.notice = Some("无法打开文件选择框".to_owned());
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(input_path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let name = input_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("所选文件")
+                    .to_owned();
+                shell.vault_busy = true;
+                shell.vault_error = None;
+                shell.vault_last_result = None;
+                shell.vault_progress_hint = Some(format!("正在流式加密 {name}，请稍候…"));
+                shell.notice = Some(format!("正在流式加密 {name}..."));
+                if let Err(msg) = shell.backend.send(BackendCmd::EncryptLocalFile {
+                    input_path,
+                    algorithm,
+                }) {
+                    shell.vault_busy = false;
+                    shell.vault_progress_hint = None;
+                    shell.vault_error = Some(msg.to_owned());
+                    shell.notice = Some(msg.to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 选择本地 `.pdesk` 加密文件并立即使用当前主密码流式解密还原。
+    pub fn pick_and_decrypt_local_file(&mut self, cx: &mut Context<Self>) {
+        if self.vault_state != VaultState::Unlocked {
+            self.vault_error = Some("请先在上方解锁端侧加密主密码后再解密 .pdesk 文件".to_owned());
+            self.set_notice("请先在上方解锁端侧加密主密码", cx);
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 .pdesk 文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "打开本地解密文件选择框失败");
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.vault_error = Some(format!("无法打开文件选择框：{err}"));
+                        shell.notice = Some("无法打开文件选择框".to_owned());
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(input_path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let name = input_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(".pdesk 文件")
+                    .to_owned();
+                shell.vault_busy = true;
+                shell.vault_error = None;
+                shell.vault_last_result = None;
+                shell.vault_progress_hint = Some(format!("正在校验并流式解密 {name}，请稍候…"));
+                shell.notice = Some(format!("正在校验并流式解密 {name}..."));
+                if let Err(msg) = shell
+                    .backend
+                    .send(BackendCmd::DecryptLocalFile { input_path })
+                {
+                    shell.vault_busy = false;
+                    shell.vault_progress_hint = None;
+                    shell.vault_error = Some(msg.to_owned());
+                    shell.notice = Some(msg.to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 选择本地文件夹并递归加密为同级 `_encrypted` 目录（保留原目录层级）。
+    pub fn pick_and_encrypt_local_folder(&mut self, cx: &mut Context<Self>) {
+        if self.vault_state != VaultState::Unlocked {
+            self.vault_error = Some("请先在上方设置并解锁端侧加密主密码后再加密文件夹".to_owned());
+            self.set_notice("请先在上方设置并解锁端侧加密主密码", cx);
+            return;
+        }
+        let algorithm = self.snapshot.config.encryption.algorithm;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择要加密的文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "打开本地加密文件夹选择框失败");
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.vault_error = Some(format!("无法打开文件夹选择框：{err}"));
+                        shell.notice = Some("无法打开文件夹选择框".to_owned());
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(input_dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let name = input_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("所选文件夹")
+                    .to_owned();
+                shell.vault_busy = true;
+                shell.vault_error = None;
+                shell.vault_last_result = None;
+                shell.vault_progress_hint = Some(format!("正在递归加密文件夹「{name}」，请稍候…"));
+                shell.notice = Some(format!("正在递归加密文件夹 {name}..."));
+                if let Err(msg) = shell.backend.send(BackendCmd::EncryptLocalFolder {
+                    input_dir,
+                    algorithm,
+                }) {
+                    shell.vault_busy = false;
+                    shell.vault_progress_hint = None;
+                    shell.vault_error = Some(msg.to_owned());
+                    shell.notice = Some(msg.to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 选择本地含 `.pdesk` 密文的文件夹并递归解密还原为同级 `_decrypted` 目录。
+    pub fn pick_and_decrypt_local_folder(&mut self, cx: &mut Context<Self>) {
+        if self.vault_state != VaultState::Unlocked {
+            self.vault_error = Some("请先在上方解锁端侧加密主密码后再解密文件夹".to_owned());
+            self.set_notice("请先在上方解锁端侧加密主密码", cx);
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择要解密的文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "打开本地解密文件夹选择框失败");
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.vault_error = Some(format!("无法打开文件夹选择框：{err}"));
+                        shell.notice = Some("无法打开文件夹选择框".to_owned());
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(input_dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                let name = input_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("所选文件夹")
+                    .to_owned();
+                shell.vault_busy = true;
+                shell.vault_error = None;
+                shell.vault_last_result = None;
+                shell.vault_progress_hint = Some(format!("正在递归解密文件夹「{name}」，请稍候…"));
+                shell.notice = Some(format!("正在递归解密文件夹 {name}..."));
+                if let Err(msg) = shell
+                    .backend
+                    .send(BackendCmd::DecryptLocalFolder { input_dir })
+                {
+                    shell.vault_busy = false;
+                    shell.vault_progress_hint = None;
+                    shell.vault_error = Some(msg.to_owned());
+                    shell.notice = Some(msg.to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 开关后台自动备份调度并持久化。
@@ -3903,6 +4300,7 @@ impl PanDeskShell {
         self.backup_editing_id = None;
         self.backup_form_error = None;
         self.backup_editor_open = true;
+        self.backup_editor_encrypt = self.snapshot.config.encryption.enabled;
         self.backup_name_input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
         self.backup_local_dir_input
@@ -3927,6 +4325,7 @@ impl PanDeskShell {
         self.backup_editing_id = Some(rule.id);
         self.backup_form_error = None;
         self.backup_editor_open = true;
+        self.backup_editor_encrypt = rule.encrypt;
         let name = rule.name.clone();
         let local_dir = rule.local_dir.clone();
         let remote_dir = rule.remote_dir.as_str().to_owned();
@@ -4032,7 +4431,7 @@ impl PanDeskShell {
             local_dir,
             remote_dir,
             mode: BackupMode::UploadOnly,
-            encrypt: existing.is_some_and(|r| r.encrypt),
+            encrypt: self.backup_editor_encrypt,
             enabled: existing.is_none_or(|r| r.enabled),
             poll_interval_secs: existing.map_or(0, |r| r.poll_interval_secs),
             exclude_patterns: parse_exclude_patterns(&exclude_raw),
@@ -6411,6 +6810,10 @@ impl Render for PanDeskShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_clear_cookie_input {
             self.reset_cookie_input(window, cx);
+        }
+        if self.pending_clear_vault_input {
+            self.vault_passphrase_input = Self::build_vault_passphrase_input(window, cx);
+            self.pending_clear_vault_input = false;
         }
         if let Some(selected_dir) = self.pending_backup_local_dir.take() {
             let dir_str = selected_dir.display().to_string();

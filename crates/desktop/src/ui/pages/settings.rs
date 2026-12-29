@@ -16,7 +16,9 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::Icon;
 use gpui_kit::component::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::div;
@@ -28,6 +30,7 @@ use pandesk_core::EncryptionAlgorithm;
 use pandesk_core::LogLevel;
 use pandesk_core::NavSection;
 use pandesk_core::ThemePreference;
+use pandesk_core::VaultState;
 
 use crate::logging::LogEntry;
 use crate::theme::MiniPreviewPalette;
@@ -1065,11 +1068,140 @@ fn render_storage_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) 
         .into_any_element()
 }
 
+fn render_vault_group(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
+    let state = shell.vault_state;
+    let busy = shell.vault_busy;
+    let badge_colors = match state {
+        VaultState::Unlocked => tokens.badge_success,
+        VaultState::Locked => tokens.badge_warning,
+        VaultState::Unconfigured => tokens.badge_neutral,
+    };
+
+    let vault_body = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(spacing::M)
+        .px(spacing::M)
+        .py(spacing::M)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(spacing::M)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(spacing::S)
+                        .child(
+                            div()
+                                .text_size(font_size::BODY)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child("主密码状态"),
+                        )
+                        .child(semantic_badge(state.label(), badge_colors, true)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(spacing::S)
+                        .when(state == VaultState::Unlocked, |el| {
+                            el.child(
+                                outline_button("vault-lock-btn")
+                                    .label("立即锁定")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.lock_vault(cx);
+                                    })),
+                            )
+                        })
+                        .when(state != VaultState::Unconfigured, |el| {
+                            el.child(
+                                outline_button("vault-reset-btn")
+                                    .label("重置密码库")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_vault(cx);
+                                    })),
+                            )
+                        }),
+                ),
+        )
+        .when(state != VaultState::Unlocked, |el| {
+            let primary_label = if busy {
+                "派生验证中..."
+            } else if state == VaultState::Unconfigured {
+                "设置并解锁"
+            } else {
+                "解锁主密码"
+            };
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(spacing::S)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&shell.vault_passphrase_input)),
+                    )
+                    .child(
+                        Button::new("vault-submit-btn")
+                            .primary()
+                            .label(primary_label)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_vault_passphrase(cx);
+                            })),
+                    ),
+            )
+        })
+        .when_some(shell.vault_error.as_ref(), |el, err| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(spacing::XS)
+                    .text_size(font_size::MICRO)
+                    .text_color(cx.theme().danger)
+                    .child(Icon::new(IconName::CircleAlert).size(icon_size::STANDARD))
+                    .child(err.clone()),
+            )
+        })
+        .child(
+            div()
+                .text_size(font_size::MICRO)
+                .text_color(cx.theme().muted_foreground)
+                .child("主密码仅通过 Argon2id 在本地派生密钥，绝不上传百度或明文落盘；忘记密码将无法解密历史 .pdesk 文件，请妥善保管。"),
+        )
+        .into_any_element();
+
+    setting_group("主密码保险库", vec![vault_body], cx)
+}
+
 fn render_security_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -> AnyElement {
+    let tokens = PanDeskTokens::from_app(cx);
     let config = &shell.snapshot.config;
     let enc_enabled = config.encryption.enabled;
     let enc_algo = config.encryption.algorithm;
+    let enc_obfuscate = config.encryption.encrypt_filename;
     let backup_enabled = config.backup.enabled;
+    let vault_unlocked = shell.vault_state == VaultState::Unlocked;
+    let vault_busy = shell.vault_busy;
+    let has_tool_banner = shell.vault_progress_hint.is_some()
+        || shell.vault_last_result.is_some()
+        || (!vault_unlocked && !vault_busy);
 
     let algo_items = [
         (EncryptionAlgorithm::Aes256Gcm, "AES-256-GCM", "enc-aes"),
@@ -1086,9 +1218,7 @@ fn render_security_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
             label,
             enc_algo == algo,
             move |this: &mut PanDeskShell, _, cx| {
-                if this.snapshot.config.encryption.enabled {
-                    this.set_encryption_algorithm(algo, cx);
-                }
+                this.set_encryption_algorithm(algo, cx);
             },
             cx,
         )
@@ -1096,36 +1226,199 @@ fn render_security_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
     .collect();
     let algo_controls = segmented_control(algo_items, cx);
 
-    let algo_row = div()
-        .when(!enc_enabled, |el| el.opacity(0.55))
-        .child(setting_group_row(
-            "端侧加密算法",
-            "支持 AES-256-GCM 与 ChaCha20-Poly1305。",
-            algo_controls,
-            true,
-            cx,
-        ))
+    let local_tools = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(spacing::XS)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::XS)
+                .child(
+                    outline_button("vault-encrypt-local")
+                        .label(if vault_busy {
+                            "处理中…"
+                        } else {
+                            "加密文件…"
+                        })
+                        .disabled(!vault_unlocked || vault_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_and_encrypt_local_file(cx);
+                        })),
+                )
+                .child(
+                    outline_button("vault-encrypt-folder")
+                        .label("加密文件夹…")
+                        .disabled(!vault_unlocked || vault_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_and_encrypt_local_folder(cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::XS)
+                .child(
+                    outline_button("vault-decrypt-local")
+                        .label("解密 .pdesk…")
+                        .disabled(!vault_unlocked || vault_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_and_decrypt_local_file(cx);
+                        })),
+                )
+                .child(
+                    outline_button("vault-decrypt-folder")
+                        .label("解密文件夹…")
+                        .disabled(!vault_unlocked || vault_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_and_decrypt_local_folder(cx);
+                        })),
+                ),
+        )
         .into_any_element();
 
-    let encryption_group = setting_group(
-        "端侧加密",
-        vec![
-            setting_group_row(
-                "默认端侧加密上传",
-                "本地分块加密后再上传，保护隐私数据。",
-                Switch::new("switch-encryption")
-                    .checked(enc_enabled)
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        this.set_encryption_enabled(*checked, cx);
-                    }))
-                    .into_any_element(),
-                false,
-                cx,
-            ),
-            algo_row,
-        ],
-        cx,
-    );
+    let mut enc_rows = vec![
+        setting_group_row(
+            "默认端侧加密上传",
+            "开启后在「全部文件」上传时自动流式加密为 .pdesk 密文；下载时若主密码已解锁则自动解密还原。",
+            Switch::new("switch-encryption")
+                .checked(enc_enabled)
+                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_encryption_enabled(*checked, cx);
+                }))
+                .into_any_element(),
+            false,
+            cx,
+        ),
+        setting_group_row(
+            "端侧加密算法",
+            "AES-256-GCM 适合支持硬件加速的桌面端；ChaCha20-Poly1305 跨平台均衡高速。",
+            algo_controls,
+            false,
+            cx,
+        ),
+        setting_group_row(
+            "混淆云端文件名",
+            "开启后云端存为随机 32 位名称，原始文件名写入加密头并在下载时自动还原。",
+            Switch::new("switch-encryption-obfuscate")
+                .checked(enc_obfuscate)
+                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_encryption_filename_obfuscation(*checked, cx);
+                }))
+                .into_any_element(),
+            false,
+            cx,
+        ),
+        setting_group_row(
+            "本地离线加 / 解密工具",
+            "支持单个文件或整个文件夹递归加 / 解密，输出至原位置同级目录（不修改原文件）。",
+            local_tools,
+            !has_tool_banner,
+            cx,
+        ),
+    ];
+
+    if let Some(hint) = shell.vault_progress_hint.as_ref() {
+        enc_rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::S)
+                .px(spacing::L)
+                .py(spacing::M)
+                .bg(cx.theme().muted)
+                .text_size(font_size::MICRO)
+                .text_color(cx.theme().foreground)
+                .child(Icon::new(IconName::LoaderCircle).size(icon_size::STANDARD))
+                .child(hint.clone())
+                .into_any_element(),
+        );
+    } else if let Some((summary, out_path)) = shell.vault_last_result.as_ref() {
+        let reveal_path = out_path.clone();
+        let success_colors = tokens.badge_success;
+        enc_rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(spacing::M)
+                .px(spacing::L)
+                .py(spacing::M)
+                .bg(success_colors.bg)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(spacing::S)
+                        .child(
+                            Icon::new(IconName::CircleCheck)
+                                .size(icon_size::STANDARD)
+                                .text_color(success_colors.fg),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(font_size::MICRO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(success_colors.fg)
+                                .child(summary.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap(spacing::XS)
+                        .child(
+                            outline_button("vault-reveal-output")
+                                .icon(IconName::FolderOpen)
+                                .label("打开所在位置")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_local_file(reveal_path.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            outline_button("vault-dismiss-result")
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_vault_result(cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        );
+    } else if !vault_unlocked && !vault_busy {
+        enc_rows.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(spacing::XS)
+                .px(spacing::L)
+                .py(spacing::S)
+                .text_size(font_size::MICRO)
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(IconName::Info).size(icon_size::STANDARD))
+                .child("请先在上方「主密码保险库」设置并解锁主密码，再使用本地加 / 解密工具。")
+                .into_any_element(),
+        );
+    }
+
+    let encryption_group = setting_group("端侧加密", enc_rows, cx);
 
     let backup_group = setting_group(
         "自动备份",
@@ -1165,9 +1458,10 @@ fn render_security_section(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>)
         .gap(spacing::XL)
         .child(render_section_header(
             "安全与备份",
-            "配置默认端侧加密算法以及后台自动备份调度。",
+            "管理端侧加密主密码、加密算法、本地加解密工具以及后台自动备份调度。",
             cx,
         ))
+        .child(render_vault_group(shell, cx))
         .child(encryption_group)
         .child(backup_group)
         .into_any_element()

@@ -32,6 +32,11 @@ use crate::baidu::MOBILE_USER_AGENT;
 use crate::baidu::build_sensitive_cookie_header;
 use crate::baidu::sanitize_reqwest_error;
 use crate::config::DownloadConfig;
+use crate::crypto::ENCRYPTED_FILE_EXT;
+use crate::crypto::EncryptionVault;
+use crate::crypto::decrypt_file;
+use crate::crypto::is_encrypted_filename;
+use crate::crypto::read_encrypted_original_name;
 use crate::download::store::ChunkProgress;
 use crate::download::store::PersistedTransferRecord;
 use crate::download::store::TransferQueueStore;
@@ -97,6 +102,7 @@ pub struct DownloadManager {
     store: TransferQueueStore,
     state: Mutex<ManagerState>,
     config: RwLock<DownloadConfig>,
+    vault: RwLock<Option<Arc<EncryptionVault>>>,
     notify_tx: watch::Sender<u64>,
 }
 
@@ -279,12 +285,41 @@ impl DownloadManager {
             store,
             state: Mutex::new(ManagerState { records }),
             config: RwLock::new(config),
+            vault: RwLock::new(None),
             notify_tx,
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             manager.schedule_next();
         }
         manager
+    }
+
+    /// 绑定端侧加密主密码库（下载 `.pdesk` 加密文件且主密码已解锁时自动流式解密还原）。
+    pub fn attach_encryption_vault(&self, vault: Arc<EncryptionVault>) {
+        if let Ok(mut guard) = self.vault.write() {
+            *guard = Some(vault);
+        }
+    }
+
+    fn active_vault_passphrase(&self) -> Option<SecretString> {
+        self.vault
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|v| v.active_passphrase()))
+    }
+
+    fn update_task_local_path(&self, id: TaskId, new_path: &Path) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(rec) = guard.records.iter_mut().find(|r| r.persisted.task.id == id) {
+                rec.persisted.task.local_path = new_path.display().to_string();
+                if let Some(name) = new_path.file_name().and_then(|n| n.to_str()) {
+                    rec.persisted.task.file_name = name.to_owned();
+                }
+            }
+        }
+        self.persist_current_state();
+        self.emit_change();
     }
 
     /// 订阅传输队列状态与进度变更版本号。
@@ -357,7 +392,7 @@ impl DownloadManager {
                 transferred_bytes: 0,
                 speed_bps: 0,
                 status: TransferStatus::Pending,
-                encrypted: entry.is_encrypted,
+                encrypted: entry.is_encrypted || is_encrypted_filename(&entry.name),
                 error_message: None,
             },
             part_path: part_path.display().to_string(),
@@ -427,6 +462,7 @@ impl DownloadManager {
             let local_path = resolve_unique_local_path(&child_dir, &entry.name);
             let part_path = part_path_for(&local_path);
             let chunks = plan_chunks(entry.size_bytes, threads);
+            let encrypted = entry.is_encrypted || is_encrypted_filename(&entry.name);
             new_records.push(RuntimeRecord {
                 persisted: PersistedTransferRecord {
                     task: TransferTask {
@@ -439,7 +475,7 @@ impl DownloadManager {
                         transferred_bytes: 0,
                         speed_bps: 0,
                         status: TransferStatus::Pending,
-                        encrypted: entry.is_encrypted,
+                        encrypted,
                         error_message: None,
                     },
                     part_path: part_path.display().to_string(),
@@ -1035,7 +1071,43 @@ async fn run_download_task(
     let mv_res =
         tokio::task::spawn_blocking(move || rename_with_retry(&part_for_mv, &local_for_mv)).await;
     match mv_res {
-        Ok(Ok(())) => manager.finish_task(id, TransferStatus::Completed, None),
+        Ok(Ok(())) => {
+            let file_name = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if is_encrypted_filename(file_name)
+                && let Some(passphrase) = manager.active_vault_passphrase()
+            {
+                let cipher_path = local_path.clone();
+                let dec_res = tokio::task::spawn_blocking(move || {
+                    auto_decrypt_downloaded_file(&cipher_path, &passphrase)
+                })
+                .await;
+                match dec_res {
+                    Ok(Ok(plain_path)) => {
+                        manager.update_task_local_path(id, &plain_path);
+                        manager.finish_task(id, TransferStatus::Completed, None);
+                    }
+                    Ok(Err(err)) => {
+                        manager.finish_task(
+                            id,
+                            TransferStatus::Failed,
+                            Some(format!("密文已下载到本地（.pdesk），但自动解密失败：{err}")),
+                        );
+                    }
+                    Err(_) => {
+                        manager.finish_task(
+                            id,
+                            TransferStatus::Failed,
+                            Some("密文已下载到本地（.pdesk），但自动解密线程异常中断".to_owned()),
+                        );
+                    }
+                }
+            } else {
+                manager.finish_task(id, TransferStatus::Completed, None);
+            }
+        }
         Ok(Err(err)) => manager.finish_task(id, TransferStatus::Failed, Some(err.to_string())),
         Err(_) => manager.finish_task(
             id,
@@ -1044,6 +1116,45 @@ async fn run_download_task(
         ),
     }
     manager.schedule_next();
+}
+
+fn sanitize_decrypted_file_name(raw_name: &str, cipher_path: &Path) -> String {
+    let trimmed = raw_name.trim();
+    let safe_orig = !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        });
+    if safe_orig {
+        return trimmed.to_owned();
+    }
+    let fallback = cipher_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("decrypted");
+    let lower = fallback.to_ascii_lowercase();
+    if lower.ends_with(ENCRYPTED_FILE_EXT) && fallback.len() > ENCRYPTED_FILE_EXT.len() {
+        fallback[..fallback.len() - ENCRYPTED_FILE_EXT.len()].to_owned()
+    } else {
+        format!("{fallback}.decrypted")
+    }
+}
+
+fn auto_decrypt_downloaded_file(
+    cipher_path: &Path,
+    passphrase: &SecretString,
+) -> Result<PathBuf, CoreError> {
+    let orig_name = read_encrypted_original_name(cipher_path, passphrase)?;
+    let safe_name = sanitize_decrypted_file_name(&orig_name, cipher_path);
+    let parent = cipher_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let plain_path = parent.join(safe_name);
+    let _ = decrypt_file(cipher_path, &plain_path, passphrase)?;
+    let _ = fs::remove_file(cipher_path);
+    Ok(plain_path)
 }
 
 struct ChunkWorkerContext {

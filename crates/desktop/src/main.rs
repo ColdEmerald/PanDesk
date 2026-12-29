@@ -28,6 +28,7 @@ use pandesk_core::AppConfig;
 use pandesk_core::AuthService;
 use pandesk_core::BackupManager;
 use pandesk_core::DownloadManager;
+use pandesk_core::EncryptionVault;
 use pandesk_core::FileCredentialStore;
 use pandesk_core::FolderIndexStore;
 use pandesk_core::PreviewDiskCache;
@@ -85,6 +86,14 @@ fn resolve_backups_path() -> PathBuf {
         dirs.data_local_dir().join("backups.json")
     } else {
         PathBuf::from("backups.json")
+    }
+}
+
+fn resolve_vault_path() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "pandesk", "PanDesk") {
+        dirs.data_local_dir().join("vault.json")
+    } else {
+        PathBuf::from("vault.json")
     }
 }
 
@@ -235,18 +244,22 @@ fn main() {
     let auth_service = Arc::new(
         AuthService::new(credential_store, proxy).with_preview_cache(Arc::clone(&preview_cache)),
     );
+    let vault_path = resolve_vault_path();
+    let encryption_vault = EncryptionVault::new(vault_path);
     let transfers_path = resolve_transfers_path();
     let download_manager = DownloadManager::new(
         Arc::clone(&auth_service),
         transfers_path,
         config.download.clone(),
     );
+    download_manager.attach_encryption_vault(Arc::clone(&encryption_vault));
     let uploads_path = resolve_uploads_path();
     let upload_manager = UploadManager::new(
         Arc::clone(&auth_service),
         uploads_path,
         config.upload.clone(),
     );
+    upload_manager.attach_encryption(Arc::clone(&encryption_vault), config.encryption.clone());
     let backups_path = resolve_backups_path();
     let backup_manager = BackupManager::new(
         Arc::clone(&auth_service),
@@ -261,6 +274,7 @@ fn main() {
         download_manager,
         upload_manager,
         backup_manager,
+        encryption_vault,
     ) else {
         tracing::error!("无法初始化后台 Tokio 运行时，程序退出");
         return;
