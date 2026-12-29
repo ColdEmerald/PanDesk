@@ -13,14 +13,23 @@ import '../../../core/widgets/telemetry_widgets.dart';
 import '../../../src/rust/api.dart' as rust_api;
 import '../../../src/rust/dto.dart';
 import '../../account/presentation/login_sheet.dart';
+import '../../shares/presentation/create_share_sheet.dart';
+import '../../../core/widgets/remote_directory_picker_sheet.dart';
 import 'file_preview_page.dart';
 import 'recycle_bin_page.dart';
 
-/// 移动端全部文件浏览与管理主页（支持面包屑、分类筛选、搜索、上传/下载/分享/重命名/移动/删除与回收站）。
+/// 移动端全部文件浏览与管理主页（支持面包屑、分类筛选、搜索、多选批量操作、上传/下载/分享/重命名/移动/删除与回收站）。
 class FilesPage extends StatefulWidget {
-  const FilesPage({super.key, required this.controller});
+  const FilesPage({
+    super.key,
+    required this.controller,
+    this.registerBackHandler,
+  });
 
   final AppController controller;
+
+  /// 向主外壳注册返回键拦截处理器（返回 `true` 表示已消费本次返回）。
+  final void Function(bool Function() handler)? registerBackHandler;
 
   @override
   State<FilesPage> createState() => _FilesPageState();
@@ -38,6 +47,16 @@ class _FilesPageState extends State<FilesPage> {
   String? _error;
   List<FileEntryDto> _entries = const <FileEntryDto>[];
   BigInt _lastEpoch = BigInt.from(-1);
+  int _navDirection = 1;
+  int _loadSeq = 0;
+  final Map<String, List<FileEntryDto>> _dirCache =
+      <String, List<FileEntryDto>>{};
+  final Set<String> _selectedPaths = <String>{};
+  bool _fabExtended = true;
+
+  static const int _maxCachedDirs = 24;
+
+  bool get _inSelectionMode => _selectedPaths.isNotEmpty;
 
   static const List<(String, String)> _categories = <(String, String)>[
     ('all', '全部'),
@@ -53,10 +72,28 @@ class _FilesPageState extends State<FilesPage> {
   void initState() {
     super.initState();
     widget.controller.addListener(_onControllerChanged);
+    widget.registerBackHandler?.call(_handleBackPress);
     _lastEpoch = widget.controller.switchEpoch;
     if (widget.controller.hasAccount) {
       unawaited(_loadDirectory('/'));
     }
+  }
+
+  bool _handleBackPress() {
+    if (_inSelectionMode) {
+      setState(_selectedPaths.clear);
+      return true;
+    }
+    if (_searchMode) {
+      _searchController.clear();
+      unawaited(_loadDirectory(_currentPath, direction: 0));
+      return true;
+    }
+    if (_currentPath != '/') {
+      unawaited(_loadDirectory(_parentOf(_currentPath), direction: -1));
+      return true;
+    }
+    return false;
   }
 
   @override
@@ -70,13 +107,15 @@ class _FilesPageState extends State<FilesPage> {
     if (!mounted) return;
     if (widget.controller.switchEpoch != _lastEpoch) {
       _lastEpoch = widget.controller.switchEpoch;
+      _dirCache.clear();
       if (widget.controller.hasAccount) {
         _searchMode = false;
         _searchController.clear();
-        unawaited(_loadDirectory('/'));
+        unawaited(_loadDirectory('/', direction: 0, forceRefresh: true));
       } else {
         setState(() {
           _entries = const <FileEntryDto>[];
+          _selectedPaths.clear();
           _currentPath = '/';
           _error = null;
         });
@@ -84,13 +123,46 @@ class _FilesPageState extends State<FilesPage> {
     }
   }
 
-  Future<void> _loadDirectory(String path) async {
+  int _pathDepth(String path) {
+    return path.split('/').where((s) => s.isNotEmpty).length;
+  }
+
+  void _storeDirCache(String path, List<FileEntryDto> entries) {
+    _dirCache.remove(path);
+    _dirCache[path] = entries;
+    while (_dirCache.length > _maxCachedDirs) {
+      _dirCache.remove(_dirCache.keys.first);
+    }
+  }
+
+  Future<void> _loadDirectory(
+    String path, {
+    int? direction,
+    bool forceRefresh = false,
+  }) async {
     if (!widget.controller.hasAccount) return;
+    final int resolvedDir;
+    if (direction != null) {
+      resolvedDir = direction;
+    } else if (path == _currentPath && !_searchMode) {
+      resolvedDir = 0;
+    } else if (_pathDepth(path) < _pathDepth(_currentPath)) {
+      resolvedDir = -1;
+    } else {
+      resolvedDir = 1;
+    }
+
+    final seq = ++_loadSeq;
+    final cached = forceRefresh ? null : _dirCache[path];
     setState(() {
+      _navDirection = resolvedDir;
       _loading = true;
       _error = null;
       _currentPath = path;
       _searchMode = false;
+      _selectedPaths.clear();
+      _fabExtended = true;
+      _entries = cached ?? const <FileEntryDto>[];
     });
     try {
       final res = await rust_api.listDirectory(
@@ -98,14 +170,15 @@ class _FilesPageState extends State<FilesPage> {
         sortField: _sortField,
         sortOrder: _sortOrder,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
+      _storeDirCache(res.path, res.entries);
       setState(() {
         _currentPath = res.path;
         _entries = res.entries;
         _loading = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = err.toString();
         _loading = false;
@@ -116,23 +189,27 @@ class _FilesPageState extends State<FilesPage> {
   Future<void> _runSearch(String keyword) async {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty) {
-      await _loadDirectory(_currentPath);
+      await _loadDirectory(_currentPath, direction: 0);
       return;
     }
+    final seq = ++_loadSeq;
     setState(() {
+      _navDirection = 0;
       _loading = true;
       _error = null;
       _searchMode = true;
+      _selectedPaths.clear();
+      _entries = const <FileEntryDto>[];
     });
     try {
       final res = await rust_api.searchFiles(keyword: trimmed);
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _entries = res;
         _loading = false;
       });
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _error = err.toString();
         _loading = false;
@@ -219,7 +296,7 @@ class _FilesPageState extends State<FilesPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('已创建文件夹：$name')));
-      await _loadDirectory(_currentPath);
+      await _loadDirectory(_currentPath, direction: 0, forceRefresh: true);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -269,14 +346,7 @@ class _FilesPageState extends State<FilesPage> {
                       title: const Text('在线预览'),
                       onTap: () {
                         Navigator.of(ctx).pop();
-                        Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => FilePreviewPage(
-                              entry: entry,
-                              controller: widget.controller,
-                            ),
-                          ),
-                        );
+                        _openEntryPreview(entry);
                       },
                     ),
                   ListTile(
@@ -300,7 +370,7 @@ class _FilesPageState extends State<FilesPage> {
                   ),
                   ListTile(
                     leading: const Icon(Icons.share_rounded),
-                    title: const Text('创建分享链接（7 天有效）'),
+                    title: const Text('创建分享链接'),
                     onTap: () async {
                       Navigator.of(ctx).pop();
                       await _createQuickShare(entry);
@@ -367,23 +437,171 @@ class _FilesPageState extends State<FilesPage> {
     );
   }
 
+  void _openEntryPreview(FileEntryDto entry) {
+    final siblingImages = entry.category == 'image'
+        ? _visibleEntries
+              .where((e) => !e.isDir && e.category == 'image')
+              .toList(growable: false)
+        : null;
+    final initialIdx = siblingImages == null
+        ? 0
+        : siblingImages
+              .indexWhere((e) => e.path == entry.path)
+              .clamp(0, siblingImages.length - 1);
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FilePreviewPage(
+          entry: entry,
+          controller: widget.controller,
+          siblingImages: siblingImages,
+          initialIndex: initialIdx,
+        ),
+      ),
+    );
+  }
+
   Future<void> _createQuickShare(FileEntryDto entry) async {
+    final created = await CreateShareSheet.show(
+      context,
+      paths: <String>[entry.path],
+      title: entry.name,
+    );
+    if (!mounted || created == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已生成分享（${created.expiryLabel} · 提取码 ${created.extractCode}）',
+        ),
+      ),
+    );
+  }
+
+  List<FileEntryDto> get _selectedEntries => _visibleEntries
+      .where((e) => _selectedPaths.contains(e.path))
+      .toList(growable: false);
+
+  Future<void> _batchDownload() async {
+    final targets = _selectedEntries;
+    if (targets.isEmpty) return;
+    var ok = 0;
+    for (final entry in targets) {
+      try {
+        await widget.controller.enqueueDownload(entry);
+        ok++;
+      } catch (_) {
+        // 单个入队失败时继续处理其余条目
+      }
+    }
+    if (!mounted) return;
+    HapticFeedback.lightImpact();
+    setState(_selectedPaths.clear);
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('已将 $ok/${targets.length} 项加入下载队列')));
+  }
+
+  Future<void> _batchShare() async {
+    final targets = _selectedEntries;
+    if (targets.isEmpty) return;
+    final title = targets.length == 1
+        ? targets.first.name
+        : '共 ${targets.length} 项文件';
+    final created = await CreateShareSheet.show(
+      context,
+      paths: targets.map((e) => e.path).toList(growable: false),
+      title: title,
+    );
+    if (!mounted || created == null) return;
+    setState(_selectedPaths.clear);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已生成分享（提取码 ${created.extractCode}）')),
+    );
+  }
+
+  Future<void> _batchMove() async {
+    final targets = _selectedEntries;
+    if (targets.isEmpty) return;
+    final excluded = targets.where((e) => e.isDir).map((e) => e.path).toSet();
+    final dest = await RemoteDirectoryPickerSheet.show(
+      context,
+      controller: widget.controller,
+      title: '移动 ${targets.length} 项至目标目录',
+      confirmLabel: '移动到此处',
+      initialPath: _currentPath,
+      excludedPaths: excluded,
+    );
+    if (dest == null || !mounted) return;
     try {
-      final created = await rust_api.createShare(
-        paths: <String>[entry.path],
-        expiryDays: 7,
+      await rust_api.moveEntries(
+        paths: targets.map((e) => e.path).toList(growable: false),
+        destDir: dest,
       );
-      await Clipboard.setData(ClipboardData(text: created.copyText));
       if (!mounted) return;
       HapticFeedback.lightImpact();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已创建分享并复制口令（提取码 ${created.extractCode}）')),
-      );
+      setState(_selectedPaths.clear);
+      _dirCache.remove(dest);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已移动 ${targets.length} 项至 $dest')));
+      await _loadDirectory(_currentPath, direction: 0, forceRefresh: true);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('创建分享失败：$err')));
+          .showSnackBar(SnackBar(content: Text('批量移动失败：$err')));
     }
+  }
+
+  Future<void> _batchDelete() async {
+    final targets = _selectedEntries;
+    if (targets.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('移入回收站'),
+        content: Text('确定将选中的 ${targets.length} 项移入百度网盘回收站吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('移入回收站'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await rust_api.deleteEntries(
+        paths: targets.map((e) => e.path).toList(growable: false),
+      );
+      if (!mounted) return;
+      HapticFeedback.lightImpact();
+      setState(_selectedPaths.clear);
+      _showDeletedSnackBar('已将 ${targets.length} 项移入回收站');
+      await _loadDirectory(_currentPath, direction: 0, forceRefresh: true);
+    } catch (err) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('批量删除失败：$err')));
+    }
+  }
+
+  void _showDeletedSnackBar(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(text),
+        action: SnackBarAction(
+          label: '去回收站',
+          onPressed: () {
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const RecycleBinPage()),
+            );
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _promptRename(FileEntryDto entry) async {
@@ -423,7 +641,7 @@ class _FilesPageState extends State<FilesPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('已重命名为：$newName')));
-      await _loadDirectory(_currentPath);
+      await _loadDirectory(_currentPath, direction: 0, forceRefresh: true);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -432,37 +650,24 @@ class _FilesPageState extends State<FilesPage> {
   }
 
   Future<void> _promptMove(FileEntryDto entry) async {
-    final textCtrl = TextEditingController(text: '/');
-    final dest = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('移动到目标目录'),
-        content: TextField(
-          controller: textCtrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: '例如 /资料/归档'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(textCtrl.text.trim()),
-            child: const Text('移动'),
-          ),
-        ],
-      ),
+    final dest = await RemoteDirectoryPickerSheet.show(
+      context,
+      controller: widget.controller,
+      title: '移动「${entry.name}」',
+      confirmLabel: '移动到此处',
+      initialPath: _currentPath,
+      excludedPaths: entry.isDir ? <String>{entry.path} : const <String>{},
     );
-    textCtrl.dispose();
     if (dest == null || dest.isEmpty || !mounted) return;
 
     try {
       await rust_api.moveEntries(paths: <String>[entry.path], destDir: dest);
       if (!mounted) return;
+      HapticFeedback.lightImpact();
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('已移动到：$dest')));
-      await _loadDirectory(_currentPath);
+      _dirCache.remove(dest);
+      await _loadDirectory(_currentPath, direction: 0, forceRefresh: true);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -493,9 +698,8 @@ class _FilesPageState extends State<FilesPage> {
     try {
       await rust_api.deleteEntries(paths: <String>[entry.path]);
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已移入回收站：${entry.name}')));
-      await _loadDirectory(_currentPath);
+      _showDeletedSnackBar('已移入回收站：${entry.name}');
+      await _loadDirectory(_currentPath, direction: 0, forceRefresh: true);
     } catch (err) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -510,151 +714,325 @@ class _FilesPageState extends State<FilesPage> {
     final hasAccount = widget.controller.hasAccount;
     final pinnedDirs = widget.controller.config?.pinnedDirs ?? const <String>[];
 
-    return PopScope(
-      canPop: _currentPath == '/' && !_searchMode,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (_searchMode) {
-          _searchController.clear();
-          unawaited(_loadDirectory(_currentPath));
-        } else if (_currentPath != '/') {
-          unawaited(_loadDirectory(_parentOf(_currentPath)));
-        }
-      },
-      child: Scaffold(
-        appBar: AppBar(
-          title: _searchMode
-              ? TextField(
-                  controller: _searchController,
-                  autofocus: true,
-                  textInputAction: TextInputAction.search,
-                  decoration: const InputDecoration(
-                    hintText: '搜索网盘文件...',
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    filled: false,
-                    contentPadding: EdgeInsets.zero,
+    final allVisibleSelected =
+        _visibleEntries.isNotEmpty &&
+        _visibleEntries.every((e) => _selectedPaths.contains(e.path));
+
+    return Scaffold(
+      appBar: _inSelectionMode
+          ? AppBar(
+              leading: IconButton(
+                tooltip: '退出多选',
+                icon: const Icon(Icons.close_rounded),
+                onPressed: () => setState(_selectedPaths.clear),
+              ),
+              title: Text(
+                '已选 ${_selectedPaths.length} 项',
+                style: textTheme.titleLarge?.tabular,
+              ),
+              actions: [
+                IconButton(
+                  tooltip: allVisibleSelected ? '取消全选' : '全选当前列表',
+                  icon: Icon(
+                    allVisibleSelected
+                        ? Icons.deselect_rounded
+                        : Icons.select_all_rounded,
                   ),
-                  onSubmitted: _runSearch,
-                )
-              : Row(
-                  children: [
-                    Image.asset(
-                      'assets/icons/app_logo.png',
-                      width: 26,
-                      height: 26,
-                    ),
-                    const SizedBox(width: AppSpacing.s),
-                    Expanded(
-                      child: Text(
-                        _currentPath == '/'
-                            ? 'PanDesk'
-                            : AppFormatters.basename(_currentPath),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
-                ),
-          leading: _searchMode
-              ? IconButton(
-                  tooltip: '退出搜索',
-                  icon: const Icon(Icons.arrow_back_rounded),
                   onPressed: () {
-                    _searchController.clear();
-                    unawaited(_loadDirectory(_currentPath));
+                    setState(() {
+                      if (allVisibleSelected) {
+                        _selectedPaths.clear();
+                      } else {
+                        _selectedPaths
+                          ..clear()
+                          ..addAll(_visibleEntries.map((e) => e.path));
+                      }
+                    });
                   },
-                )
-              : _currentPath != '/'
-              ? IconButton(
-                  tooltip: '返回上级目录',
-                  icon: const Icon(Icons.arrow_back_rounded),
-                  onPressed: () =>
-                      unawaited(_loadDirectory(_parentOf(_currentPath))),
-                )
-              : null,
-          actions: [
-            if (hasAccount && !_searchMode)
-              IconButton(
-                tooltip: '搜索文件',
-                icon: const Icon(Icons.search_rounded),
-                onPressed: () => setState(() => _searchMode = true),
-              ),
-            if (hasAccount)
-              IconButton(
-                tooltip: '回收站',
-                icon: const Icon(Icons.delete_outline_rounded),
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => const RecycleBinPage(),
+                ),
+              ],
+            )
+          : AppBar(
+              title: _searchMode
+                  ? TextField(
+                      key: const ValueKey<String>('search_input'),
+                      controller: _searchController,
+                      autofocus: true,
+                      textInputAction: TextInputAction.search,
+                      decoration: const InputDecoration(
+                        hintText: '搜索网盘文件...',
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        filled: false,
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                      onSubmitted: _runSearch,
+                    )
+                  : Row(
+                      children: [
+                        Image.asset(
+                          'assets/icons/app_logo.png',
+                          width: 26,
+                          height: 26,
+                        ),
+                        const SizedBox(width: AppSpacing.s),
+                        Expanded(
+                          child: AnimatedSwitcher(
+                            duration: AppMotion.resolveDuration(
+                              context,
+                              AppMotion.fast,
+                            ),
+                            layoutBuilder: (currentChild, previousChildren) =>
+                                Stack(
+                                  alignment: Alignment.centerLeft,
+                                  children: <Widget>[
+                                    ...previousChildren,
+                                    ?currentChild,
+                                  ],
+                                ),
+                            child: Text(
+                              _currentPath == '/'
+                                  ? 'PanDesk'
+                                  : AppFormatters.basename(_currentPath),
+                              key: ValueKey<String>(_currentPath),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  );
-                },
-              ),
-            if (hasAccount)
-              PopupMenuButton<String>(
-                tooltip: '排序方式',
-                icon: const Icon(Icons.sort_rounded),
-                onSelected: (value) {
-                  setState(() {
-                    if (_sortField == value) {
-                      _sortOrder = _sortOrder == 'asc' ? 'desc' : 'asc';
-                    } else {
-                      _sortField = value;
-                      _sortOrder = value == 'name' ? 'asc' : 'desc';
-                    }
-                  });
-                  unawaited(_loadDirectory(_currentPath));
-                },
-                itemBuilder: (_) => const <PopupMenuEntry<String>>[
-                  PopupMenuItem<String>(value: 'name', child: Text('按文件名排序')),
-                  PopupMenuItem<String>(
-                    value: 'modified_at',
-                    child: Text('按修改时间排序'),
+              leading: _searchMode
+                  ? IconButton(
+                      tooltip: '退出搜索',
+                      icon: const Icon(Icons.arrow_back_rounded),
+                      onPressed: () {
+                        _searchController.clear();
+                        unawaited(_loadDirectory(_currentPath, direction: 0));
+                      },
+                    )
+                  : _currentPath != '/'
+                  ? IconButton(
+                      tooltip: '返回上级目录',
+                      icon: const Icon(Icons.arrow_back_rounded),
+                      onPressed: () => unawaited(
+                        _loadDirectory(_parentOf(_currentPath), direction: -1),
+                      ),
+                    )
+                  : null,
+              actions: [
+                if (hasAccount && !_searchMode)
+                  IconButton(
+                    tooltip: '搜索文件',
+                    icon: const Icon(Icons.search_rounded),
+                    onPressed: () => setState(() => _searchMode = true),
                   ),
-                  PopupMenuItem<String>(value: 'size', child: Text('按文件大小排序')),
-                ],
+                if (hasAccount)
+                  IconButton(
+                    tooltip: '回收站',
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const RecycleBinPage(),
+                        ),
+                      );
+                    },
+                  ),
+                if (hasAccount)
+                  PopupMenuButton<String>(
+                    tooltip: '排序方式',
+                    icon: const Icon(Icons.sort_rounded),
+                    onSelected: (value) {
+                      setState(() {
+                        if (_sortField == value) {
+                          _sortOrder = _sortOrder == 'asc' ? 'desc' : 'asc';
+                        } else {
+                          _sortField = value;
+                          _sortOrder = value == 'name' ? 'asc' : 'desc';
+                        }
+                      });
+                      _dirCache.clear();
+                      unawaited(
+                        _loadDirectory(
+                          _currentPath,
+                          direction: 0,
+                          forceRefresh: true,
+                        ),
+                      );
+                    },
+                    itemBuilder: (_) => <PopupMenuEntry<String>>[
+                      _buildSortMenuItem('name', '按文件名排序', tokens),
+                      _buildSortMenuItem('modified_at', '按修改时间排序', tokens),
+                      _buildSortMenuItem('size', '按文件大小排序', tokens),
+                    ],
+                  ),
+              ],
+            ),
+      floatingActionButton: (hasAccount && !_inSelectionMode)
+          ? FloatingActionButton.extended(
+              onPressed: _showQuickCreateSheet,
+              isExtended: _fabExtended,
+              backgroundColor: tokens.accent,
+              foregroundColor: tokens.onAccent,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('上传 / 新建'),
+            )
+          : null,
+      bottomNavigationBar: _inSelectionMode
+          ? _buildBatchActionBar(tokens)
+          : null,
+      body: !hasAccount
+          ? EmptyStateView(
+              icon: Icons.cloud_queue_rounded,
+              title: '欢迎使用 PanDesk',
+              subtitle: '登录百度网盘账号后即可高速管理云端文件、多线程断点续传与端侧加密同步。',
+              actionLabel: '立即登录',
+              onAction: () async {
+                final msg = await LoginBottomSheet.show(
+                  context,
+                  widget.controller,
+                );
+                if (!context.mounted || msg == null) return;
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(SnackBar(content: Text(msg)));
+              },
+            )
+          : Column(
+              children: [
+                AnimatedSize(
+                  duration: AppMotion.resolveDuration(context, AppMotion.fast),
+                  curve: AppMotion.standard,
+                  alignment: Alignment.topCenter,
+                  child: (!_searchMode && _currentPath == '/')
+                      ? _buildMiniQuotaBar(tokens, textTheme)
+                      : const SizedBox.shrink(),
+                ),
+                if (!_searchMode) _buildBreadcrumbs(tokens, textTheme),
+                if (!_searchMode && pinnedDirs.isNotEmpty)
+                  _buildPinnedBar(pinnedDirs, tokens, textTheme),
+                _buildCategoryBar(tokens),
+                SizedBox(
+                  height: 2,
+                  child: AnimatedOpacity(
+                    opacity: (_loading && _entries.isNotEmpty) ? 1.0 : 0.0,
+                    duration: AppMotion.resolveDuration(
+                      context,
+                      AppMotion.fast,
+                    ),
+                    child: LinearProgressIndicator(
+                      minHeight: 2,
+                      backgroundColor: Colors.transparent,
+                      color: tokens.accent,
+                    ),
+                  ),
+                ),
+                Expanded(child: _buildAnimatedFileArea(tokens, textTheme)),
+              ],
+            ),
+    );
+  }
+
+  PopupMenuItem<String> _buildSortMenuItem(
+    String value,
+    String label,
+    AppTokens tokens,
+  ) {
+    final active = _sortField == value;
+    return PopupMenuItem<String>(
+      value: value,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: active ? tokens.accent : tokens.textPrimary,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
               ),
+            ),
+          ),
+          if (active)
+            Icon(
+              _sortOrder == 'asc'
+                  ? Icons.arrow_upward_rounded
+                  : Icons.arrow_downward_rounded,
+              size: 16,
+              color: tokens.accent,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBatchActionBar(AppTokens tokens) {
+    return Container(
+      decoration: BoxDecoration(
+        color: tokens.panel,
+        border: Border(top: BorderSide(color: tokens.borderHighlight)),
+      ),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.s,
+        vertical: AppSpacing.xs,
+      ),
+      child: SafeArea(
+        top: false,
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            _batchBarButton(
+              icon: Icons.download_rounded,
+              label: '下载',
+              color: tokens.textPrimary,
+              onTap: _batchDownload,
+            ),
+            _batchBarButton(
+              icon: Icons.share_rounded,
+              label: '分享',
+              color: tokens.textPrimary,
+              onTap: _batchShare,
+            ),
+            _batchBarButton(
+              icon: Icons.drive_file_move_rounded,
+              label: '移动',
+              color: tokens.textPrimary,
+              onTap: _batchMove,
+            ),
+            _batchBarButton(
+              icon: Icons.delete_outline_rounded,
+              label: '删除',
+              color: tokens.danger,
+              onTap: _batchDelete,
+            ),
           ],
         ),
-        floatingActionButton: hasAccount
-            ? FloatingActionButton.extended(
-                onPressed: _showQuickCreateSheet,
-                backgroundColor: tokens.accent,
-                foregroundColor: tokens.onAccent,
-                icon: const Icon(Icons.add_rounded),
-                label: const Text('上传 / 新建'),
-              )
-            : null,
-        body: !hasAccount
-            ? EmptyStateView(
-                icon: Icons.cloud_queue_rounded,
-                title: '欢迎使用 PanDesk',
-                subtitle: '登录百度网盘账号后即可高速管理云端文件、多线程断点续传与端侧加密同步。',
-                actionLabel: '立即登录',
-                onAction: () async {
-                  final msg = await LoginBottomSheet.show(
-                    context,
-                    widget.controller,
-                  );
-                  if (!context.mounted || msg == null) return;
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(SnackBar(content: Text(msg)));
-                },
-              )
-            : Column(
-                children: [
-                  if (!_searchMode && _currentPath == '/')
-                    _buildMiniQuotaBar(tokens, textTheme),
-                  if (!_searchMode) _buildBreadcrumbs(tokens, textTheme),
-                  if (!_searchMode && pinnedDirs.isNotEmpty)
-                    _buildPinnedBar(pinnedDirs, tokens, textTheme),
-                  _buildCategoryBar(tokens),
-                  Expanded(child: _buildFileList(tokens, textTheme)),
-                ],
-              ),
+      ),
+    );
+  }
+
+  Widget _batchBarButton({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: AppRadius.borderM,
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpacing.l,
+          vertical: AppSpacing.s,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 22, color: color),
+            const SizedBox(height: 2),
+            Text(label, style: TextStyle(fontSize: 11.5, color: color)),
+          ],
+        ),
       ),
     );
   }
@@ -877,6 +1255,51 @@ class _FilesPageState extends State<FilesPage> {
     );
   }
 
+  Widget _buildAnimatedFileArea(AppTokens tokens, TextTheme textTheme) {
+    final currentKey = ValueKey<String>(
+      '${_searchMode ? 'search' : 'dir'}:$_currentPath',
+    );
+    return ClipRect(
+      child: AnimatedSwitcher(
+        duration: AppMotion.resolveDuration(
+          context,
+          const Duration(milliseconds: 220),
+        ),
+        switchInCurve: AppMotion.decelerate,
+        switchOutCurve: AppMotion.accelerate,
+        layoutBuilder: (currentChild, previousChildren) => Stack(
+          alignment: Alignment.topCenter,
+          fit: StackFit.expand,
+          children: <Widget>[...previousChildren, ?currentChild],
+        ),
+        transitionBuilder: (child, animation) {
+          if (_navDirection == 0) {
+            return FadeTransition(opacity: animation, child: child);
+          }
+          final isIncoming = child.key == currentKey;
+          final beginOffset = isIncoming
+              ? Offset(0.06 * _navDirection, 0)
+              : Offset(-0.04 * _navDirection, 0);
+          return FadeTransition(
+            opacity: animation,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: beginOffset,
+                end: Offset.zero,
+              ).animate(animation),
+              child: child,
+            ),
+          );
+        },
+        child: Material(
+          key: currentKey,
+          type: MaterialType.transparency,
+          child: _buildFileList(tokens, textTheme),
+        ),
+      ),
+    );
+  }
+
   Widget _buildFileList(AppTokens tokens, TextTheme textTheme) {
     if (_loading && _entries.isEmpty) {
       return const Center(child: CircularProgressIndicator());
@@ -887,7 +1310,8 @@ class _FilesPageState extends State<FilesPage> {
         title: '目录加载失败',
         subtitle: _error!,
         actionLabel: '重试',
-        onAction: () => _loadDirectory(_currentPath),
+        onAction: () =>
+            _loadDirectory(_currentPath, direction: 0, forceRefresh: true),
       );
     }
     final items = _visibleEntries;
@@ -899,48 +1323,96 @@ class _FilesPageState extends State<FilesPage> {
       );
     }
 
-    return RefreshIndicator(
-      onRefresh: () => _searchMode
-          ? _runSearch(_searchController.text)
-          : _loadDirectory(_currentPath),
-      child: ListView.separated(
-        padding: const EdgeInsets.fromLTRB(0, AppSpacing.xs, 0, 88),
-        itemCount: items.length,
-        separatorBuilder: (_, _) => Divider(
-          height: 1,
-          thickness: 0.8,
-          indent: 68,
-          color: tokens.borderHairline,
-        ),
-        itemBuilder: (_, index) {
-          final entry = items[index];
-          return InkWell(
-            onTap: () {
-              if (entry.isDir) {
-                unawaited(_loadDirectory(entry.path));
-              } else {
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => FilePreviewPage(
-                      entry: entry,
-                      controller: widget.controller,
-                    ),
-                  ),
-                );
-              }
-            },
-            onLongPress: () => unawaited(_showEntryActions(entry)),
-            child: SizedBox(
-              height: 64,
-              child: Padding(
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        if (notification is ScrollUpdateNotification &&
+            notification.metrics.axis == Axis.vertical) {
+          final delta = notification.scrollDelta ?? 0;
+          if (delta > 6 && _fabExtended) {
+            setState(() => _fabExtended = false);
+          } else if (delta < -6 && !_fabExtended) {
+            setState(() => _fabExtended = true);
+          }
+        }
+        return false;
+      },
+      child: RefreshIndicator(
+        onRefresh: () => _searchMode
+            ? _runSearch(_searchController.text)
+            : _loadDirectory(_currentPath, direction: 0, forceRefresh: true),
+        child: ListView.separated(
+          padding: const EdgeInsets.fromLTRB(0, AppSpacing.xs, 0, 96),
+          itemCount: items.length,
+          separatorBuilder: (_, _) => Divider(
+            height: 1,
+            thickness: 0.8,
+            indent: 68,
+            color: tokens.borderHairline,
+          ),
+          itemBuilder: (_, index) {
+            final entry = items[index];
+            final selected = _selectedPaths.contains(entry.path);
+            return InkWell(
+              key: ValueKey<String>(entry.path),
+              splashColor: tokens.accent.withValues(alpha: 0.08),
+              highlightColor: tokens.surfaceHover.withValues(alpha: 0.45),
+              onTap: () {
+                if (_inSelectionMode) {
+                  HapticFeedback.selectionClick();
+                  setState(() {
+                    if (selected) {
+                      _selectedPaths.remove(entry.path);
+                    } else {
+                      _selectedPaths.add(entry.path);
+                    }
+                  });
+                } else if (entry.isDir) {
+                  unawaited(_loadDirectory(entry.path, direction: 1));
+                } else {
+                  _openEntryPreview(entry);
+                }
+              },
+              onLongPress: () {
+                HapticFeedback.mediumImpact();
+                setState(() {
+                  if (selected) {
+                    _selectedPaths.remove(entry.path);
+                  } else {
+                    _selectedPaths.add(entry.path);
+                  }
+                });
+              },
+              child: AnimatedContainer(
+                duration: AppMotion.resolveDuration(context, AppMotion.fast),
+                height: 64,
+                color: selected ? tokens.accentSoftBg : Colors.transparent,
                 padding: const EdgeInsets.symmetric(horizontal: AppSpacing.l),
                 child: Row(
                   children: [
-                    FileTypeBadge(
-                      category: entry.category,
-                      isDir: entry.isDir,
-                      isEncrypted: entry.isEncrypted,
-                      size: 40,
+                    Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        FileTypeBadge(
+                          category: entry.category,
+                          isDir: entry.isDir,
+                          isEncrypted: entry.isEncrypted,
+                          size: 40,
+                        ),
+                        if (selected)
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: tokens.accent,
+                              borderRadius: AppRadius.borderM,
+                            ),
+                            child: Icon(
+                              Icons.check_rounded,
+                              color: tokens.onAccent,
+                              size: 22,
+                            ),
+                          ),
+                      ],
                     ),
                     const SizedBox(width: AppSpacing.m),
                     Expanded(
@@ -972,20 +1444,21 @@ class _FilesPageState extends State<FilesPage> {
                         ],
                       ),
                     ),
-                    IconButton(
-                      tooltip: '更多操作',
-                      icon: Icon(
-                        Icons.more_vert_rounded,
-                        color: tokens.textSecondary,
+                    if (!_inSelectionMode)
+                      IconButton(
+                        tooltip: '更多操作',
+                        icon: Icon(
+                          Icons.more_vert_rounded,
+                          color: tokens.textSecondary,
+                        ),
+                        onPressed: () => unawaited(_showEntryActions(entry)),
                       ),
-                      onPressed: () => unawaited(_showEntryActions(entry)),
-                    ),
                   ],
                 ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }

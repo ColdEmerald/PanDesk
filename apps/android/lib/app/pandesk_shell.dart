@@ -9,7 +9,7 @@ import 'app_controller.dart';
 import 'theme/app_theme.dart';
 import 'theme/app_tokens.dart';
 
-/// PanDesk Android 移动端主外壳（Edge-to-Edge + 拇指区四栏底部导航 + 共享核心加载态）。
+/// PanDesk Android 移动端主外壳（Edge-to-Edge + 拇指区四栏底部导航 + 返回键分层拦截）。
 class PanDeskShell extends StatefulWidget {
   /// 构造主外壳。
   const PanDeskShell({super.key, required this.controller});
@@ -22,12 +22,47 @@ class PanDeskShell extends StatefulWidget {
 
 class _PanDeskShellState extends State<PanDeskShell> {
   int _tabIndex = 0;
+  DateTime? _lastBackPress;
+  double _contentOpacity = 1.0;
+  bool Function()? _filesBackHandler;
 
   void _selectTab(int index) {
     if (_tabIndex == index) return;
     HapticFeedback.selectionClick();
-    setState(() => _tabIndex = index);
+    setState(() {
+      _tabIndex = index;
+      _contentOpacity = 0.88;
+    });
     widget.controller.setTransferTabVisible(index == 1);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      setState(() => _contentOpacity = 1.0);
+    });
+  }
+
+  void _handlePopAttempt() {
+    if (_tabIndex == 0 && (_filesBackHandler?.call() ?? false)) {
+      return;
+    }
+    if (_tabIndex != 0) {
+      _selectTab(0);
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastBackPress == null ||
+        now.difference(_lastBackPress!) > const Duration(seconds: 2)) {
+      _lastBackPress = now;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('再按一次退出 PanDesk'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    SystemNavigator.pop();
   }
 
   @override
@@ -91,55 +126,74 @@ class _PanDeskShellState extends State<PanDeskShell> {
 
           final activeCount = widget.controller.activeTransferCount;
 
-          return Scaffold(
-            body: IndexedStack(
-              index: _tabIndex,
-              children: <Widget>[
-                FilesPage(controller: widget.controller),
-                TransfersPage(controller: widget.controller),
-                SharesPage(controller: widget.controller),
-                AccountSettingsPage(controller: widget.controller),
-              ],
-            ),
-            bottomNavigationBar: DecoratedBox(
-              decoration: BoxDecoration(
-                border: Border(
-                  top: BorderSide(color: tokens.borderSubtle, width: 1),
+          return PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (didPop) return;
+              _handlePopAttempt();
+            },
+            child: Scaffold(
+              body: AnimatedOpacity(
+                opacity: _contentOpacity,
+                duration: AppMotion.resolveDuration(
+                  context,
+                  const Duration(milliseconds: 150),
+                ),
+                curve: AppMotion.decelerate,
+                child: IndexedStack(
+                  index: _tabIndex,
+                  children: <Widget>[
+                    FilesPage(
+                      controller: widget.controller,
+                      registerBackHandler: (handler) =>
+                          _filesBackHandler = handler,
+                    ),
+                    TransfersPage(controller: widget.controller),
+                    SharesPage(controller: widget.controller),
+                    AccountSettingsPage(controller: widget.controller),
+                  ],
                 ),
               ),
-              child: NavigationBar(
-                selectedIndex: _tabIndex,
-                onDestinationSelected: _selectTab,
-                destinations: <NavigationDestination>[
-                  const NavigationDestination(
-                    icon: Icon(Icons.folder_outlined),
-                    selectedIcon: Icon(Icons.folder_rounded),
-                    label: '文件',
+              bottomNavigationBar: DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border(
+                    top: BorderSide(color: tokens.borderHighlight, width: 1),
                   ),
-                  NavigationDestination(
-                    icon: Badge(
-                      isLabelVisible: activeCount > 0,
-                      label: Text('$activeCount'),
-                      child: const Icon(Icons.swap_vert_outlined),
+                ),
+                child: NavigationBar(
+                  selectedIndex: _tabIndex,
+                  onDestinationSelected: _selectTab,
+                  destinations: <NavigationDestination>[
+                    const NavigationDestination(
+                      icon: Icon(Icons.folder_outlined),
+                      selectedIcon: Icon(Icons.folder_rounded),
+                      label: '文件',
                     ),
-                    selectedIcon: Badge(
-                      isLabelVisible: activeCount > 0,
-                      label: Text('$activeCount'),
-                      child: const Icon(Icons.swap_vert_rounded),
+                    NavigationDestination(
+                      icon: Badge(
+                        isLabelVisible: activeCount > 0,
+                        label: Text('$activeCount'),
+                        child: const Icon(Icons.swap_vert_outlined),
+                      ),
+                      selectedIcon: Badge(
+                        isLabelVisible: activeCount > 0,
+                        label: Text('$activeCount'),
+                        child: const Icon(Icons.swap_vert_rounded),
+                      ),
+                      label: '传输',
                     ),
-                    label: '传输',
-                  ),
-                  const NavigationDestination(
-                    icon: Icon(Icons.share_outlined),
-                    selectedIcon: Icon(Icons.share_rounded),
-                    label: '分享',
-                  ),
-                  const NavigationDestination(
-                    icon: Icon(Icons.person_outline_rounded),
-                    selectedIcon: Icon(Icons.person_rounded),
-                    label: '我的',
-                  ),
-                ],
+                    const NavigationDestination(
+                      icon: Icon(Icons.share_outlined),
+                      selectedIcon: Icon(Icons.share_rounded),
+                      label: '分享',
+                    ),
+                    const NavigationDestination(
+                      icon: Icon(Icons.person_outline_rounded),
+                      selectedIcon: Icon(Icons.person_rounded),
+                      label: '我的',
+                    ),
+                  ],
+                ),
               ),
             ),
           );
