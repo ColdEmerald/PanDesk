@@ -17,6 +17,10 @@ use gpui_kit::RenderImage;
 use pandesk_core::AccountId;
 use pandesk_core::AuthService;
 use pandesk_core::AuthSnapshot;
+use pandesk_core::BackupConfig;
+use pandesk_core::BackupManager;
+use pandesk_core::BackupRule;
+use pandesk_core::BackupRuleId;
 use pandesk_core::CloudDownloadAddOutcome;
 use pandesk_core::CloudDownloadTask;
 use pandesk_core::CoreError;
@@ -326,6 +330,33 @@ pub enum BackendCmd {
         account_id: AccountId,
         /// 可选的待续删路径列表（为空时仅刷新会话）。
         retry_delete_paths: Vec<RemotePath>,
+    },
+    /// 新增或更新自动备份规则。
+    SaveBackupRule {
+        /// 待保存的备份规则。
+        rule: BackupRule,
+    },
+    /// 启用或暂停单条自动备份规则。
+    ToggleBackupRule {
+        /// 规则 ID。
+        id: BackupRuleId,
+        /// 目标启用状态。
+        enabled: bool,
+    },
+    /// 删除自动备份规则。
+    DeleteBackupRule {
+        /// 规则 ID。
+        id: BackupRuleId,
+    },
+    /// 立即执行指定自动备份规则的增量扫描与上传入队。
+    RunBackupRuleNow {
+        /// 规则 ID。
+        id: BackupRuleId,
+    },
+    /// 更新后台自动备份全局调度配置。
+    UpdateBackupSchedule {
+        /// 最新备份调度配置。
+        config: BackupConfig,
     },
 }
 
@@ -697,6 +728,21 @@ pub enum BackendEvent {
         /// 是否来自后台静默轮询。
         silent: bool,
     },
+    /// 自动备份规则与状态快照更新。
+    BackupRulesUpdated {
+        /// 最新规则列表。
+        rules: Vec<BackupRule>,
+    },
+    /// 自动备份操作完成提示。
+    BackupActionDone {
+        /// 成功提示文案。
+        message: String,
+    },
+    /// 自动备份操作失败提示。
+    BackupFailed {
+        /// 脱敏错误消息。
+        message: String,
+    },
     /// 常规后台错误提示（不含敏感信息）。
     Error(String),
 }
@@ -745,6 +791,7 @@ impl BackendRuntime {
         folder_index: Arc<FolderIndexStore>,
         download_manager: Arc<DownloadManager>,
         upload_manager: Arc<UploadManager>,
+        backup_manager: Arc<BackupManager>,
     ) -> Result<(Self, BackendClient), std::io::Error> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
@@ -763,6 +810,42 @@ impl BackendRuntime {
         let um_for_sub = Arc::clone(&upload_manager);
         let tx_for_sub = event_tx.clone();
         let mut shutdown_for_sub = shutdown_rx.clone();
+        // 启动自动备份后台调度与规则状态订阅广播。
+        let bm_for_sched = Arc::clone(&backup_manager);
+        let shutdown_for_bm = shutdown_rx.clone();
+        runtime.spawn(async move {
+            bm_for_sched.start_scheduler(shutdown_for_bm);
+        });
+        let bm_for_sub = Arc::clone(&backup_manager);
+        let tx_for_bm = event_tx.clone();
+        let mut shutdown_for_bm_sub = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = bm_for_sub.subscribe();
+            let initial = bm_for_sub.rules();
+            let _ = tx_for_bm
+                .send(BackendEvent::BackupRulesUpdated { rules: initial })
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_bm_sub.changed() => {
+                        if changed.is_err() || *shutdown_for_bm_sub.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let rules = rx.borrow().clone();
+                        let _ = tx_for_bm
+                            .send(BackendEvent::BackupRulesUpdated { rules })
+                            .await;
+                    }
+                }
+            }
+        });
+
         runtime.spawn(async move {
             dm_for_sub.kick_scheduler();
             um_for_sub.kick_scheduler();
@@ -817,6 +900,42 @@ impl BackendRuntime {
         let idx_for_done = Arc::clone(&folder_index);
         let tx_for_done = event_tx.clone();
         let mut shutdown_for_done = shutdown_rx.clone();
+        // 启动自动备份后台调度与规则状态订阅广播。
+        let bm_for_sched = Arc::clone(&backup_manager);
+        let shutdown_for_bm = shutdown_rx.clone();
+        runtime.spawn(async move {
+            bm_for_sched.start_scheduler(shutdown_for_bm);
+        });
+        let bm_for_sub = Arc::clone(&backup_manager);
+        let tx_for_bm = event_tx.clone();
+        let mut shutdown_for_bm_sub = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = bm_for_sub.subscribe();
+            let initial = bm_for_sub.rules();
+            let _ = tx_for_bm
+                .send(BackendEvent::BackupRulesUpdated { rules: initial })
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_bm_sub.changed() => {
+                        if changed.is_err() || *shutdown_for_bm_sub.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let rules = rx.borrow().clone();
+                        let _ = tx_for_bm
+                            .send(BackendEvent::BackupRulesUpdated { rules })
+                            .await;
+                    }
+                }
+            }
+        });
+
         runtime.spawn(async move {
             let mut done_rx = um_for_done.subscribe_completed();
             loop {
@@ -852,6 +971,42 @@ impl BackendRuntime {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         }
+                    }
+                }
+            }
+        });
+
+        // 启动自动备份后台调度与规则状态订阅广播。
+        let bm_for_sched = Arc::clone(&backup_manager);
+        let shutdown_for_bm = shutdown_rx.clone();
+        runtime.spawn(async move {
+            bm_for_sched.start_scheduler(shutdown_for_bm);
+        });
+        let bm_for_sub = Arc::clone(&backup_manager);
+        let tx_for_bm = event_tx.clone();
+        let mut shutdown_for_bm_sub = shutdown_rx.clone();
+        runtime.spawn(async move {
+            let mut rx = bm_for_sub.subscribe();
+            let initial = bm_for_sub.rules();
+            let _ = tx_for_bm
+                .send(BackendEvent::BackupRulesUpdated { rules: initial })
+                .await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_for_bm_sub.changed() => {
+                        if changed.is_err() || *shutdown_for_bm_sub.borrow() {
+                            break;
+                        }
+                    }
+                    updated = rx.changed() => {
+                        if updated.is_err() {
+                            break;
+                        }
+                        let rules = rx.borrow().clone();
+                        let _ = tx_for_bm
+                            .send(BackendEvent::BackupRulesUpdated { rules })
+                            .await;
                     }
                 }
             }
@@ -2509,6 +2664,114 @@ impl BackendRuntime {
                                         }
                                     }
                                 });
+                            }
+                            BackendCmd::SaveBackupRule { rule } => {
+                                let bm = Arc::clone(&backup_manager);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match bm.upsert_rule(rule) {
+                                        Ok(saved) => {
+                                            let _ = tx
+                                                .send(BackendEvent::BackupActionDone {
+                                                    message: format!("已保存备份规则「{}」", saved.name),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::BackupFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::ToggleBackupRule { id, enabled } => {
+                                let bm = Arc::clone(&backup_manager);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match bm.toggle_rule(id, enabled) {
+                                        Ok(()) => {
+                                            let msg = if enabled {
+                                                "已启用该自动备份规则"
+                                            } else {
+                                                "已暂停该自动备份规则"
+                                            };
+                                            let _ = tx
+                                                .send(BackendEvent::BackupActionDone {
+                                                    message: msg.to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::BackupFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::DeleteBackupRule { id } => {
+                                let bm = Arc::clone(&backup_manager);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match bm.remove_rule(id) {
+                                        Ok(()) => {
+                                            let _ = tx
+                                                .send(BackendEvent::BackupActionDone {
+                                                    message: "已删除该自动备份规则（不会影响本地与云端文件）"
+                                                        .to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::BackupFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::RunBackupRuleNow { id } => {
+                                let bm = Arc::clone(&backup_manager);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    match bm.trigger_rule_now(id).await {
+                                        Ok(summary) => {
+                                            let message = if summary.enqueued_files > 0 {
+                                                format!(
+                                                    "备份规则「{}」扫描 {} 个文件，已将 {} 个新增/变更文件加入上传队列",
+                                                    summary.rule_name,
+                                                    summary.scanned_files,
+                                                    summary.enqueued_files
+                                                )
+                                            } else {
+                                                format!(
+                                                    "备份规则「{}」扫描 {} 个文件，全部已是最新无需上传",
+                                                    summary.rule_name, summary.scanned_files
+                                                )
+                                            };
+                                            let _ = tx
+                                                .send(BackendEvent::BackupActionDone { message })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::BackupFailed {
+                                                    message: err.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::UpdateBackupSchedule { config } => {
+                                backup_manager.update_schedule(config);
                             }
                         }
                     }

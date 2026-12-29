@@ -4,6 +4,7 @@
 //! 可直接被 Windows 桌面端依赖，并在后续阶段通过 `pandesk-ffi` 编译至 Android。
 
 mod auth;
+mod backup;
 mod baidu;
 mod cache;
 mod config;
@@ -27,6 +28,11 @@ pub use auth::QrSessionClient;
 pub use auth::SessionCredentials;
 pub use auth::login_with_cookie;
 pub use auth::parse_cookie_string;
+pub use backup::BackupFileFingerprint;
+pub use backup::BackupManager;
+pub use backup::BackupStore;
+pub use backup::MIN_BACKUP_POLL_INTERVAL_SECS;
+pub use backup::PersistedBackupState;
 pub use baidu::BaiduEndpoints;
 pub use baidu::CdnHostTracker;
 pub use baidu::ChunkUploadTarget;
@@ -149,6 +155,7 @@ pub use model::AccountSummary;
 pub use model::BackupMode;
 pub use model::BackupRule;
 pub use model::BackupRuleId;
+pub use model::BackupRunSummary;
 pub use model::BackupStatus;
 pub use model::CheckinOutcome;
 pub use model::CloudDownloadAddOutcome;
@@ -183,7 +190,10 @@ pub use model::TransferTask;
 pub use model::UndoStack;
 pub use model::UndoableFileOp;
 pub use model::VipLevel;
+pub use model::default_exclude_patterns;
 pub use model::format_share_copy_text;
+pub use model::matches_exclude_pattern;
+pub use model::parse_exclude_patterns;
 pub use model::parse_share_link;
 pub use model::rename_stem_byte_len;
 pub use secret::QrImageBytes;

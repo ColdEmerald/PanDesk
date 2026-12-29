@@ -26,6 +26,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::size;
 use pandesk_core::AppConfig;
 use pandesk_core::AuthService;
+use pandesk_core::BackupManager;
 use pandesk_core::DownloadManager;
 use pandesk_core::FileCredentialStore;
 use pandesk_core::FolderIndexStore;
@@ -76,6 +77,14 @@ fn resolve_uploads_path() -> PathBuf {
         dirs.data_local_dir().join("uploads.json")
     } else {
         PathBuf::from("uploads.json")
+    }
+}
+
+fn resolve_backups_path() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("com", "pandesk", "PanDesk") {
+        dirs.data_local_dir().join("backups.json")
+    } else {
+        PathBuf::from("backups.json")
     }
 }
 
@@ -238,12 +247,20 @@ fn main() {
         uploads_path,
         config.upload.clone(),
     );
+    let backups_path = resolve_backups_path();
+    let backup_manager = BackupManager::new(
+        Arc::clone(&auth_service),
+        Arc::clone(&upload_manager),
+        backups_path,
+        config.backup.clone(),
+    );
     let Ok((backend_runtime, backend_client)) = BackendRuntime::start(
         auth_service,
         Arc::clone(&preview_cache),
         Arc::clone(&folder_index),
         download_manager,
         upload_manager,
+        backup_manager,
     ) else {
         tracing::error!("无法初始化后台 Tokio 运行时，程序退出");
         return;

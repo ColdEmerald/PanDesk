@@ -60,6 +60,10 @@ use gpui_kit::px;
 use pandesk_core::AccountId;
 use pandesk_core::AppConfig;
 use pandesk_core::AppSnapshot;
+use pandesk_core::BackupMode;
+use pandesk_core::BackupRule;
+use pandesk_core::BackupRuleId;
+use pandesk_core::BackupStatus;
 use pandesk_core::CloudDownloadTask;
 use pandesk_core::CreatedShare;
 use pandesk_core::DailyQuestionOutcome;
@@ -90,7 +94,9 @@ use pandesk_core::UndoStack;
 use pandesk_core::UndoableFileOp;
 use pandesk_core::VipLevel;
 use pandesk_core::ZipPreviewEntry;
+use pandesk_core::default_exclude_patterns;
 use pandesk_core::fit_preview_box;
+use pandesk_core::parse_exclude_patterns;
 use pandesk_core::parse_share_link;
 use pandesk_core::rename_stem_byte_len;
 use pandesk_core::validate_entry_name;
@@ -294,6 +300,24 @@ pub struct PanDeskShell {
     pub cloud_dl_error: Option<String>,
     /// 离线下载活跃任务自动轮询节拍计数（每 3 秒静默刷新一次）。
     cloud_dl_poll_tick: u8,
+    /// 自动备份规则列表。
+    pub backup_rules: Vec<BackupRule>,
+    /// 自动备份规则编辑表单是否展开。
+    pub backup_editor_open: bool,
+    /// 当前正在编辑的规则 ID（`None` 表示新建规则）。
+    pub backup_editing_id: Option<BackupRuleId>,
+    /// 备份规则名称输入框。
+    pub backup_name_input: Entity<InputState>,
+    /// 备份本地目录输入框。
+    pub backup_local_dir_input: Entity<InputState>,
+    /// 备份网盘目标目录输入框。
+    pub backup_remote_dir_input: Entity<InputState>,
+    /// 备份排除规则输入框。
+    pub backup_exclude_input: Entity<InputState>,
+    /// 备份表单内联校验/保存错误。
+    pub backup_form_error: Option<String>,
+    /// 原生目录选择框异步回填的本地路径（下次渲染同步写入输入框）。
+    pending_backup_local_dir: Option<PathBuf>,
     /// 分享页当前视图标签。
     pub share_tab: ShareTab,
     /// 分享链接输入框（多行，完整保留百度网盘分享文案）。
@@ -471,6 +495,22 @@ impl PanDeskShell {
                 .placeholder("例如 / 或 /离线下载")
                 .default_value("/")
         });
+        let backup_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：学习资料 / 项目源码备份"));
+        let backup_local_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("点击右侧「选择文件夹」或输入本地目录路径")
+        });
+        let backup_remote_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 /PanDesk备份/学习资料")
+                .default_value("/PanDesk备份")
+        });
+        let default_excludes = default_exclude_patterns().join(", ");
+        let backup_exclude_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("逗号分隔，如 *.tmp, .git, node_modules")
+                .default_value(default_excludes)
+        });
         cx.subscribe_in(
             &cloud_dl_url_input,
             window,
@@ -559,6 +599,15 @@ impl PanDeskShell {
             cloud_dl_loaded_once: false,
             cloud_dl_error: None,
             cloud_dl_poll_tick: 0,
+            backup_rules: Vec::new(),
+            backup_editor_open: false,
+            backup_editing_id: None,
+            backup_name_input,
+            backup_local_dir_input,
+            backup_remote_dir_input,
+            backup_exclude_input,
+            backup_form_error: None,
+            pending_backup_local_dir: None,
             share_tab: ShareTab::default(),
             share_link_input,
             share_code_input,
@@ -1461,6 +1510,19 @@ impl PanDeskShell {
                     self.notice = Some(message);
                 }
             }
+            BackendEvent::BackupRulesUpdated { rules } => {
+                self.backup_rules = rules;
+            }
+            BackendEvent::BackupActionDone { message } => {
+                self.backup_form_error = None;
+                self.notice = Some(message);
+            }
+            BackendEvent::BackupFailed { message } => {
+                if self.backup_editor_open {
+                    self.backup_form_error = Some(message.clone());
+                }
+                self.notice = Some(message);
+            }
             BackendEvent::Error(message) => {
                 self.clearing_cache = false;
                 self.notice = Some(message);
@@ -2331,6 +2393,19 @@ impl PanDeskShell {
             || self.cloud_dl_url_input.focus_handle(cx).is_focused(window)
             || self
                 .cloud_dl_save_dir_input
+                .focus_handle(cx)
+                .is_focused(window)
+            || self.backup_name_input.focus_handle(cx).is_focused(window)
+            || self
+                .backup_local_dir_input
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .backup_remote_dir_input
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .backup_exclude_input
                 .focus_handle(cx)
                 .is_focused(window)
     }
@@ -3801,7 +3876,230 @@ impl PanDeskShell {
     /// 开关后台自动备份调度并持久化。
     pub fn set_backup_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.snapshot.config.backup.enabled = enabled;
-        self.persist_config("自动备份调度设置已保存", cx);
+        let _ = self.backend.send(BackendCmd::UpdateBackupSchedule {
+            config: self.snapshot.config.backup.clone(),
+        });
+        self.persist_config(
+            if enabled {
+                "已开启后台自动备份调度"
+            } else {
+                "已暂停后台自动备份调度"
+            },
+            cx,
+        );
+    }
+
+    /// 调整后台自动备份默认轮询间隔（秒）并持久化。
+    pub fn set_backup_poll_interval(&mut self, secs: u64, cx: &mut Context<Self>) {
+        self.snapshot.config.backup.poll_interval_secs = secs;
+        let _ = self.backend.send(BackendCmd::UpdateBackupSchedule {
+            config: self.snapshot.config.backup.clone(),
+        });
+        self.persist_config("自动备份轮询间隔已更新", cx);
+    }
+
+    /// 展开新建自动备份规则表单。
+    pub fn open_new_backup_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backup_editing_id = None;
+        self.backup_form_error = None;
+        self.backup_editor_open = true;
+        self.backup_name_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.backup_local_dir_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.backup_remote_dir_input.update(cx, |input, cx| {
+            input.set_value("/PanDesk备份".to_owned(), window, cx);
+        });
+        let default_excludes = default_exclude_patterns().join(", ");
+        self.backup_exclude_input.update(cx, |input, cx| {
+            input.set_value(default_excludes, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 展开编辑已有自动备份规则表单。
+    pub fn open_edit_backup_editor(
+        &mut self,
+        rule: &BackupRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backup_editing_id = Some(rule.id);
+        self.backup_form_error = None;
+        self.backup_editor_open = true;
+        let name = rule.name.clone();
+        let local_dir = rule.local_dir.clone();
+        let remote_dir = rule.remote_dir.as_str().to_owned();
+        let excludes = rule.exclude_patterns.join(", ");
+        self.backup_name_input
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.backup_local_dir_input
+            .update(cx, |input, cx| input.set_value(local_dir, window, cx));
+        self.backup_remote_dir_input
+            .update(cx, |input, cx| input.set_value(remote_dir, window, cx));
+        self.backup_exclude_input
+            .update(cx, |input, cx| input.set_value(excludes, window, cx));
+        cx.notify();
+    }
+
+    /// 收起自动备份规则编辑表单。
+    pub fn close_backup_editor(&mut self, cx: &mut Context<Self>) {
+        self.backup_editor_open = false;
+        self.backup_editing_id = None;
+        self.backup_form_error = None;
+        cx.notify();
+    }
+
+    /// 弹出系统原生目录选择框选取待备份本地目录。
+    pub fn pick_backup_local_dir(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择要自动备份的本地文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(selected) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |shell, cx| {
+                shell.pending_backup_local_dir = Some(selected);
+                shell.backup_form_error = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 校验并提交新建/编辑自动备份规则。
+    pub fn submit_backup_rule(&mut self, cx: &mut Context<Self>) {
+        let name = self.backup_name_input.read(cx).value().trim().to_owned();
+        let local_dir = self
+            .backup_local_dir_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let remote_raw = self
+            .backup_remote_dir_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let exclude_raw = self.backup_exclude_input.read(cx).value().to_string();
+
+        if name.is_empty() {
+            self.backup_form_error = Some("请填写规则名称".to_owned());
+            cx.notify();
+            return;
+        }
+        if local_dir.is_empty() {
+            self.backup_form_error = Some("请选择或输入本地文件夹路径".to_owned());
+            cx.notify();
+            return;
+        }
+        let remote_dir = match RemotePath::try_new(if remote_raw.is_empty() {
+            "/PanDesk备份".to_owned()
+        } else {
+            remote_raw
+        }) {
+            Ok(path) if !path.is_root() => path,
+            Ok(_) => {
+                self.backup_form_error =
+                    Some("请填写具体的网盘子目录（例如 /PanDesk备份/文档）".to_owned());
+                cx.notify();
+                return;
+            }
+            Err(err) => {
+                self.backup_form_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+
+        let existing = self
+            .backup_editing_id
+            .and_then(|id| self.backup_rules.iter().find(|r| r.id == id));
+        let rule = BackupRule {
+            id: self.backup_editing_id.unwrap_or_default(),
+            name,
+            account_id: existing
+                .and_then(|r| r.account_id.clone())
+                .or_else(|| self.last_active_account_id.clone()),
+            local_dir,
+            remote_dir,
+            mode: BackupMode::UploadOnly,
+            encrypt: existing.is_some_and(|r| r.encrypt),
+            enabled: existing.is_none_or(|r| r.enabled),
+            poll_interval_secs: existing.map_or(0, |r| r.poll_interval_secs),
+            exclude_patterns: parse_exclude_patterns(&exclude_raw),
+            status: BackupStatus::Idle,
+            last_sync_at: existing.and_then(|r| r.last_sync_at),
+            last_synced_files: existing.map_or(0, |r| r.last_synced_files),
+            total_tracked_files: existing.map_or(0, |r| r.total_tracked_files),
+            last_error: None,
+        };
+
+        match self.backend.send(BackendCmd::SaveBackupRule { rule }) {
+            Ok(()) => {
+                self.backup_editor_open = false;
+                self.backup_editing_id = None;
+                self.backup_form_error = None;
+            }
+            Err(msg) => {
+                self.backup_form_error = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 启用或暂停指定自动备份规则。
+    pub fn toggle_backup_rule(&mut self, id: BackupRuleId, enabled: bool, cx: &mut Context<Self>) {
+        if let Err(msg) = self
+            .backend
+            .send(BackendCmd::ToggleBackupRule { id, enabled })
+        {
+            self.notice = Some(msg.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// 立即执行指定自动备份规则的增量扫描与上传入队。
+    pub fn run_backup_rule_now(&mut self, id: BackupRuleId, cx: &mut Context<Self>) {
+        if self.snapshot.accounts.is_empty() {
+            self.set_notice("请先在「账号管理」登录百度网盘账号", cx);
+            return;
+        }
+        match self.backend.send(BackendCmd::RunBackupRuleNow { id }) {
+            Ok(()) => {
+                self.notice = Some("正在扫描本地目录并比对增量文件...".to_owned());
+            }
+            Err(msg) => {
+                self.notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 删除指定自动备份规则（不删除本地与云端文件）。
+    pub fn delete_backup_rule(&mut self, id: BackupRuleId, cx: &mut Context<Self>) {
+        if self.backup_editing_id == Some(id) {
+            self.backup_editor_open = false;
+            self.backup_editing_id = None;
+        }
+        if let Err(msg) = self.backend.send(BackendCmd::DeleteBackupRule { id }) {
+            self.notice = Some(msg.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// 跳转到「全部文件」页查看备份规则对应的云端目录。
+    pub fn open_backup_remote_dir(&mut self, remote_dir: RemotePath, cx: &mut Context<Self>) {
+        self.navigate_to(NavSection::Files, cx);
+        self.open_directory(remote_dir, cx);
     }
 
     /// 开关本地预览磁盘缓存并持久化。
@@ -6113,6 +6411,36 @@ impl Render for PanDeskShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_clear_cookie_input {
             self.reset_cookie_input(window, cx);
+        }
+        if let Some(selected_dir) = self.pending_backup_local_dir.take() {
+            let dir_str = selected_dir.display().to_string();
+            let folder_name = selected_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned);
+            self.backup_local_dir_input
+                .update(cx, |input, cx| input.set_value(dir_str, window, cx));
+            if let Some(name) = folder_name {
+                let current_name = self.backup_name_input.read(cx).value().trim().to_owned();
+                if current_name.is_empty() {
+                    let name_for_input = name.clone();
+                    self.backup_name_input.update(cx, |input, cx| {
+                        input.set_value(name_for_input, window, cx);
+                    });
+                }
+                let current_remote = self
+                    .backup_remote_dir_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                if current_remote.is_empty() || current_remote == "/PanDesk备份" {
+                    let suggested = format!("/PanDesk备份/{name}");
+                    self.backup_remote_dir_input.update(cx, |input, cx| {
+                        input.set_value(suggested, window, cx);
+                    });
+                }
+            }
         }
 
         let lightbox_overlay = self
