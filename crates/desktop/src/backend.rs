@@ -437,6 +437,8 @@ pub enum BackendCmd {
         remote_path: RemotePath,
         /// 文件名。
         file_name: String,
+        /// 同目录视频选集列表（供内置播放器右侧选集抽屉使用）。
+        playlist: Vec<pandesk_core::StreamPlaylistItem>,
         /// 用户自定义外置播放器路径（空字符串表示自动探测）。
         custom_player: String,
         /// 为 `true` 时仅生成本地流地址供剪贴板复制，不直接拉起播放器。
@@ -3638,6 +3640,7 @@ impl BackendRuntime {
                             BackendCmd::StreamVideoInPlayer {
                                 remote_path,
                                 file_name,
+                                playlist,
                                 custom_player,
                                 copy_only,
                                 builtin,
@@ -3647,7 +3650,11 @@ impl BackendRuntime {
                                 tokio::spawn(async move {
                                     if builtin && !copy_only {
                                         match proxy
-                                            .register_player_page(remote_path, file_name.clone())
+                                            .register_player_playlist(
+                                                remote_path,
+                                                file_name.clone(),
+                                                playlist,
+                                            )
                                             .await
                                         {
                                             Ok((player_url, stream_url)) => {

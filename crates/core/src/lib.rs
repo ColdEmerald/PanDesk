@@ -247,6 +247,7 @@ pub use store::MemoryCredentialStore;
 pub use store::StoredAccount;
 pub use store::StoredAccountsState;
 pub use stream_proxy::LocalStreamProxy;
+pub use stream_proxy::StreamPlaylistItem;
 pub use stream_proxy::infer_media_mime;
 pub use stream_proxy::is_audio_filename;
 pub use stream_proxy::is_video_filename;

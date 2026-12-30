@@ -2864,9 +2864,33 @@ impl PanDeskShell {
             format!("正在解析云端直链并启动外置播放器播放「{}」…", entry.name)
         });
         let custom_player = self.snapshot.config.external_player_path.clone();
+        let mut playlist: Vec<pandesk_core::StreamPlaylistItem> = if builtin && !copy_only {
+            self.snapshot
+                .files
+                .iter()
+                .filter(|e| {
+                    !e.is_dir && !e.is_encrypted && pandesk_core::is_video_filename(&e.name)
+                })
+                .map(|e| pandesk_core::StreamPlaylistItem {
+                    remote_path: e.path.clone(),
+                    file_name: e.name.clone(),
+                    size_bytes: e.size_bytes,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if builtin && !copy_only && !playlist.iter().any(|item| item.remote_path == entry.path) {
+            playlist.push(pandesk_core::StreamPlaylistItem {
+                remote_path: entry.path.clone(),
+                file_name: entry.name.clone(),
+                size_bytes: entry.size_bytes,
+            });
+        }
         if let Err(msg) = self.backend.send(BackendCmd::StreamVideoInPlayer {
             remote_path: entry.path,
             file_name: entry.name,
+            playlist,
             custom_player,
             copy_only,
             builtin,

@@ -310,3 +310,70 @@ async fn stream_proxy_slices_open_ended_range_when_cdn_rejects_unbounded_with_40
     let body = resp.bytes().await.expect("body");
     assert_eq!(body.as_ref(), payload.as_slice());
 }
+
+#[tokio::test]
+async fn stream_proxy_serves_playlist_api_and_episode_switching() {
+    let payload: Vec<u8> = (0..1024_u32).map(|i| (i % 173) as u8).collect();
+    let base = spawn_stream_mock_cdn(payload.clone()).await;
+
+    let store = Arc::new(MemoryCredentialStore::default());
+    let auth = Arc::new(AuthService::with_options(
+        store,
+        BaiduEndpoints::with_base_url(&base),
+        None,
+        false,
+        Duration::from_millis(50),
+    ));
+    let _ = auth
+        .import_cookie("BDUSS=PLAYLIST_BDUSS; STOKEN=PLAYLIST_STOKEN")
+        .await
+        .expect("login");
+
+    let proxy = LocalStreamProxy::new(Arc::clone(&auth));
+    let ep1 = pandesk_core::StreamPlaylistItem {
+        remote_path: RemotePath::try_new("/课程/第1讲.mp4").expect("p1"),
+        file_name: "第1讲.mp4".to_owned(),
+        size_bytes: 1024,
+    };
+    let ep2 = pandesk_core::StreamPlaylistItem {
+        remote_path: RemotePath::try_new("/课程/第2讲.mp4").expect("p2"),
+        file_name: "第2讲.mp4".to_owned(),
+        size_bytes: 1024,
+    };
+    let (player_url, _stream_url) = proxy
+        .register_player_playlist(
+            ep1.remote_path.clone(),
+            ep1.file_name.clone(),
+            vec![ep1, ep2],
+        )
+        .await
+        .expect("register playlist");
+
+    let (origin, token) = player_url.split_once("/player/").expect("player url");
+    let client = reqwest::Client::new();
+
+    // 1. 拉取选集列表 JSON，确认不含敏感凭据且包含两集。
+    let api_resp = client
+        .get(format!("{origin}/api/playlist/{token}"))
+        .send()
+        .await
+        .expect("playlist api");
+    assert_eq!(api_resp.status().as_u16(), 200);
+    let json: serde_json::Value = api_resp.json().await.expect("playlist json");
+    assert_eq!(json["currentIndex"].as_u64(), Some(0));
+    let items = json["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 2);
+    let ep2_stream = items[1]["streamUrl"].as_str().expect("ep2 url");
+    assert!(!ep2_stream.contains("BDUSS"));
+
+    // 2. 通过选集路由懒加载并读取第 2 集的 Range 切片。
+    let ep2_resp = client
+        .get(format!("{origin}{ep2_stream}"))
+        .header("Range", "bytes=64-127")
+        .send()
+        .await
+        .expect("ep2 range");
+    assert_eq!(ep2_resp.status().as_u16(), 206);
+    let slice = ep2_resp.bytes().await.expect("ep2 bytes");
+    assert_eq!(slice.as_ref(), &payload[64..=127]);
+}

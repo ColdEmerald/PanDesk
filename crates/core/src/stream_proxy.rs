@@ -50,9 +50,47 @@ const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 /// 单个上游 Range 子窗口上限（2 MiB，规避百度 P2SP CDN 大跨度/开放式 Range 403 拦截）。
 const MAX_UPSTREAM_RANGE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// 播放器同目录选集条目（仅含展示元数据与网盘路径，不向前端暴露 Cookie 或路径）。
+#[derive(Debug, Clone)]
+pub struct StreamPlaylistItem {
+    /// 网盘视频绝对路径。
+    pub remote_path: RemotePath,
+    /// 文件名。
+    pub file_name: String,
+    /// 文件字节大小。
+    pub size_bytes: u64,
+}
+
+#[derive(Clone)]
+struct EpisodeSlot {
+    remote_path: RemotePath,
+    file_name: String,
+    size_bytes: u64,
+    urls: Vec<String>,
+    auth_cookie: Option<SecretString>,
+    https_only: bool,
+    total_size: Option<u64>,
+    content_type: Option<String>,
+}
+
 #[derive(Clone)]
 struct StreamSession {
     token: String,
+    remote_path: RemotePath,
+    file_name: String,
+    urls: Vec<String>,
+    auth_cookie: SecretString,
+    https_only: bool,
+    total_size: Option<u64>,
+    content_type: Option<String>,
+    initial_index: usize,
+    playlist: Vec<EpisodeSlot>,
+}
+
+#[derive(Clone)]
+struct ActiveStreamTarget {
+    token: String,
+    episode_index: Option<usize>,
     remote_path: RemotePath,
     file_name: String,
     urls: Vec<String>,
@@ -119,13 +157,24 @@ impl LocalStreamProxy {
 
         let session = StreamSession {
             token: token.clone(),
-            remote_path,
-            file_name,
-            urls: dl_ctx.urls,
-            auth_cookie: dl_ctx.auth_cookie,
+            remote_path: remote_path.clone(),
+            file_name: file_name.clone(),
+            urls: dl_ctx.urls.clone(),
+            auth_cookie: dl_ctx.auth_cookie.clone(),
             https_only: dl_ctx.https_only,
             total_size: None,
             content_type: None,
+            initial_index: 0,
+            playlist: vec![EpisodeSlot {
+                remote_path,
+                file_name,
+                size_bytes: 0,
+                urls: dl_ctx.urls,
+                auth_cookie: Some(dl_ctx.auth_cookie),
+                https_only: dl_ctx.https_only,
+                total_size: None,
+                content_type: None,
+            }],
         };
         {
             let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -150,10 +199,78 @@ impl LocalStreamProxy {
         remote_path: RemotePath,
         file_name: String,
     ) -> Result<(String, String), CoreError> {
+        self.register_player_playlist(remote_path, file_name, Vec::new())
+            .await
+    }
+
+    /// 注册带同目录选集列表的桌面端内置 HTML5 播放器页面，返回 `(player_url, stream_url)`。
+    ///
+    /// # Errors
+    /// 账号未登录、解析云端直链失败或本地端口绑定失败时返回对应 `CoreError`。
+    pub async fn register_player_playlist(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+        playlist: Vec<StreamPlaylistItem>,
+    ) -> Result<(String, String), CoreError> {
         let (stream_url, token) = self
-            .register_stream_with_token(remote_path, file_name)
+            .register_stream_with_token(remote_path.clone(), file_name.clone())
             .await?;
         let port = self.ensure_started().await?;
+
+        {
+            let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(session) = guard.iter_mut().find(|s| s.token == token) {
+                let mut slots: Vec<EpisodeSlot> = if playlist.is_empty() {
+                    session.playlist.clone()
+                } else {
+                    playlist
+                        .into_iter()
+                        .map(|item| {
+                            let is_active = item.remote_path == remote_path;
+                            EpisodeSlot {
+                                remote_path: item.remote_path,
+                                file_name: item.file_name,
+                                size_bytes: item.size_bytes,
+                                urls: if is_active {
+                                    session.urls.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                                auth_cookie: if is_active {
+                                    Some(session.auth_cookie.clone())
+                                } else {
+                                    None
+                                },
+                                https_only: session.https_only,
+                                total_size: None,
+                                content_type: None,
+                            }
+                        })
+                        .collect()
+                };
+
+                let init_idx =
+                    if let Some(pos) = slots.iter().position(|ep| ep.remote_path == remote_path) {
+                        pos
+                    } else {
+                        slots.push(EpisodeSlot {
+                            remote_path: remote_path.clone(),
+                            file_name: file_name.clone(),
+                            size_bytes: 0,
+                            urls: session.urls.clone(),
+                            auth_cookie: Some(session.auth_cookie.clone()),
+                            https_only: session.https_only,
+                            total_size: None,
+                            content_type: None,
+                        });
+                        slots.len() - 1
+                    };
+                session.initial_index = init_idx;
+                session.playlist = slots;
+            }
+        }
+
         Ok((
             format!("http://127.0.0.1:{port}/player/{token}"),
             stream_url,
@@ -424,14 +541,69 @@ async fn handle_player_connection(
         return;
     }
 
-    let token = path_only
-        .strip_prefix("/stream/")
+    if let Some(api_token) = path_only
+        .strip_prefix("/api/playlist/")
         .and_then(|rest| rest.split('/').next())
-        .unwrap_or("");
+    {
+        let found = {
+            let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.iter().find(|s| s.token == api_token).cloned()
+        };
+        let Some(active) = found else {
+            write_simple_status(&mut socket, 404, "Not Found").await;
+            return;
+        };
+        let items: Vec<serde_json::Value> = active
+            .playlist
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let encoded = percent_encode_filename(&slot.file_name);
+                serde_json::json!({
+                    "index": idx,
+                    "name": slot.file_name,
+                    "sizeBytes": slot.size_bytes,
+                    "streamUrl": format!("/stream/{}/ep/{idx}/{encoded}", active.token),
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "currentIndex": active.initial_index,
+            "items": items,
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        if !is_head {
+            let _ = socket.write_all(body.as_bytes()).await;
+        }
+        let _ = socket.flush().await;
+        return;
+    }
+
+    let Some(rest) = path_only.strip_prefix("/stream/") else {
+        write_simple_status(&mut socket, 404, "Not Found").await;
+        return;
+    };
+    let mut segs = rest.split('/');
+    let token = segs.next().unwrap_or("");
     if token.is_empty() {
         write_simple_status(&mut socket, 404, "Not Found").await;
         return;
     }
+    let episode_index = match (segs.next(), segs.next()) {
+        (Some("ep"), Some(idx_raw)) => match idx_raw.parse::<usize>() {
+            Ok(idx) => Some(idx),
+            Err(_) => {
+                write_simple_status(&mut socket, 400, "Bad Request").await;
+                return;
+            }
+        },
+        _ => None,
+    };
 
     let range_header = lines.find_map(|line| {
         let (k, v) = line.split_once(':')?;
@@ -444,13 +616,74 @@ async fn handle_player_connection(
         None
     });
 
-    let mut session = {
+    let found_session = {
         let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
         guard.iter().find(|s| s.token == token).cloned()
     };
-    let Some(mut active) = session.take() else {
+    let Some(session) = found_session else {
         write_simple_status(&mut socket, 404, "Not Found").await;
         return;
+    };
+
+    let mut active = if let Some(ep_idx) = episode_index {
+        let Some(slot) = session.playlist.get(ep_idx).cloned() else {
+            write_simple_status(&mut socket, 404, "Not Found").await;
+            return;
+        };
+        let (urls, auth_cookie, https_only) = if !slot.urls.is_empty() && slot.auth_cookie.is_some()
+        {
+            (
+                slot.urls,
+                slot.auth_cookie
+                    .unwrap_or_else(|| session.auth_cookie.clone()),
+                slot.https_only,
+            )
+        } else {
+            let Ok(fresh) = auth_service
+                .locate_active_download_context(&slot.remote_path)
+                .await
+            else {
+                warn!(ep_idx, "懒加载选集直链失败");
+                write_simple_status(&mut socket, 502, "Bad Gateway").await;
+                return;
+            };
+            if fresh.urls.is_empty() {
+                write_simple_status(&mut socket, 502, "Bad Gateway").await;
+                return;
+            }
+            let mut guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(sess) = guard.iter_mut().find(|s| s.token == token)
+                && let Some(ep_slot) = sess.playlist.get_mut(ep_idx)
+            {
+                ep_slot.urls.clone_from(&fresh.urls);
+                ep_slot.auth_cookie = Some(fresh.auth_cookie.clone());
+                ep_slot.https_only = fresh.https_only;
+            }
+            (fresh.urls, fresh.auth_cookie, fresh.https_only)
+        };
+        ActiveStreamTarget {
+            token: session.token,
+            episode_index: Some(ep_idx),
+            remote_path: slot.remote_path,
+            file_name: slot.file_name,
+            urls,
+            auth_cookie,
+            https_only,
+            total_size: slot.total_size,
+            content_type: slot.content_type,
+        }
+    } else {
+        ActiveStreamTarget {
+            token: session.token,
+            episode_index: None,
+            remote_path: session.remote_path,
+            file_name: session.file_name,
+            urls: session.urls,
+            auth_cookie: session.auth_cookie,
+            https_only: session.https_only,
+            total_size: session.total_size,
+            content_type: session.content_type,
+        }
     };
 
     let Ok(client) = auth_service.http1_client() else {
@@ -603,7 +836,7 @@ async fn probe_stream_meta(
     client: &Client,
     auth_service: &Arc<AuthService>,
     sessions: &Arc<Mutex<VecDeque<StreamSession>>>,
-    active: &mut StreamSession,
+    active: &mut ActiveStreamTarget,
 ) -> Option<(u64, String)> {
     let resp = fetch_bounded_window(client, auth_service, sessions, active, "bytes=0-0").await?;
     let total_size = resp
@@ -629,8 +862,15 @@ async fn probe_stream_meta(
     active.content_type = Some(content_type.clone());
     let mut guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(slot) = guard.iter_mut().find(|s| s.token == active.token) {
-        slot.total_size = Some(total_size);
-        slot.content_type = Some(content_type.clone());
+        if let Some(ep_idx) = active.episode_index {
+            if let Some(ep) = slot.playlist.get_mut(ep_idx) {
+                ep.total_size = Some(total_size);
+                ep.content_type = Some(content_type.clone());
+            }
+        } else {
+            slot.total_size = Some(total_size);
+            slot.content_type = Some(content_type.clone());
+        }
     }
     Some((total_size, content_type))
 }
@@ -639,7 +879,7 @@ async fn fetch_bounded_window(
     client: &Client,
     auth_service: &Arc<AuthService>,
     sessions: &Arc<Mutex<VecDeque<StreamSession>>>,
-    active: &mut StreamSession,
+    active: &mut ActiveStreamTarget,
     range_header: &str,
 ) -> Option<reqwest::Response> {
     for refresh_round in 0..2 {
@@ -681,8 +921,15 @@ async fn fetch_bounded_window(
             active.auth_cookie = fresh.auth_cookie;
             let mut guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = guard.iter_mut().find(|s| s.token == active.token) {
-                slot.urls.clone_from(&active.urls);
-                slot.auth_cookie = active.auth_cookie.clone();
+                if let Some(ep_idx) = active.episode_index {
+                    if let Some(ep) = slot.playlist.get_mut(ep_idx) {
+                        ep.urls.clone_from(&active.urls);
+                        ep.auth_cookie = Some(active.auth_cookie.clone());
+                    }
+                } else {
+                    slot.urls.clone_from(&active.urls);
+                    slot.auth_cookie = active.auth_cookie.clone();
+                }
             }
         }
     }
