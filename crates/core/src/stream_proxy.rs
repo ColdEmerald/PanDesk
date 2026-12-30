@@ -35,6 +35,9 @@ use crate::error::CoreError;
 use crate::model::RemotePath;
 use crate::secret::SecretString;
 
+/// 内嵌 Deep Pool 深色 HTML5 视频播放器单文件页面（零外部 CDN）。
+const PLAYER_UI_HTML: &str = include_str!("player_ui.html");
+
 /// 内存中最多保留的近期活跃视频流会话数（LRU 淘汰）。
 const MAX_STREAM_SESSIONS: usize = 8;
 
@@ -81,6 +84,20 @@ impl LocalStreamProxy {
         remote_path: RemotePath,
         file_name: String,
     ) -> Result<String, CoreError> {
+        self.register_stream_with_token(remote_path, file_name)
+            .await
+            .map(|(url, _)| url)
+    }
+
+    /// 注册本地回环音视频流会话并同时返回 `(stream_url, token)`，供退出页面时显式销毁会话。
+    ///
+    /// # Errors
+    /// 账号未登录、解析云端直链失败或本地回环端口绑定失败时返回对应 `CoreError`。
+    pub async fn register_stream_with_token(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+    ) -> Result<(String, String), CoreError> {
         let dl_ctx = self
             .auth_service
             .locate_active_download_context(&remote_path)
@@ -111,9 +128,35 @@ impl LocalStreamProxy {
             guard.push_back(session);
         }
 
-        Ok(format!(
-            "http://127.0.0.1:{port}/stream/{token}/{encoded_name}"
+        Ok((
+            format!("http://127.0.0.1:{port}/stream/{token}/{encoded_name}"),
+            token,
         ))
+    }
+
+    /// 注册桌面端内置 HTML5 播放器页面，返回 `(player_url, stream_url)`。
+    ///
+    /// # Errors
+    /// 账号未登录、解析云端直链失败或本地端口绑定失败时返回对应 `CoreError`。
+    pub async fn register_player_page(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+    ) -> Result<(String, String), CoreError> {
+        let (stream_url, token) = self
+            .register_stream_with_token(remote_path, file_name)
+            .await?;
+        let port = self.ensure_started().await?;
+        Ok((
+            format!("http://127.0.0.1:{port}/player/{token}"),
+            stream_url,
+        ))
+    }
+
+    /// 显式销毁指定的音视频流会话令牌，立即拒绝后续 Range 请求。
+    pub fn revoke_stream_token(&self, token: &str) {
+        let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|s| s.token != token);
     }
 
     async fn ensure_started(self: &Arc<Self>) -> Result<u16, CoreError> {
@@ -176,7 +219,21 @@ pub fn is_video_filename(name: &str) -> bool {
     )
 }
 
-fn infer_media_mime(name: &str) -> &'static str {
+/// 判断文件名是否为常见可流式播放的音频格式。
+#[must_use]
+pub fn is_audio_filename(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "flac" | "wav" | "m4a" | "ogg" | "aac" | "opus" | "wma"
+    )
+}
+
+/// 依据文件扩展名推断音视频 MIME 类型。
+#[must_use]
+pub fn infer_media_mime(name: &str) -> &'static str {
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -330,6 +387,36 @@ async fn handle_player_connection(
     };
 
     let path_only = target.split('?').next().unwrap_or("");
+    if let Some(player_token) = path_only
+        .strip_prefix("/player/")
+        .and_then(|rest| rest.split('/').next())
+    {
+        let found = {
+            let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.iter().find(|s| s.token == player_token).cloned()
+        };
+        let Some(active) = found else {
+            write_simple_status(&mut socket, 404, "Not Found").await;
+            return;
+        };
+        let encoded_name = percent_encode_filename(&active.file_name);
+        let stream_path = format!("/stream/{}/{encoded_name}", active.token);
+        let escaped_title = escape_html_text(&active.file_name);
+        let html = PLAYER_UI_HTML
+            .replace("{{TITLE}}", &escaped_title)
+            .replace("{{STREAM_URL}}", &stream_path);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            html.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        if !is_head {
+            let _ = socket.write_all(html.as_bytes()).await;
+        }
+        let _ = socket.flush().await;
+        return;
+    }
+
     let token = path_only
         .strip_prefix("/stream/")
         .and_then(|rest| rest.split('/').next())
@@ -461,4 +548,33 @@ async fn handle_player_connection(
         }
     }
     let _ = socket.flush().await;
+}
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_audio_and_video_mime_types() {
+        assert!(is_video_filename("movie.MKV"));
+        assert!(is_audio_filename("song.flac"));
+        assert!(!is_audio_filename("notes.pdf"));
+        assert_eq!(infer_media_mime("clip.mp4"), "video/mp4");
+        assert_eq!(infer_media_mime("track.flac"), "audio/flac");
+    }
 }

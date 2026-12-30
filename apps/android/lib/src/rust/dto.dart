@@ -345,6 +345,42 @@ class DirectoryListingDto {
           switchEpoch == other.switchEpoch;
 }
 
+/// 文档实时预览 HTML 结果 DTO（DOCX / XLSX / XLS / PPTX / Markdown）。
+class DocumentPreviewDto {
+  /// 完整可直接加载进 WebView 的安全 HTML（含 CSP 与深浅色样式）。
+  final String html;
+
+  /// 工作表名称列表（仅表格文件非空）。
+  final List<String> sheets;
+
+  /// 是否发生安全行数/体积截断。
+  final bool truncated;
+
+  /// 可选提示信息。
+  final String? notice;
+
+  const DocumentPreviewDto({
+    required this.html,
+    required this.sheets,
+    required this.truncated,
+    this.notice,
+  });
+
+  @override
+  int get hashCode =>
+      html.hashCode ^ sheets.hashCode ^ truncated.hashCode ^ notice.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DocumentPreviewDto &&
+          runtimeType == other.runtimeType &&
+          html == other.html &&
+          sheets == other.sheets &&
+          truncated == other.truncated &&
+          notice == other.notice;
+}
+
 /// 网盘文件或文件夹条目 DTO。
 class FileEntryDto {
   /// 百度网盘唯一文件 ID。
@@ -469,6 +505,36 @@ class FilePreviewDto {
           textContent == other.textContent &&
           truncated == other.truncated &&
           message == other.message;
+}
+
+/// 本地回环音视频流会话 DTO（直连 `LocalStreamProxy`，绝不含 Cookie）。
+class MediaStreamDto {
+  /// 本地回环流地址（形如 `http://127.0.0.1:<port>/stream/<token>/<name>`）。
+  final String streamUrl;
+
+  /// 会话令牌（退出播放页时传给 `revoke_media_stream` 释放资源）。
+  final String token;
+
+  /// 推断的音视频 MIME 类型。
+  final String mimeType;
+
+  const MediaStreamDto({
+    required this.streamUrl,
+    required this.token,
+    required this.mimeType,
+  });
+
+  @override
+  int get hashCode => streamUrl.hashCode ^ token.hashCode ^ mimeType.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MediaStreamDto &&
+          runtimeType == other.runtimeType &&
+          streamUrl == other.streamUrl &&
+          token == other.token &&
+          mimeType == other.mimeType;
 }
 
 /// 移动端启动初始化快照 DTO。

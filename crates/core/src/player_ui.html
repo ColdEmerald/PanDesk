@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{TITLE}} - PanDesk 播放器</title>
+<style>
+  :root {
+    --bg: #0f1114;
+    --panel: rgba(21, 24, 28, 0.88);
+    --surface: rgba(29, 33, 39, 0.92);
+    --border: rgba(255, 255, 255, 0.10);
+    --text: #eef2f7;
+    --dim: #9aa4b2;
+    --accent: #4f8ef7;
+    --danger: #e85d5d;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #000; color: var(--text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  }
+  #stage {
+    position: relative; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    background: #000;
+  }
+  video {
+    width: 100%; height: 100%;
+    object-fit: contain;
+    outline: none;
+    background: #000;
+  }
+  video.fit-cover { object-fit: cover; }
+  video.fit-fill { object-fit: fill; }
+  .topbar {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: 14px 18px 28px;
+    background: linear-gradient(180deg, rgba(15,17,20,0.88) 0%, transparent 100%);
+    display: flex; align-items: center; justify-content: space-between;
+    transition: opacity .2s ease;
+    pointer-events: none;
+  }
+  .topbar .title {
+    font-size: 14px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 78%;
+  }
+  .topbar .hint {
+    font-size: 11px; color: var(--dim);
+    background: rgba(255,255,255,0.08);
+    padding: 3px 8px; border-radius: 6px;
+  }
+  .controls {
+    position: absolute; bottom: 0; left: 0; right: 0;
+    padding: 28px 16px 14px;
+    background: linear-gradient(0deg, rgba(15,17,20,0.92) 0%, transparent 100%);
+    transition: opacity .2s ease;
+  }
+  .hidden { opacity: 0 !important; pointer-events: none !important; }
+  .progress-wrap {
+    position: relative; height: 18px;
+    display: flex; align-items: center; cursor: pointer;
+    margin-bottom: 6px;
+  }
+  .track {
+    position: relative; width: 100%; height: 4px;
+    background: rgba(255,255,255,0.18); border-radius: 99px;
+    transition: height .12s ease;
+  }
+  .progress-wrap:hover .track { height: 6px; }
+  .buffered, .played {
+    position: absolute; top: 0; left: 0; height: 100%; border-radius: 99px;
+  }
+  .buffered { background: rgba(255,255,255,0.32); width: 0%; }
+  .played { background: var(--accent); width: 0%; }
+  .thumb {
+    position: absolute; top: 50%; width: 12px; height: 12px;
+    margin-left: -6px; transform: translateY(-50%) scale(0);
+    border-radius: 50%; background: #fff;
+    box-shadow: 0 0 0 3px rgba(79,142,247,0.35);
+    transition: transform .12s ease;
+  }
+  .progress-wrap:hover .thumb { transform: translateY(-50%) scale(1); }
+  .hover-tip {
+    position: absolute; bottom: 20px; transform: translateX(-50%);
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 2px 6px; border-radius: 5px; font-size: 11px;
+    font-variant-numeric: tabular-nums; display: none; pointer-events: none;
+  }
+  .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .left, .right { display: flex; align-items: center; gap: 8px; }
+  button, select {
+    background: rgba(255,255,255,0.08);
+    color: var(--text);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    height: 30px; padding: 0 10px;
+    font-size: 12px; cursor: pointer;
+    outline: none;
+  }
+  button:hover, select:hover { background: rgba(255,255,255,0.16); border-color: var(--border); }
+  button.primary { background: rgba(79,142,247,0.22); border-color: rgba(79,142,247,0.45); color: #8cb7ff; }
+  .time {
+    font-size: 12px; color: var(--dim);
+    font-variant-numeric: tabular-nums;
+    margin-left: 4px;
+  }
+  input[type="range"].vol {
+    width: 78px; accent-color: var(--accent); cursor: pointer;
+  }
+  #osd {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    background: var(--panel); border: 1px solid var(--border);
+    padding: 10px 16px; border-radius: 10px;
+    font-size: 14px; font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    opacity: 0; pointer-events: none; transition: opacity .15s ease;
+  }
+  #osd.show { opacity: 1; }
+  #fallback {
+    position: absolute; inset: 0;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(15,17,20,0.92);
+    padding: 24px;
+  }
+  #fallback.show { display: flex; }
+  .fb-card {
+    max-width: 460px; width: 100%;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 22px; text-align: center;
+  }
+  .fb-card h3 { margin: 0 0 8px; font-size: 16px; color: var(--text); }
+  .fb-card p { margin: 0 0 16px; font-size: 13px; color: var(--dim); line-height: 1.5; }
+  .fb-actions { display: flex; justify-content: center; gap: 10px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" src="{{STREAM_URL}}" autoplay playsinline preload="metadata"></video>
+  <div class="topbar" id="topbar">
+    <div class="title">{{TITLE}}</div>
+    <div class="hint">Space 播放 · ←/→ 快进 · C/X 倍速 · F 全屏</div>
+  </div>
+  <div id="osd"></div>
+  <div id="fallback">
+    <div class="fb-card">
+      <h3 id="fb-title">当前视频编码暂不被系统内核支持</h3>
+      <p id="fb-desc">该封装或编码（例如 HEVC / 特殊 MKV / AC-3）无法直接由 WebView2 硬解。请复制本地回环流地址并在 PotPlayer / mpv / VLC 中打开播放（零 Cookie 泄露）。</p>
+      <div class="fb-actions">
+        <button class="primary" id="btn-copy-url">复制本地流地址</button>
+        <button id="btn-dismiss-fb">继续尝试播放</button>
+      </div>
+    </div>
+  </div>
+  <div class="controls" id="controls">
+    <div class="progress-wrap" id="pwrap">
+      <div class="hover-tip" id="htip">00:00</div>
+      <div class="track">
+        <div class="buffered" id="buf"></div>
+        <div class="played" id="played"></div>
+        <div class="thumb" id="thumb"></div>
+      </div>
+    </div>
+    <div class="row">
+      <div class="left">
+        <button id="btn-play" title="播放 / 暂停 (Space)">暂停</button>
+        <button id="btn-back" title="快退 5 秒 (←)">-5s</button>
+        <button id="btn-fwd" title="快进 5 秒 (→)">+5s</button>
+        <span class="time" id="time">00:00 / 00:00</span>
+      </div>
+      <div class="right">
+        <button id="btn-mute" title="静音 (M)">音量</button>
+        <input class="vol" id="vol" type="range" min="0" max="1" step="0.02" value="1" />
+        <select id="speed" title="播放倍速 (C/X/Z)">
+          <option value="0.5">0.5x</option>
+          <option value="0.75">0.75x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.25">1.25x</option>
+          <option value="1.5">1.5x</option>
+          <option value="2">2.0x</option>
+          <option value="3">3.0x</option>
+        </select>
+        <button id="btn-fit" title="画面比例">适应</button>
+        <button id="btn-pip" title="画中画 (P)">画中画</button>
+        <button id="btn-fs" title="全屏 (F)">全屏</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const v = document.getElementById('v');
+  const stage = document.getElementById('stage');
+  const topbar = document.getElementById('topbar');
+  const controls = document.getElementById('controls');
+  const btnPlay = document.getElementById('btn-play');
+  const btnBack = document.getElementById('btn-back');
+  const btnFwd = document.getElementById('btn-fwd');
+  const btnMute = document.getElementById('btn-mute');
+  const vol = document.getElementById('vol');
+  const speed = document.getElementById('speed');
+  const btnFit = document.getElementById('btn-fit');
+  const btnPip = document.getElementById('btn-pip');
+  const btnFs = document.getElementById('btn-fs');
+  const timeEl = document.getElementById('time');
+  const pwrap = document.getElementById('pwrap');
+  const buf = document.getElementById('buf');
+  const played = document.getElementById('played');
+  const thumb = document.getElementById('thumb');
+  const htip = document.getElementById('htip');
+  const osd = document.getElementById('osd');
+  const fallback = document.getElementById('fallback');
+  const streamUrl = new URL(v.getAttribute('src') || '', window.location.origin).href;
+
+  const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+  const fits = [
+    { cls: '', label: '适应' },
+    { cls: 'fit-cover', label: '填充' },
+    { cls: 'fit-fill', label: '拉伸' }
+  ];
+  let fitIdx = 0, hideTimer = null, osdTimer = null, seeking = false;
+
+  const fmt = (s) => {
+    if (!Number.isFinite(s) || s < 0) return '00:00';
+    const t = Math.floor(s);
+    const h = Math.floor(t / 3600);
+    const m = Math.floor((t % 3600) / 60);
+    const sec = t % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+  };
+
+  const showOsd = (msg) => {
+    osd.textContent = msg;
+    osd.classList.add('show');
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(() => osd.classList.remove('show'), 950);
+  };
+
+  const showControls = () => {
+    topbar.classList.remove('hidden');
+    controls.classList.remove('hidden');
+    clearTimeout(hideTimer);
+    if (!v.paused) {
+      hideTimer = setTimeout(() => {
+        topbar.classList.add('hidden');
+        controls.classList.add('hidden');
+      }, 2600);
+    }
+  };
+
+  const updateTime = () => {
+    const dur = v.duration || 0;
+    const cur = v.currentTime || 0;
+    timeEl.textContent = `${fmt(cur)} / ${fmt(dur)}`;
+    if (!seeking && dur > 0) {
+      const pct = Math.min(100, (cur / dur) * 100);
+      played.style.width = `${pct}%`;
+      thumb.style.left = `${pct}%`;
+    }
+    if (v.buffered.length > 0 && dur > 0) {
+      const end = v.buffered.end(v.buffered.length - 1);
+      buf.style.width = `${Math.min(100, (end / dur) * 100)}%`;
+    }
+  };
+
+  const togglePlay = () => {
+    if (v.paused) { v.play().catch(() => {}); } else { v.pause(); }
+    showControls();
+  };
+
+  const setSpeed = (val) => {
+    v.playbackRate = val;
+    speed.value = String(val);
+    showOsd(`倍速 ${val}x`);
+  };
+
+  const seekBy = (delta) => {
+    v.currentTime = Math.max(0, Math.min(v.duration || 1e9, (v.currentTime || 0) + delta));
+    showOsd(`${delta > 0 ? '+' : ''}${delta}s · ${fmt(v.currentTime)}`);
+    showControls();
+  };
+
+  const toggleFs = () => {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage('toggle_fullscreen');
+      return;
+    }
+    if (!document.fullscreenElement) {
+      stage.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  v.addEventListener('play', () => { btnPlay.textContent = '暂停'; showControls(); });
+  v.addEventListener('pause', () => { btnPlay.textContent = '播放'; clearTimeout(hideTimer); topbar.classList.remove('hidden'); controls.classList.remove('hidden'); });
+  v.addEventListener('timeupdate', updateTime);
+  v.addEventListener('progress', updateTime);
+  v.addEventListener('loadedmetadata', () => {
+    updateTime();
+    setTimeout(() => {
+      if (v.readyState >= 2 && v.videoWidth === 0 && v.duration > 0) {
+        document.getElementById('fb-title').textContent = '检测到有声无画（视频编码不受内核支持）';
+        fallback.classList.add('show');
+      }
+    }, 1200);
+  });
+  v.addEventListener('error', () => {
+    document.getElementById('fb-title').textContent = '视频无法直接硬解播放';
+    fallback.classList.add('show');
+  });
+
+  v.addEventListener('click', togglePlay);
+  v.addEventListener('dblclick', toggleFs);
+  stage.addEventListener('mousemove', showControls);
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    v.muted = false;
+    v.volume = Math.max(0, Math.min(1, v.volume + (e.deltaY < 0 ? 0.05 : -0.05)));
+    vol.value = String(v.volume);
+    showOsd(`音量 ${Math.round(v.volume * 100)}%`);
+  }, { passive: false });
+
+  btnPlay.addEventListener('click', togglePlay);
+  btnBack.addEventListener('click', () => seekBy(-5));
+  btnFwd.addEventListener('click', () => seekBy(5));
+  btnMute.addEventListener('click', () => {
+    v.muted = !v.muted;
+    btnMute.textContent = v.muted ? '已静音' : '音量';
+    showOsd(v.muted ? '已静音' : `音量 ${Math.round(v.volume * 100)}%`);
+  });
+  vol.addEventListener('input', () => {
+    v.muted = false;
+    v.volume = parseFloat(vol.value);
+    btnMute.textContent = v.volume === 0 ? '已静音' : '音量';
+  });
+  speed.addEventListener('change', () => { setSpeed(parseFloat(speed.value)); speed.blur(); });
+  controls.addEventListener('click', (e) => {
+    if (e.target instanceof HTMLButtonElement) e.target.blur();
+  });
+  btnFit.addEventListener('click', () => {
+    fitIdx = (fitIdx + 1) % fits.length;
+    v.className = fits[fitIdx].cls;
+    btnFit.textContent = fits[fitIdx].label;
+    showOsd(`画面：${fits[fitIdx].label}`);
+  });
+  btnPip.addEventListener('click', () => {
+    if (document.pictureInPictureElement) {
+      document.exitPictureInPicture().catch(() => {});
+    } else if (document.pictureInPictureEnabled) {
+      v.requestPictureInPicture().catch(() => showOsd('当前环境不支持画中画'));
+    }
+  });
+  btnFs.addEventListener('click', toggleFs);
+
+  document.getElementById('btn-copy-url').addEventListener('click', () => {
+    navigator.clipboard?.writeText(streamUrl).then(() => showOsd('已复制流地址')).catch(() => {});
+  });
+  document.getElementById('btn-dismiss-fb').addEventListener('click', () => fallback.classList.remove('show'));
+
+  const ratioFromEvent = (e) => {
+    const r = pwrap.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  };
+  pwrap.addEventListener('mousemove', (e) => {
+    const ratio = ratioFromEvent(e);
+    htip.style.display = 'block';
+    htip.style.left = `${ratio * 100}%`;
+    htip.textContent = fmt((v.duration || 0) * ratio);
+    if (seeking) {
+      played.style.width = `${ratio * 100}%`;
+      thumb.style.left = `${ratio * 100}%`;
+    }
+  });
+  pwrap.addEventListener('mouseleave', () => { htip.style.display = 'none'; });
+  pwrap.addEventListener('mousedown', (e) => {
+    seeking = true;
+    const ratio = ratioFromEvent(e);
+    played.style.width = `${ratio * 100}%`;
+    thumb.style.left = `${ratio * 100}%`;
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (!seeking) return;
+    seeking = false;
+    const ratio = ratioFromEvent(e);
+    if (v.duration > 0) v.currentTime = v.duration * ratio;
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r')) {
+      e.preventDefault();
+      return;
+    }
+    switch (e.key.toLowerCase()) {
+      case ' ': e.preventDefault(); togglePlay(); break;
+      case 'arrowleft': e.preventDefault(); seekBy(e.shiftKey ? -30 : -5); break;
+      case 'arrowright': e.preventDefault(); seekBy(e.shiftKey ? 30 : 5); break;
+      case 'arrowup': e.preventDefault(); v.muted = false; v.volume = Math.min(1, v.volume + 0.05); vol.value = String(v.volume); showOsd(`音量 ${Math.round(v.volume * 100)}%`); break;
+      case 'arrowdown': e.preventDefault(); v.muted = false; v.volume = Math.max(0, v.volume - 0.05); vol.value = String(v.volume); showOsd(`音量 ${Math.round(v.volume * 100)}%`); break;
+      case 'm': v.muted = !v.muted; btnMute.textContent = v.muted ? '已静音' : '音量'; showOsd(v.muted ? '已静音' : '取消静音'); break;
+      case 'f': toggleFs(); break;
+      case 'p': btnPip.click(); break;
+      case 'c': { const i = speeds.findIndex(s => s >= v.playbackRate + 0.01); setSpeed(speeds[i === -1 ? speeds.length - 1 : i]); break; }
+      case 'x': { const rev = [...speeds].reverse(); const next = rev.find(s => s <= v.playbackRate - 0.01); setSpeed(next ?? speeds[0]); break; }
+      case 'z': setSpeed(1); break;
+      case 'escape':
+        if (window.ipc && typeof window.ipc.postMessage === 'function') {
+          window.ipc.postMessage('exit_fullscreen');
+        } else if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        }
+        break;
+    }
+  });
+
+  showControls();
+})();
+</script>
+</body>
+</html>

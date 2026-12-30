@@ -15,8 +15,12 @@ import '../../../src/rust/dto.dart';
 import '../../account/presentation/login_sheet.dart';
 import '../../shares/presentation/create_share_sheet.dart';
 import '../../../core/widgets/remote_directory_picker_sheet.dart';
+import 'audio_preview_page.dart';
+import 'document_preview_page.dart';
 import 'file_preview_page.dart';
+import 'pdf_preview_page.dart';
 import 'recycle_bin_page.dart';
+import 'video_player_page.dart';
 
 /// 移动端全部文件浏览与管理主页（支持面包屑、分类筛选、搜索、多选批量操作、上传/下载/分享/重命名/移动/删除与回收站）。
 class FilesPage extends StatefulWidget {
@@ -437,7 +441,123 @@ class _FilesPageState extends State<FilesPage> {
     );
   }
 
+  static const Set<String> _videoExts = <String>{
+    'mp4',
+    'mkv',
+    'webm',
+    'mov',
+    'avi',
+    'flv',
+    'm4v',
+    'ts',
+    'm2ts',
+    'wmv',
+    'mpg',
+    'mpeg',
+    '3gp',
+    'rmvb',
+    'rm',
+    'vob',
+  };
+  static const Set<String> _audioExts = <String>{
+    'mp3',
+    'flac',
+    'wav',
+    'm4a',
+    'ogg',
+    'aac',
+    'opus',
+    'wma',
+  };
+  static const Set<String> _docExts = <String>{
+    'docx',
+    'xlsx',
+    'xls',
+    'xlsb',
+    'ods',
+    'pptx',
+    'md',
+    'markdown',
+    'doc',
+    'ppt',
+  };
+
+  String _extOf(String name) {
+    final idx = name.lastIndexOf('.');
+    if (idx < 0 || idx == name.length - 1) return '';
+    return name.substring(idx + 1).toLowerCase();
+  }
+
   void _openEntryPreview(FileEntryDto entry) {
+    final ext = _extOf(entry.name);
+    if (_videoExts.contains(ext) || entry.category == 'video') {
+      final playlist = _visibleEntries
+          .where(
+            (e) =>
+                !e.isDir &&
+                (_videoExts.contains(_extOf(e.name)) || e.category == 'video'),
+          )
+          .toList(growable: false);
+      final list = playlist.isEmpty ? <FileEntryDto>[entry] : playlist;
+      final idx = list
+          .indexWhere((e) => e.path == entry.path)
+          .clamp(0, list.length - 1);
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => VideoPlayerPage(
+            playlist: list,
+            initialIndex: idx,
+            controller: widget.controller,
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (_audioExts.contains(ext) || entry.category == 'audio') {
+      final playlist = _visibleEntries
+          .where(
+            (e) =>
+                !e.isDir &&
+                (_audioExts.contains(_extOf(e.name)) || e.category == 'audio'),
+          )
+          .toList(growable: false);
+      final list = playlist.isEmpty ? <FileEntryDto>[entry] : playlist;
+      final idx = list
+          .indexWhere((e) => e.path == entry.path)
+          .clamp(0, list.length - 1);
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => AudioPreviewPage(
+            playlist: list,
+            initialIndex: idx,
+            controller: widget.controller,
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (ext == 'pdf') {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              PdfPreviewPage(entry: entry, controller: widget.controller),
+        ),
+      );
+      return;
+    }
+
+    if (_docExts.contains(ext)) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              DocumentPreviewPage(entry: entry, controller: widget.controller),
+        ),
+      );
+      return;
+    }
+
     final siblingImages = entry.category == 'image'
         ? _visibleEntries
               .where((e) => !e.isDir && e.category == 'image')

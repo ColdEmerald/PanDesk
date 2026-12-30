@@ -431,7 +431,7 @@ pub enum BackendCmd {
     },
     /// 清空当前活跃账号整个回收站（不可恢复）。
     ClearRecycleBin,
-    /// 为云端视频启动本地 Range 代理并拉起外置播放器（或仅复制流地址）。
+    /// 为云端视频启动本地 Range 代理并拉起内置/外置播放器（或仅复制流地址）。
     StreamVideoInPlayer {
         /// 网盘视频路径。
         remote_path: RemotePath,
@@ -441,6 +441,8 @@ pub enum BackendCmd {
         custom_player: String,
         /// 为 `true` 时仅生成本地流地址供剪贴板复制，不直接拉起播放器。
         copy_only: bool,
+        /// 为 `true` 时优先使用 PanDesk 内置 WebView2 HTML5 播放器窗口。
+        builtin: bool,
     },
 }
 
@@ -3638,10 +3640,60 @@ impl BackendRuntime {
                                 file_name,
                                 custom_player,
                                 copy_only,
+                                builtin,
                             } => {
                                 let proxy = Arc::clone(&stream_proxy);
                                 let tx = event_tx.clone();
                                 tokio::spawn(async move {
+                                    if builtin && !copy_only {
+                                        match proxy
+                                            .register_player_page(remote_path, file_name.clone())
+                                            .await
+                                        {
+                                            Ok((player_url, stream_url)) => {
+                                                #[cfg(target_os = "windows")]
+                                                let launch = {
+                                                    let p_url = player_url.clone();
+                                                    let title = file_name.clone();
+                                                    tokio::task::spawn_blocking(move || {
+                                                        crate::player_window::spawn_builtin_player(
+                                                            &p_url, &title,
+                                                        )
+                                                    })
+                                                    .await
+                                                };
+                                                #[cfg(not(target_os = "windows"))]
+                                                let launch: Result<Result<String, String>, ()> =
+                                                    Ok(Err("当前平台暂不支持内置 WebView2 播放窗".to_owned()));
+                                                let (player_name, notice) = match launch {
+                                                    Ok(Ok(name)) => (
+                                                        Some(name.clone()),
+                                                        format!("已在{name}中打开「{file_name}」（支持倍速 / 全屏 / 画中画）"),
+                                                    ),
+                                                    Ok(Err(hint)) => (None, hint),
+                                                    Err(_) => (None, "启动内置播放器失败".to_owned()),
+                                                };
+                                                let _ = tx
+                                                    .send(BackendEvent::VideoStreamReady {
+                                                        stream_url,
+                                                        player_name,
+                                                        notice,
+                                                    })
+                                                    .await;
+                                            }
+                                            Err(err) => {
+                                                let _ = tx
+                                                    .send(BackendEvent::VideoStreamReady {
+                                                        stream_url: String::new(),
+                                                        player_name: None,
+                                                        notice: format!("启动内置播放器失败：{err}"),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        return;
+                                    }
+
                                     match proxy.register_stream(remote_path, file_name.clone()).await
                                     {
                                         Ok(stream_url) => {

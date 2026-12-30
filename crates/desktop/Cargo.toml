@@ -26,7 +26,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.33"
 tray-icon.workspace = true
+wry = "0.51"
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2841,11 +2841,12 @@ impl PanDeskShell {
         }
     }
 
-    /// 通过内置本地回环 Range 流代理使用外置播放器串流播放云端视频（或仅复制本地流地址）。
+    /// 通过内置本地回环 Range 流代理使用内置或外置播放器串流播放云端视频（或仅复制本地流地址）。
     pub fn stream_video_in_player(
         &mut self,
         entry: FileEntry,
         copy_only: bool,
+        builtin: bool,
         cx: &mut Context<Self>,
     ) {
         if entry.is_dir {
@@ -2857,6 +2858,8 @@ impl PanDeskShell {
         }
         self.notice = Some(if copy_only {
             format!("正在为「{}」生成本地播放流地址…", entry.name)
+        } else if builtin {
+            format!("正在解析云端直链并打开内置播放器「{}」…", entry.name)
         } else {
             format!("正在解析云端直链并启动外置播放器播放「{}」…", entry.name)
         });
@@ -2866,6 +2869,7 @@ impl PanDeskShell {
             file_name: entry.name,
             custom_player,
             copy_only,
+            builtin,
         }) {
             self.notice = Some(msg.to_owned());
         }
@@ -6984,12 +6988,13 @@ impl PanDeskShell {
                                             .primary()
                                             .w_full()
                                             .icon(IconName::Play)
-                                            .label("外置播放器播放")
-                                            .tooltip("通过本地安全流代理拉起 PotPlayer / mpv / VLC 原画串流")
+                                            .label("内置播放器播放")
+                                            .tooltip("在 PanDesk 内置播放器中打开（支持倍速 / 全屏 / 画中画）")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.stream_video_in_player(
                                                     play_entry.clone(),
                                                     false,
+                                                    true,
                                                     cx,
                                                 );
                                             })),
@@ -7003,6 +7008,7 @@ impl PanDeskShell {
                                             this.stream_video_in_player(
                                                 copy_stream_entry.clone(),
                                                 true,
+                                                false,
                                                 cx,
                                             );
                                         })),

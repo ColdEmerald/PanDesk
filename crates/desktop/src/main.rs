@@ -9,6 +9,8 @@ mod backend;
 mod image_decode;
 mod logging;
 mod player;
+#[cfg(target_os = "windows")]
+mod player_window;
 mod single_instance;
 mod theme;
 mod tray;
@@ -227,6 +229,12 @@ fn init_logging(config: &AppConfig) -> Arc<LogStore> {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if let Some((player_url, title)) = player_window::parse_player_cli_args() {
+        let _ = player_window::run_player_window(&player_url, &title);
+        return;
+    }
+
     let config_path = resolve_config_path();
     let config_load_result = AppConfig::load_from_path(&config_path);
     let config = match config_load_result {

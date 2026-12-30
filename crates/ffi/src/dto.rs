@@ -640,6 +640,30 @@ impl From<&ResolvedShare> for ResolvedShareDto {
     }
 }
 
+/// 本地回环音视频流会话 DTO（直连 `LocalStreamProxy`，绝不含 Cookie）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaStreamDto {
+    /// 本地回环流地址（形如 `http://127.0.0.1:<port>/stream/<token>/<name>`）。
+    pub stream_url: String,
+    /// 会话令牌（退出播放页时传给 `revoke_media_stream` 释放资源）。
+    pub token: String,
+    /// 推断的音视频 MIME 类型。
+    pub mime_type: String,
+}
+
+/// 文档实时预览 HTML 结果 DTO（DOCX / XLSX / XLS / PPTX / Markdown）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentPreviewDto {
+    /// 完整可直接加载进 WebView 的安全 HTML（含 CSP 与深浅色样式）。
+    pub html: String,
+    /// 工作表名称列表（仅表格文件非空）。
+    pub sheets: Vec<String>,
+    /// 是否发生安全行数/体积截断。
+    pub truncated: bool,
+    /// 可选提示信息。
+    pub notice: Option<String>,
+}
+
 /// 转存完成结果 DTO。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveShareDto {

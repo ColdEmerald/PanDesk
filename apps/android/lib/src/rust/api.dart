@@ -254,3 +254,40 @@ Future<VaultStateDto> initOrUnlockVault({required String passphrase}) =>
 
 /// 锁定端侧加密主密码库并立即清零内存口令。
 Future<VaultStateDto> lockVault() => RustLib.instance.api.crateApiLockVault();
+
+/// 为指定网盘音视频文件注册本地回环流地址（供 `video_player` / Media3 边下边播）。
+Future<MediaStreamDto> registerMediaStream({
+  required String remotePath,
+  required String fileName,
+}) => RustLib.instance.api.crateApiRegisterMediaStream(
+  remotePath: remotePath,
+  fileName: fileName,
+);
+
+/// 销毁指定的本地回环音视频流会话令牌并释放上游请求。
+Future<void> revokeMediaStream({required String token}) =>
+    RustLib.instance.api.crateApiRevokeMediaStream(token: token);
+
+/// 将指定网盘文档流式下载至临时预览缓存目录，返回本地文件路径。
+Future<String> preparePreviewFile({
+  required String remotePath,
+  required String fileName,
+  required BigInt maxBytes,
+}) => RustLib.instance.api.crateApiPreparePreviewFile(
+  remotePath: remotePath,
+  fileName: fileName,
+  maxBytes: maxBytes,
+);
+
+/// 将本地文档解析渲染为带 CSP 隔离的深/浅色自适应安全 HTML。
+Future<DocumentPreviewDto> renderDocumentPreview({
+  required String localPath,
+  required String ext,
+  required bool darkMode,
+  int? sheetIndex,
+}) => RustLib.instance.api.crateApiRenderDocumentPreview(
+  localPath: localPath,
+  ext: ext,
+  darkMode: darkMode,
+  sheetIndex: sheetIndex,
+);

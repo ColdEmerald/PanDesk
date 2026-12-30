@@ -27,8 +27,10 @@ use crate::dto::CoreInfoDto;
 use crate::dto::CreatedShareDto;
 use crate::dto::DailyTasksDto;
 use crate::dto::DirectoryListingDto;
+use crate::dto::DocumentPreviewDto;
 use crate::dto::FileEntryDto;
 use crate::dto::FilePreviewDto;
+use crate::dto::MediaStreamDto;
 use crate::dto::MobileBootstrapDto;
 use crate::dto::MobileConfigDto;
 use crate::dto::QrChallengeDto;
@@ -707,6 +709,94 @@ pub async fn lock_vault() -> Result<VaultStateDto, String> {
     let backend = require_backend()?;
     backend.vault.lock();
     Ok(VaultStateDto::from(backend.vault.state()))
+}
+
+/// 为指定网盘音视频文件注册本地回环流地址（供 `video_player` / Media3 边下边播）。
+pub async fn register_media_stream(
+    remote_path: String,
+    file_name: String,
+) -> Result<MediaStreamDto, String> {
+    let backend = require_backend()?;
+    let remote = RemotePath::try_new(remote_path).map_err(|e| e.to_string())?;
+    let mime_type = pandesk_core::infer_media_mime(&file_name).to_owned();
+    let stream_proxy = std::sync::Arc::clone(&backend.stream_proxy);
+    let (stream_url, token) = backend
+        .rt
+        .spawn(async move {
+            stream_proxy
+                .register_stream_with_token(remote, file_name)
+                .await
+        })
+        .await
+        .map_err(|_| "注册流媒体任务异常中断".to_owned())?
+        .map_err(|e| e.to_string())?;
+    Ok(MediaStreamDto {
+        stream_url,
+        token,
+        mime_type,
+    })
+}
+
+/// 销毁指定的本地回环音视频流会话令牌并释放上游请求。
+pub async fn revoke_media_stream(token: String) -> Result<(), String> {
+    let backend = require_backend()?;
+    backend.stream_proxy.revoke_stream_token(&token);
+    Ok(())
+}
+
+/// 将指定网盘文档流式下载至临时预览缓存目录，返回本地文件路径。
+pub async fn prepare_preview_file(
+    remote_path: String,
+    file_name: String,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let backend = require_backend()?;
+    let remote = RemotePath::try_new(remote_path).map_err(|e| e.to_string())?;
+    let safe_name: String = file_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let hash_hex = Uuid::new_v5(&Uuid::NAMESPACE_URL, remote.as_str().as_bytes())
+        .simple()
+        .to_string();
+    let dest_path = backend
+        .preview_cache_dir
+        .join(format!("{hash_hex}_{safe_name}"));
+    backend
+        .auth_service
+        .download_active_preview_file(&remote, &dest_path, max_bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dest_path.to_string_lossy().into_owned())
+}
+
+/// 将本地文档解析渲染为带 CSP 隔离的深/浅色自适应安全 HTML。
+pub async fn render_document_preview(
+    local_path: String,
+    ext: String,
+    dark_mode: bool,
+    sheet_index: Option<u32>,
+) -> Result<DocumentPreviewDto, String> {
+    let _ = require_backend()?;
+    let idx = sheet_index.map(|v| v as usize);
+    let rendered = tokio::task::spawn_blocking(move || {
+        pandesk_core::render_document_html(std::path::Path::new(&local_path), &ext, dark_mode, idx)
+    })
+    .await
+    .map_err(|_| "文档解析线程异常中断".to_owned())?
+    .map_err(|e| e.to_string())?;
+    Ok(DocumentPreviewDto {
+        html: rendered.html,
+        sheets: rendered.sheets,
+        truncated: rendered.truncated,
+        notice: rendered.notice,
+    })
 }
 
 fn parse_task_id(raw: &str) -> Result<TaskId, String> {

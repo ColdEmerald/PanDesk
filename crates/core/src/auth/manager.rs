@@ -336,6 +336,28 @@ impl AuthService {
             .map(|ctx| ctx.urls)
     }
 
+    /// 解析活跃账号下载直链并将预览文件原子流式写入本地缓存路径（带字节上限防 OOM）。
+    ///
+    /// # Errors
+    /// 未登录、超出上限或网络/写入失败时返回对应 `CoreError`。
+    pub async fn download_active_preview_file(
+        &self,
+        remote_path: &RemotePath,
+        dest_path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<(), CoreError> {
+        let dl_ctx = self.locate_active_download_context(remote_path).await?;
+        let client = self.http1_client()?;
+        crate::baidu::download_preview_file(
+            &client,
+            &dl_ctx.urls,
+            &dl_ctx.auth_cookie,
+            dest_path,
+            max_bytes,
+        )
+        .await
+    }
+
     /// 绑定跨端本地预览磁盘缓存。
     #[must_use]
     pub fn with_preview_cache(mut self, cache: Arc<PreviewDiskCache>) -> Self {

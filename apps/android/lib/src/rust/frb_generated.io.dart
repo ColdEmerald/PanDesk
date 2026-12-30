@@ -65,6 +65,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DirectoryListingDto dco_decode_directory_listing_dto(dynamic raw);
 
   @protected
+  DocumentPreviewDto dco_decode_document_preview_dto(dynamic raw);
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -108,6 +111,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<TransferTaskDto> dco_decode_list_transfer_task_dto(dynamic raw);
+
+  @protected
+  MediaStreamDto dco_decode_media_stream_dto(dynamic raw);
 
   @protected
   MobileBootstrapDto dco_decode_mobile_bootstrap_dto(dynamic raw);
@@ -228,6 +234,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  DocumentPreviewDto sse_decode_document_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
@@ -285,6 +296,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<TransferTaskDto> sse_decode_list_transfer_task_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  MediaStreamDto sse_decode_media_stream_dto(SseDeserializer deserializer);
 
   @protected
   MobileBootstrapDto sse_decode_mobile_bootstrap_dto(
@@ -423,6 +437,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_document_preview_dto(
+    DocumentPreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -494,6 +514,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_transfer_task_dto(
     List<TransferTaskDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_media_stream_dto(
+    MediaStreamDto self,
     SseSerializer serializer,
   );
 

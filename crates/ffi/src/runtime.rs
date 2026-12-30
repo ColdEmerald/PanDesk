@@ -17,6 +17,7 @@ use pandesk_core::AuthService;
 use pandesk_core::DownloadManager;
 use pandesk_core::EncryptionVault;
 use pandesk_core::FileCredentialStore;
+use pandesk_core::LocalStreamProxy;
 use pandesk_core::PreviewDiskCache;
 use pandesk_core::QrPollState;
 use pandesk_core::ResolvedShare;
@@ -58,8 +59,10 @@ pub(crate) struct MobileBackend {
     pub(crate) rt: tokio::runtime::Runtime,
     pub(crate) config_path: PathBuf,
     pub(crate) default_download_dir: PathBuf,
+    pub(crate) preview_cache_dir: PathBuf,
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) auth_service: Arc<AuthService>,
+    pub(crate) stream_proxy: Arc<LocalStreamProxy>,
     pub(crate) download_manager: Arc<DownloadManager>,
     pub(crate) upload_manager: Arc<UploadManager>,
     pub(crate) vault: Arc<EncryptionVault>,
@@ -174,13 +177,19 @@ pub(crate) async fn init_mobile_backend(
         .await
         .map_err(|e| e.to_string())?;
 
+    let preview_cache_dir = cache_root.join("doc_preview");
+    let _ = fs::create_dir_all(&preview_cache_dir);
+    let stream_proxy = LocalStreamProxy::new(Arc::clone(&auth_service));
+
     let (qr_gen_tx, _) = watch::channel(0_u64);
     let backend = Arc::new(MobileBackend {
         rt,
         config_path,
         default_download_dir: default_dl,
+        preview_cache_dir,
         config: RwLock::new(cfg.clone()),
         auth_service,
+        stream_proxy,
         download_manager,
         upload_manager,
         vault: Arc::clone(&vault),

@@ -1038,7 +1038,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                         .hover(|style| style.bg(tokens.row_hover_bg))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if event.click_count() >= 2 && is_video {
-                                this.stream_video_in_player(dbl_entry.clone(), false, cx);
+                                this.stream_video_in_player(dbl_entry.clone(), false, true, cx);
                             } else if event.click_count() >= 2 && !is_dir {
                                 this.select_file(Some(fs_id), cx);
                                 this.open_lightbox(cx);
@@ -1615,15 +1615,29 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                             }),
                                     );
                                     if is_streamable_video {
+                                        let e_play_ext = e_play.clone();
+                                        let s_play_ext = s_play.clone();
                                         menu = menu
                                             .item(
-                                                PopupMenuItem::new("外置播放器播放")
+                                                PopupMenuItem::new("内置播放器播放（倍速/全屏）")
                                                     .icon(IconName::Play)
                                                     .on_click(move |_, _, cx| {
                                                         let item = e_play.clone();
                                                         s_play.update(cx, |this, cx| {
                                                             this.stream_video_in_player(
-                                                                item, false, cx,
+                                                                item, false, true, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("外置播放器播放")
+                                                    .icon(IconName::ExternalLink)
+                                                    .on_click(move |_, _, cx| {
+                                                        let item = e_play_ext.clone();
+                                                        s_play_ext.update(cx, |this, cx| {
+                                                            this.stream_video_in_player(
+                                                                item, false, false, cx,
                                                             );
                                                         });
                                                     }),
@@ -1635,7 +1649,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                                         let item = e_stream_copy.clone();
                                                         s_stream_copy.update(cx, |this, cx| {
                                                             this.stream_video_in_player(
-                                                                item, true, cx,
+                                                                item, true, false, cx,
                                                             );
                                                         });
                                                     }),
