@@ -230,8 +230,8 @@ fn init_logging(config: &AppConfig) -> Arc<LogStore> {
 
 fn main() {
     #[cfg(target_os = "windows")]
-    if let Some((player_url, title)) = player_window::parse_player_cli_args() {
-        let _ = player_window::run_player_window(&player_url, &title);
+    if let Some((player_url, title, width, height)) = player_window::parse_player_cli_args() {
+        let _ = player_window::run_player_window(&player_url, &title, width, height);
         return;
     }
 

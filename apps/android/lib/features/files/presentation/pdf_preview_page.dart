@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -26,6 +27,8 @@ class PdfPreviewPage extends StatefulWidget {
   State<PdfPreviewPage> createState() => _PdfPreviewPageState();
 }
 
+enum _PdfTheme { white, sepia, darkInvert }
+
 class _PdfPreviewPageState extends State<PdfPreviewPage> {
   static const MethodChannel _pdfChannel = MethodChannel('com.pandesk.app/pdf');
   static const int _autoPreviewMaxBytes = 30 * 1024 * 1024;
@@ -33,8 +36,7 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
   static const int _maxCachedPages = 5;
 
   final ScrollController _scrollCtrl = ScrollController();
-  final LinkedHashMap<int, Uint8List> _pageCache =
-      LinkedHashMap<int, Uint8List>();
+  final LinkedHashMap<int, String> _pageCache = LinkedHashMap<int, String>();
   final Set<int> _renderingPages = <int>{};
 
   bool _loading = true;
@@ -43,6 +45,52 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
   int _pageCount = 0;
   int _currentPage = 1;
   bool _needsConfirm = false;
+  _PdfTheme _pdfTheme = _PdfTheme.white;
+
+  static const ColorFilter _sepiaFilter = ColorFilter.matrix(<double>[
+    0.96,
+    0.0,
+    0.0,
+    0.0,
+    8,
+    0.0,
+    0.92,
+    0.0,
+    0.0,
+    4,
+    0.0,
+    0.0,
+    0.80,
+    0.0,
+    -8,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+  ]);
+  static const ColorFilter _darkInvertFilter = ColorFilter.matrix(<double>[
+    -0.88,
+    0.0,
+    0.0,
+    0.0,
+    232,
+    0.0,
+    -0.86,
+    0.0,
+    0.0,
+    236,
+    0.0,
+    0.0,
+    -0.82,
+    0.0,
+    244,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+  ]);
 
   @override
   void initState() {
@@ -136,7 +184,7 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
                   MediaQuery.devicePixelRatioOf(context))
               .round()
               .clamp(640, 1440);
-      final bytes = await _pdfChannel.invokeMethod<Uint8List>(
+      final meta = await _pdfChannel.invokeMapMethod<String, dynamic>(
         'renderPage',
         <String, dynamic>{
           'sessionId': sid,
@@ -144,13 +192,17 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
           'maxWidth': widthPx,
         },
       );
-      if (!mounted || bytes == null) return;
+      final filePath = meta?['path'] as String?;
+      if (!mounted || filePath == null || filePath.isEmpty) return;
       setState(() {
         _pageCache.remove(pageIndex);
-        _pageCache[pageIndex] = bytes;
+        _pageCache[pageIndex] = filePath;
         while (_pageCache.length > _maxCachedPages) {
           final oldestKey = _pageCache.keys.first;
-          _pageCache.remove(oldestKey);
+          final oldestPath = _pageCache.remove(oldestKey);
+          if (oldestPath != null) {
+            unawaited(FileImage(File(oldestPath)).evict());
+          }
         }
       });
     } catch (_) {
@@ -241,6 +293,25 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
           ],
         ),
         actions: [
+          PopupMenuButton<_PdfTheme>(
+            tooltip: '阅读主题',
+            icon: const Icon(Icons.brightness_6_rounded),
+            onSelected: (t) => setState(() => _pdfTheme = t),
+            itemBuilder: (_) => const <PopupMenuEntry<_PdfTheme>>[
+              PopupMenuItem<_PdfTheme>(
+                value: _PdfTheme.white,
+                child: Text('白纸模式'),
+              ),
+              PopupMenuItem<_PdfTheme>(
+                value: _PdfTheme.sepia,
+                child: Text('护眼羊皮纸'),
+              ),
+              PopupMenuItem<_PdfTheme>(
+                value: _PdfTheme.darkInvert,
+                child: Text('深池暗色反色'),
+              ),
+            ],
+          ),
           IconButton(
             tooltip: '下载到本地',
             onPressed: _download,
@@ -348,9 +419,22 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
           ),
           itemCount: _pageCount,
           itemBuilder: (_, idx) {
-            final bytes = _pageCache[idx];
-            if (bytes == null) {
+            final pagePath = _pageCache[idx];
+            if (pagePath == null) {
               unawaited(_ensurePageRendered(idx));
+            }
+            Widget? img;
+            if (pagePath != null) {
+              img = Image.file(
+                File(pagePath),
+                fit: BoxFit.fitWidth,
+                gaplessPlayback: true,
+              );
+              if (_pdfTheme == _PdfTheme.sepia) {
+                img = ColorFiltered(colorFilter: _sepiaFilter, child: img);
+              } else if (_pdfTheme == _PdfTheme.darkInvert) {
+                img = ColorFiltered(colorFilter: _darkInvertFilter, child: img);
+              }
             }
             return Padding(
               padding: const EdgeInsets.only(bottom: AppSpacing.m),
@@ -358,21 +442,23 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
                 borderRadius: AppRadius.borderS,
                 child: Container(
                   constraints: BoxConstraints(minHeight: estHeight * 0.9),
-                  color: Colors.white,
-                  child: bytes != null
-                      ? Image.memory(
-                          bytes,
-                          fit: BoxFit.fitWidth,
-                          gaplessPlayback: true,
-                        )
-                      : Center(
-                          child: Text(
-                            '正在渲染第 ${idx + 1} 页...',
-                            style: textTheme.bodySmall?.copyWith(
-                              color: Colors.black54,
-                            ),
+                  color: _pdfTheme == _PdfTheme.darkInvert
+                      ? const Color(0xFF121A24)
+                      : _pdfTheme == _PdfTheme.sepia
+                      ? const Color(0xFFF3E9D2)
+                      : Colors.white,
+                  child:
+                      img ??
+                      Center(
+                        child: Text(
+                          '正在渲染第 ${idx + 1} 页...',
+                          style: textTheme.bodySmall?.copyWith(
+                            color: _pdfTheme == _PdfTheme.darkInvert
+                                ? Colors.white60
+                                : Colors.black54,
                           ),
                         ),
+                      ),
                 ),
               ),
             );

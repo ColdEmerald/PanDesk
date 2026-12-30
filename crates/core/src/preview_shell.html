@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="{{THEME}}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src http://127.0.0.1:* data:;" />
+<title>{{TITLE}}</title>
+<style>
+  :root, [data-theme="dark"] {
+    --bg: #080e17;
+    --bar: #0d1520;
+    --surface: #111a26;
+    --surface-alt: #162233;
+    --text: #e6edf5;
+    --dim: #9aa8ba;
+    --border: rgba(125, 211, 252, 0.14);
+    --border-sub: rgba(255, 255, 255, 0.08);
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.16);
+    --code-bg: #0c131d;
+    --kw: #c084fc;
+    --str: #86efac;
+    --com: #64748b;
+    --num: #fbbf24;
+    --typ: #7dd3fc;
+    --mark: #f59e0b;
+    --mark-cur: #38bdf8;
+  }
+  [data-theme="light"] {
+    --bg: #eef2f6;
+    --bar: #ffffff;
+    --surface: #ffffff;
+    --surface-alt: #f4f7fa;
+    --text: #111827;
+    --dim: #526071;
+    --border: rgba(15, 23, 42, 0.12);
+    --border-sub: rgba(15, 23, 42, 0.08);
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.10);
+    --code-bg: #f6f8fa;
+    --kw: #7c3aed;
+    --str: #15803d;
+    --com: #6b7280;
+    --num: #b45309;
+    --typ: #0369a1;
+    --mark: #fde047;
+    --mark-cur: #60a5fa;
+  }
+  [data-theme="sepia"] {
+    --bg: #efe5cf;
+    --bar: #f7eed8;
+    --surface: #faf3e3;
+    --surface-alt: #f1e6cd;
+    --text: #3b2f20;
+    --dim: #6f5d47;
+    --border: rgba(91, 68, 38, 0.16);
+    --border-sub: rgba(91, 68, 38, 0.10);
+    --accent: #9a5b13;
+    --accent-soft: rgba(154, 91, 19, 0.12);
+    --code-bg: #f3e9d2;
+    --kw: #7e22ce;
+    --str: #166534;
+    --com: #82715b;
+    --num: #b45309;
+    --typ: #0f766e;
+    --mark: #fcd34d;
+    --mark-cur: #fb923c;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-size: var(--doc-font, 15px); line-height: 1.65;
+  }
+  #toolbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 12px;
+    background: var(--bar);
+    border-bottom: 1px solid var(--border);
+  }
+  .tb-group { display: inline-flex; align-items: center; gap: 4px; }
+  .tb-spacer { flex: 1; min-width: 8px; }
+  button.tb, input.tb {
+    height: 28px; padding: 0 9px;
+    border-radius: 7px; border: 1px solid var(--border-sub);
+    background: var(--surface-alt); color: var(--text);
+    font-size: 12px; outline: none;
+  }
+  button.tb { cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+  button.tb:hover { border-color: var(--accent); }
+  button.tb.active {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
+  }
+  input.tb { width: 132px; }
+  input.tb:focus { border-color: var(--accent); }
+  #find-count { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; min-width: 34px; text-align: center; }
+  .enc-badge {
+    font-size: 10.5px; font-weight: 700; color: var(--accent);
+    background: var(--accent-soft); border: 1px solid var(--border);
+    padding: 2px 7px; border-radius: 999px;
+  }
+
+  #content {
+    max-width: 960px; margin: 0 auto; padding: 18px 16px 64px;
+    word-wrap: break-word;
+  }
+  body[data-kind="sheet"] #content,
+  body[data-kind="code"] #content {
+    max-width: 100%; padding: 12px 12px 76px;
+  }
+  h1, h2, h3, h4, h5, h6 { margin: 1.15em 0 0.45em; line-height: 1.35; scroll-margin-top: 64px; }
+  h1 { font-size: 1.48em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  h2 { font-size: 1.24em; }
+  h3 { font-size: 1.1em; }
+  p { margin: 0.45em 0; }
+  a { color: var(--accent); text-decoration: none; }
+  ul, ol { padding-left: 1.5em; margin: 0.45em 0; }
+  blockquote {
+    margin: 0.7em 0; padding: 8px 12px;
+    border-left: 3px solid var(--accent);
+    background: var(--surface); color: var(--dim);
+    border-radius: 0 8px 8px 0;
+  }
+  img.doc-img {
+    display: block; max-width: 100%; height: auto;
+    margin: 10px auto; border-radius: 8px;
+    border: 1px solid var(--border-sub); background: #fff;
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.88em; line-height: 1.55; margin: 0.75em 0;
+  }
+  code {
+    background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em;
+  }
+  pre code { background: none; padding: 0; }
+
+  /* 源代码独立不可选行号布局 */
+  .code-viewer {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 10px; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em; line-height: 1.58;
+  }
+  .code-table { border-collapse: collapse; width: 100%; }
+  .code-table td { padding: 0 10px; border: none; vertical-align: top; }
+  .code-table td.ln {
+    width: 1%; white-space: nowrap; text-align: right;
+    color: var(--dim); opacity: 0.72;
+    user-select: none; -webkit-user-select: none;
+    border-right: 1px solid var(--border-sub);
+    padding: 0 10px; font-variant-numeric: tabular-nums;
+  }
+  .code-table td.lc { white-space: pre; padding-left: 12px; }
+  body.soft-wrap .code-table td.lc { white-space: pre-wrap; word-break: break-all; }
+  body.soft-wrap pre { white-space: pre-wrap; word-break: break-all; }
+
+  .tok-kw { color: var(--kw); font-weight: 600; }
+  .tok-str { color: var(--str); }
+  .tok-com { color: var(--com); font-style: italic; }
+  .tok-num { color: var(--num); }
+  .tok-typ { color: var(--typ); }
+
+  /* 电子表格双冻结 + 点击复制 */
+  .table-wrap {
+    overflow: auto; max-height: calc(100vh - 120px);
+    margin: 8px 0; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  table.sheet-table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font-size: 0.88em; }
+  table.sheet-table th, table.sheet-table td {
+    border-right: 1px solid var(--border-sub);
+    border-bottom: 1px solid var(--border-sub);
+    padding: 6px 10px; text-align: left; vertical-align: top;
+    white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis;
+  }
+  table.sheet-table td { cursor: cell; }
+  table.sheet-table td.sel-cell { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--accent-soft); }
+  table.sheet-table thead th {
+    background: var(--surface-alt); font-weight: 600;
+    position: sticky; top: 0; z-index: 3;
+  }
+  table.sheet-table .row-idx {
+    background: var(--surface-alt); color: var(--dim);
+    font-variant-numeric: tabular-nums;
+    position: sticky; left: 0; z-index: 2; text-align: center;
+  }
+  table.sheet-table thead th.row-idx { z-index: 4; }
+  table.sheet-table tbody tr.row-hidden { display: none; }
+
+  /* PPTX 幻灯片卡片与演播模式 */
+  .slide {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 22px; margin-bottom: 16px;
+    aspect-ratio: 16 / 9; min-height: 220px;
+    display: flex; flex-direction: column; overflow: auto;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.16);
+    scroll-margin-top: 64px;
+  }
+  .slide-no { font-size: 11px; color: var(--accent); font-weight: 700; margin-bottom: 8px; letter-spacing: 0.4px; }
+  .slide-jump {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 25;
+    display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto;
+    background: var(--bar); border-top: 1px solid var(--border);
+  }
+  body.present-mode .slide { display: none; min-height: calc(100vh - 120px); aspect-ratio: auto; margin: 0; }
+  body.present-mode .slide.pres-active { display: flex; }
+
+  /* 浮动目录抽屉 */
+  #toc-drawer {
+    position: fixed; top: 46px; right: 0; bottom: 0; z-index: 35;
+    width: 280px; max-width: 82vw;
+    background: var(--bar); border-left: 1px solid var(--border);
+    padding: 12px; overflow-y: auto;
+    transform: translateX(102%); transition: transform .22s ease;
+    box-shadow: -10px 0 28px rgba(0,0,0,0.28);
+  }
+  #toc-drawer.open { transform: translateX(0); }
+  .toc-item {
+    display: block; padding: 6px 8px; border-radius: 6px;
+    font-size: 12.5px; color: var(--text); cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .toc-item:hover { background: var(--accent-soft); color: var(--accent); }
+  .toc-h2 { padding-left: 18px; color: var(--dim); }
+  .toc-h3 { padding-left: 30px; font-size: 12px; color: var(--dim); }
+
+  /* 单元格详情底栏 */
+  #cell-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 32;
+    display: none; align-items: center; gap: 8px;
+    padding: 8px 12px; background: var(--bar); border-top: 1px solid var(--border);
+  }
+  #cell-bar.show { display: flex; }
+  #cell-ref { font-size: 11px; font-weight: 700; color: var(--accent); }
+  #cell-val { flex: 1; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: text; }
+
+  .notice {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px; color: var(--dim); font-size: 13.5px;
+    margin-bottom: 10px;
+  }
+  mark.hl { background: var(--mark); color: #111; padding: 0 1px; border-radius: 2px; }
+  mark.hl.cur { background: var(--mark-cur); color: #fff; }
+  #toast {
+    position: fixed; bottom: 58px; left: 50%; transform: translateX(-50%);
+    background: var(--bar); border: 1px solid var(--accent); color: var(--text);
+    padding: 6px 14px; border-radius: 999px; font-size: 12px; z-index: 50;
+    opacity: 0; pointer-events: none; transition: opacity .16s ease;
+  }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body data-kind="{{KIND}}">
+<div id="toolbar">
+  <div class="tb-group">
+    <button class="tb" data-theme-btn="dark" title="深池主题">深池</button>
+    <button class="tb" data-theme-btn="light" title="白纸主题">白纸</button>
+    <button class="tb" data-theme-btn="sepia" title="护眼羊皮纸">护眼</button>
+  </div>
+  <div class="tb-group">
+    <button class="tb" id="btn-font-dec" title="缩小字号">A-</button>
+    <button class="tb" id="btn-font-inc" title="放大字号">A+</button>
+  </div>
+  <div class="tb-group" id="wrap-group" style="display:none;">
+    <button class="tb" id="btn-wrap">自动换行</button>
+  </div>
+  <div class="tb-group" id="pres-group" style="display:none;">
+    <button class="tb" id="btn-present">演播模式</button>
+    <button class="tb" id="btn-pres-prev" style="display:none;">上一页</button>
+    <button class="tb" id="btn-pres-next" style="display:none;">下一页</button>
+  </div>
+  <div class="tb-group" id="filter-group" style="display:none;">
+    <button class="tb" id="btn-filter-rows">仅看匹配行</button>
+  </div>
+  <span class="enc-badge" id="enc-badge" style="display:none;">{{ENCODING}}</span>
+  <div class="tb-spacer"></div>
+  <div class="tb-group">
+    <input class="tb" id="find-input" type="text" placeholder="页内搜索…" />
+    <span id="find-count"></span>
+    <button class="tb" id="btn-find-prev" title="上一个">↑</button>
+    <button class="tb" id="btn-find-next" title="下一个">↓</button>
+  </div>
+  <div class="tb-group">
+    <button class="tb" id="btn-toc" style="display:none;">目录</button>
+    <button class="tb" id="btn-copy">复制</button>
+  </div>
+</div>
+
+<div id="content">{{BODY}}</div>
+
+<aside id="toc-drawer"><div style="font-weight:700;margin-bottom:8px;">文档目录</div><div id="toc-list"></div></aside>
+<div id="cell-bar"><span id="cell-ref"></span><span id="cell-val"></span><button class="tb" id="btn-cell-copy">复制</button></div>
+<div id="toast"></div>
+
+<script>
+(() => {
+  const root = document.documentElement;
+  const body = document.body;
+  const kind = body.dataset.kind || 'doc';
+  const content = document.getElementById('content');
+  const toastEl = document.getElementById('toast');
+  let toastTimer = null;
+
+  const toast = (msg) => {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1400);
+  };
+
+  // 三主题切换
+  const themeBtns = document.querySelectorAll('[data-theme-btn]');
+  const setTheme = (t) => {
+    root.setAttribute('data-theme', t);
+    themeBtns.forEach((b) => b.classList.toggle('active', b.dataset.themeBtn === t));
+  };
+  themeBtns.forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.themeBtn)));
+  setTheme(root.getAttribute('data-theme') || 'dark');
+
+  // 字号调节
+  let fontSize = 15;
+  const applyFont = () => { root.style.setProperty('--doc-font', `${fontSize}px`); };
+  document.getElementById('btn-font-dec').addEventListener('click', () => { fontSize = Math.max(12, fontSize - 1); applyFont(); });
+  document.getElementById('btn-font-inc').addEventListener('click', () => { fontSize = Math.min(22, fontSize + 1); applyFont(); });
+
+  // 编码标签
+  const encBadge = document.getElementById('enc-badge');
+  if (encBadge.textContent.trim()) encBadge.style.display = 'inline-flex';
+
+  // 自动换行（代码与 Markdown）
+  if (kind === 'code' || kind === 'md') {
+    document.getElementById('wrap-group').style.display = 'inline-flex';
+    const btnWrap = document.getElementById('btn-wrap');
+    btnWrap.addEventListener('click', () => {
+      const on = body.classList.toggle('soft-wrap');
+      btnWrap.classList.toggle('active', on);
+    });
+  }
+
+  // 一键复制全文 / 代码
+  document.getElementById('btn-copy').addEventListener('click', () => {
+    const codeLines = content.querySelectorAll('.code-table td.lc');
+    const text = codeLines.length > 0
+      ? Array.from(codeLines).map((td) => td.textContent).join('\n')
+      : content.innerText;
+    navigator.clipboard?.writeText(text).then(() => toast('已复制内容')).catch(() => toast('复制失败'));
+  });
+
+  // 离线轻量语法高亮（零外部 CDN）
+  const KW_RE = /\b(fn|let|mut|pub|struct|enum|impl|trait|use|mod|async|await|match|if|else|for|while|loop|return|const|static|where|type|class|final|void|import|export|from|def|elif|except|try|catch|finally|new|this|super|true|false|null|None|Some|Ok|Err|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|ORDER|BY|GROUP|func|package|var|interface|extends|implements|override|private|protected|public|switch|case|break|continue|default|throw)\b/g;
+  const escapeHtml = (s) => s.replace(/[&<>]/g, (c) => c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;');
+  const highlightLine = (raw) => {
+    const s = raw || '';
+    const tokens = [];
+    const stash = (cls, text) => {
+      const id = `\u0001${tokens.length}\u0002`;
+      tokens.push(`<span class="${cls}">${escapeHtml(text)}</span>`);
+      return id;
+    };
+    let work = s
+      .replace(/(\/\/.*|#.*|--\s.*)/g, (m) => stash('tok-com', m))
+      .replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g, (m) => stash('tok-str', m));
+    work = escapeHtml(work)
+      .replace(KW_RE, '<span class="tok-kw">$1</span>')
+      .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>')
+      .replace(/\b([A-Z][A-Za-z0-9_]{1,})\b/g, '<span class="tok-typ">$1</span>');
+    return work.replace(/\u0001(\d+)\u0002/g, (_, idx) => tokens[Number(idx)] || '');
+  };
+  content.querySelectorAll('.code-table td.lc, pre code').forEach((el) => {
+    if (el.dataset.hlDone) return;
+    el.dataset.hlDone = '1';
+    if (el.tagName === 'CODE' && el.textContent.includes('\n')) {
+      el.innerHTML = el.textContent.split('\n').map(highlightLine).join('\n');
+    } else if (el.tagName === 'TD') {
+      el.innerHTML = highlightLine(el.textContent);
+    }
+  });
+
+  // 浮动目录（TOC）
+  const headings = content.querySelectorAll('h1, h2, h3');
+  if (headings.length >= 2 && kind !== 'sheet') {
+    const btnToc = document.getElementById('btn-toc');
+    const tocDrawer = document.getElementById('toc-drawer');
+    const tocList = document.getElementById('toc-list');
+    btnToc.style.display = 'inline-flex';
+    headings.forEach((h, i) => {
+      if (!h.id) h.id = `pd-h-${i}`;
+      const a = document.createElement('a');
+      a.className = `toc-item toc-${h.tagName.toLowerCase()}`;
+      a.textContent = h.textContent.trim();
+      a.addEventListener('click', () => {
+        h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        tocDrawer.classList.remove('open');
+      });
+      tocList.appendChild(a);
+    });
+    btnToc.addEventListener('click', () => tocDrawer.classList.toggle('open'));
+  }
+
+  // 表格：点击复制单元格 + 仅看匹配行
+  const sheetTable = content.querySelector('table.sheet-table');
+  let filterRowsOnly = false;
+  if (sheetTable) {
+    document.getElementById('filter-group').style.display = 'inline-flex';
+    const btnFilter = document.getElementById('btn-filter-rows');
+    const cellBar = document.getElementById('cell-bar');
+    const cellRef = document.getElementById('cell-ref');
+    const cellVal = document.getElementById('cell-val');
+    let selectedCell = null;
+
+    sheetTable.addEventListener('click', (e) => {
+      const td = e.target.closest('td');
+      if (!td || td.classList.contains('row-idx')) return;
+      if (selectedCell) selectedCell.classList.remove('sel-cell');
+      selectedCell = td;
+      td.classList.add('sel-cell');
+      const rIdx = td.parentElement.rowIndex;
+      const th = sheetTable.querySelectorAll('thead th')[td.cellIndex];
+      cellRef.textContent = `${th ? th.textContent : ''}${rIdx}`;
+      cellVal.textContent = td.textContent;
+      cellBar.classList.add('show');
+    });
+    document.getElementById('btn-cell-copy').addEventListener('click', () => {
+      navigator.clipboard?.writeText(cellVal.textContent).then(() => toast('已复制单元格')).catch(() => {});
+    });
+    btnFilter.addEventListener('click', () => {
+      filterRowsOnly = !filterRowsOnly;
+      btnFilter.classList.toggle('active', filterRowsOnly);
+      applyTableFilter(document.getElementById('find-input').value);
+    });
+  }
+  const applyTableFilter = (q) => {
+    if (!sheetTable) return;
+    const low = q.trim().toLowerCase();
+    sheetTable.querySelectorAll('tbody tr').forEach((tr) => {
+      if (!filterRowsOnly || !low) { tr.classList.remove('row-hidden'); return; }
+      tr.classList.toggle('row-hidden', !tr.innerText.toLowerCase().includes(low));
+    });
+  };
+
+  // PPTX 演播模式 + 页码快跳条
+  const slides = Array.from(content.querySelectorAll('.slide'));
+  if (slides.length > 0 && kind === 'pptx') {
+    document.getElementById('pres-group').style.display = 'inline-flex';
+    const btnPresent = document.getElementById('btn-present');
+    const btnPrev = document.getElementById('btn-pres-prev');
+    const btnNext = document.getElementById('btn-pres-next');
+    let presIdx = 0;
+
+    const jumpBar = document.createElement('div');
+    jumpBar.className = 'slide-jump';
+    slides.forEach((sl, idx) => {
+      const b = document.createElement('button');
+      b.className = 'tb';
+      b.textContent = `${idx + 1}`;
+      b.addEventListener('click', () => {
+        presIdx = idx;
+        if (body.classList.contains('present-mode')) showSlide(idx);
+        else sl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      jumpBar.appendChild(b);
+    });
+    body.appendChild(jumpBar);
+
+    const showSlide = (idx) => {
+      presIdx = Math.max(0, Math.min(slides.length - 1, idx));
+      slides.forEach((sl, i) => sl.classList.toggle('pres-active', i === presIdx));
+    };
+    const togglePresent = () => {
+      const on = body.classList.toggle('present-mode');
+      btnPresent.classList.toggle('active', on);
+      btnPrev.style.display = on ? 'inline-flex' : 'none';
+      btnNext.style.display = on ? 'inline-flex' : 'none';
+      if (on) showSlide(presIdx);
+    };
+    btnPresent.addEventListener('click', togglePresent);
+    btnPrev.addEventListener('click', () => showSlide(presIdx - 1));
+    btnNext.addEventListener('click', () => showSlide(presIdx + 1));
+    window.addEventListener('keydown', (e) => {
+      if (!body.classList.contains('present-mode')) return;
+      if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); showSlide(presIdx + 1); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); showSlide(presIdx - 1); }
+      else if (e.key === 'Escape') togglePresent();
+    });
+  }
+
+  // 全文搜索高亮与跳转
+  const findInput = document.getElementById('find-input');
+  const findCount = document.getElementById('find-count');
+  let marks = [], markIdx = -1;
+  const clearMarks = () => {
+    content.querySelectorAll('mark.hl').forEach((m) => {
+      const parent = m.parentNode;
+      parent.replaceChild(document.createTextNode(m.textContent), m);
+      parent.normalize();
+    });
+    marks = []; markIdx = -1; findCount.textContent = '';
+  };
+  const focusMark = (idx) => {
+    if (!marks.length) return;
+    marks.forEach((m) => m.classList.remove('cur'));
+    markIdx = (idx + marks.length) % marks.length;
+    const cur = marks[markIdx];
+    cur.classList.add('cur');
+    cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    findCount.textContent = `${markIdx + 1}/${marks.length}`;
+  };
+  const runFind = (q) => {
+    clearMarks();
+    applyTableFilter(q);
+    const needle = q.trim();
+    if (!needle) return;
+    const low = needle.toLowerCase();
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => {
+        if (!n.nodeValue || !n.nodeValue.toLowerCase().includes(low)) return NodeFilter.FILTER_SKIP;
+        const p = n.parentElement;
+        if (!p || p.classList.contains('ln')) return NodeFilter.FILTER_SKIP;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const nodes = [];
+    while (walker.nextNode() && nodes.length < 300) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      const val = node.nodeValue;
+      const idx = val.toLowerCase().indexOf(low);
+      if (idx < 0) continue;
+      const frag = document.createDocumentFragment();
+      frag.appendChild(document.createTextNode(val.slice(0, idx)));
+      const mk = document.createElement('mark');
+      mk.className = 'hl';
+      mk.textContent = val.slice(idx, idx + needle.length);
+      frag.appendChild(mk);
+      frag.appendChild(document.createTextNode(val.slice(idx + needle.length)));
+      node.parentNode.replaceChild(frag, node);
+      marks.push(mk);
+    }
+    if (marks.length) focusMark(0);
+    else findCount.textContent = '0/0';
+  };
+  let findTimer = null;
+  findInput.addEventListener('input', () => {
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => runFind(findInput.value), 160);
+  });
+  findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') focusMark(markIdx + (e.shiftKey ? -1 : 1));
+  });
+  document.getElementById('btn-find-prev').addEventListener('click', () => focusMark(markIdx - 1));
+  document.getElementById('btn-find-next').addEventListener('click', () => focusMark(markIdx + 1));
+
+  // 关闭窗口时通知后端释放临时预览目录与 token
+  window.addEventListener('beforeunload', () => {
+    const m = window.location.pathname.match(/\/preview\/([^/]+)\//);
+    if (m && navigator.sendBeacon) {
+      navigator.sendBeacon(`/preview/${m[1]}/close`, '');
+    }
+  });
+})();
+</script>
+</body>
+</html>

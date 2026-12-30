@@ -2900,6 +2900,72 @@ impl PanDeskShell {
         cx.notify();
     }
 
+    /// 尝试使用桌面端统一独立预览窗打开 PDF / Office / Markdown / 源代码 / 音频；返回 `true` 表示已接管。
+    pub fn try_open_rich_preview(&mut self, entry: FileEntry, cx: &mut Context<Self>) -> bool {
+        if entry.is_dir || entry.is_encrypted {
+            return false;
+        }
+        let ext = entry
+            .name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = if ext == "pdf" {
+            crate::backend::RichPreviewKind::Pdf
+        } else if pandesk_core::is_audio_filename(&entry.name) {
+            crate::backend::RichPreviewKind::Audio
+        } else if matches!(
+            ext.as_str(),
+            "docx" | "xlsx" | "xls" | "xlsb" | "ods" | "pptx" | "md" | "markdown" | "doc" | "ppt"
+        ) || pandesk_core::is_code_filename(&entry.name)
+        {
+            crate::backend::RichPreviewKind::Document
+        } else {
+            return false;
+        };
+
+        let mut playlist = Vec::new();
+        if matches!(kind, crate::backend::RichPreviewKind::Audio) {
+            playlist = self
+                .snapshot
+                .files
+                .iter()
+                .filter(|e| {
+                    !e.is_dir && !e.is_encrypted && pandesk_core::is_audio_filename(&e.name)
+                })
+                .map(|e| pandesk_core::StreamPlaylistItem {
+                    remote_path: e.path.clone(),
+                    file_name: e.name.clone(),
+                    size_bytes: e.size_bytes,
+                })
+                .collect();
+            if !playlist.iter().any(|item| item.remote_path == entry.path) {
+                playlist.push(pandesk_core::StreamPlaylistItem {
+                    remote_path: entry.path.clone(),
+                    file_name: entry.name.clone(),
+                    size_bytes: entry.size_bytes,
+                });
+            }
+        }
+        let dark_mode = !matches!(
+            self.snapshot.config.theme,
+            pandesk_core::ThemePreference::Light
+        );
+        self.notice = Some(format!("正在打开内置预览「{}」…", entry.name));
+        if let Err(msg) = self.backend.send(BackendCmd::OpenRichPreview {
+            remote_path: entry.path,
+            file_name: entry.name,
+            ext,
+            kind,
+            playlist,
+            dark_mode,
+        }) {
+            self.notice = Some(msg.to_owned());
+        }
+        cx.notify();
+        true
+    }
+
     /// 设置全局下载限速（KB/s，`0` 表示不限速）并立即热生效。
     pub fn set_download_speed_limit(&mut self, kbps: u64, cx: &mut Context<Self>) {
         self.snapshot.config.download.speed_limit_kbps = kbps;

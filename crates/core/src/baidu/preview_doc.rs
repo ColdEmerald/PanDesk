@@ -33,11 +33,20 @@ use crate::baidu::locate::MOBILE_USER_AGENT;
 use crate::error::CoreError;
 use crate::secret::SecretString;
 
-/// 电子表格单页最大渲染行数（防止 10 万行表格撑爆 WebView DOM）。
-const MAX_SHEET_ROWS: usize = 500;
+/// 电子表格单页最大渲染行数（支持 2500 行流畅浏览，超越基础 500 行）。
+const MAX_SHEET_ROWS: usize = 2500;
 
 /// 电子表格单页最大渲染列数。
-const MAX_SHEET_COLS: usize = 50;
+const MAX_SHEET_COLS: usize = 100;
+
+/// 单个内嵌图片提取上限（8 MiB）。
+const MAX_EMBEDDED_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 单份文档内嵌图片总提取上限（32 MiB）。
+const MAX_TOTAL_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 统一离线增强预览壳 HTML（含三主题、字号、搜索高亮、TOC、表格筛选与离线语法高亮）。
+const PREVIEW_SHELL_HTML: &str = include_str!("../preview_shell.html");
 
 /// 单个 XML 解压最大字节上限（32 MiB，防 ZIP 炸弹）。
 const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
@@ -293,7 +302,64 @@ pub async fn download_preview_file(
     Ok(())
 }
 
-/// 将本地文档文件解析为深/浅自适应安全 HTML。
+/// 判断文件名是否为可进行语法高亮与行号预览的源代码/文本文件。
+#[must_use]
+pub fn is_code_filename(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "dart"
+            | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "hpp"
+            | "cs"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "diff"
+            | "patch"
+            | "lua"
+            | "php"
+            | "rb"
+            | "swift"
+            | "txt"
+            | "log"
+            | "csv"
+    )
+}
+
+/// 将本地文档文件解析为深/浅/护眼三主题自适应安全 HTML（兼容旧调用方，不提取图片）。
 ///
 /// # Errors
 /// 文件无法读取、ZIP/XML 结构损坏或格式不受支持时返回 `CoreError`。
@@ -303,30 +369,58 @@ pub fn render_document_html(
     dark_mode: bool,
     sheet_index: Option<usize>,
 ) -> Result<OfficePreviewHtml, CoreError> {
+    render_document_html_with_media(local_path, ext, dark_mode, sheet_index, None, None)
+}
+
+/// 将本地文档/代码文件解析为增强安全 HTML，可选将 DOCX/PPTX 内嵌图片解出至 `media_dir`。
+///
+/// # Errors
+/// 文件无法读取、ZIP/XML 结构损坏或格式不受支持时返回 `CoreError`。
+pub fn render_document_html_with_media(
+    local_path: &Path,
+    ext: &str,
+    dark_mode: bool,
+    sheet_index: Option<usize>,
+    media_dir: Option<&Path>,
+    media_url_prefix: Option<&str>,
+) -> Result<OfficePreviewHtml, CoreError> {
     let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let title = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("文档预览")
+        .to_owned();
     match lower.as_str() {
-        "docx" => render_docx(local_path, dark_mode),
-        "xlsx" | "xls" | "xlsb" | "ods" => render_spreadsheet(local_path, dark_mode, sheet_index),
-        "pptx" => render_pptx(local_path, dark_mode),
-        "md" | "markdown" => render_markdown(local_path, dark_mode),
+        "docx" => render_docx(local_path, &title, dark_mode, media_dir, media_url_prefix),
+        "xlsx" | "xls" | "xlsb" | "ods" => {
+            render_spreadsheet(local_path, &title, dark_mode, sheet_index)
+        }
+        "pptx" => render_pptx(local_path, &title, dark_mode, media_dir, media_url_prefix),
+        "md" | "markdown" => render_markdown(local_path, &title, dark_mode),
         "doc" | "ppt" => {
             if is_ole2_file(local_path) {
                 Ok(OfficePreviewHtml {
                     html: wrap_html(
                         dark_mode,
-                        "<div class='notice'>检测到旧版二进制 Office 格式（.doc / .ppt）。受限于安全与轻量体积策略，请点击右上角下载并使用系统 WPS / Office 打开。</div>",
+                        "doc",
+                        &title,
+                        "",
+                        "<div class='notice'>检测到旧版二进制 Office 格式（.doc / .ppt）。受限于安全与轻量体积策略，请点击下载并使用系统 WPS / Office 打开。</div>",
                     ),
                     sheets: Vec::new(),
                     truncated: false,
                     notice: Some("旧版二进制 Office 格式暂不支持直接解析预览".to_owned()),
                 })
             } else if lower == "doc" {
-                render_plain_text_doc(local_path, dark_mode)
+                render_code_html(local_path, &title, dark_mode)
             } else {
                 Err(CoreError::InvalidInput(
                     "暂不支持预览该 .ppt 文件".to_owned(),
                 ))
             }
+        }
+        other if is_code_filename(&format!("file.{other}")) => {
+            render_code_html(local_path, &title, dark_mode)
         }
         other => Err(CoreError::InvalidInput(format!(
             "暂不支持文档解析格式：.{other}"
@@ -357,111 +451,118 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
-fn wrap_html(dark_mode: bool, body: &str) -> String {
-    let (bg, surface, text, dim, border, accent, code_bg) = if dark_mode {
-        (
-            "#0f1114",
-            "#15181c",
-            "#eef2f7",
-            "#9aa4b2",
-            "rgba(255,255,255,0.10)",
-            "#4f8ef7",
-            "#1d2127",
-        )
-    } else {
-        (
-            "#f1f3f6",
-            "#ffffff",
-            "#11161d",
-            "#4e5968",
-            "rgba(15,17,20,0.12)",
-            "#3b7df0",
-            "#e9edf3",
-        )
+fn wrap_html(dark_mode: bool, kind: &str, title: &str, encoding: &str, body: &str) -> String {
+    let theme = if dark_mode { "dark" } else { "light" };
+    PREVIEW_SHELL_HTML
+        .replace("{{THEME}}", theme)
+        .replace("{{KIND}}", kind)
+        .replace("{{TITLE}}", &escape_html(title))
+        .replace("{{ENCODING}}", &escape_html(encoding))
+        .replace("{{BODY}}", body)
+}
+
+fn is_supported_image_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+}
+
+fn parse_rels_map(archive: &mut ZipArchive<File>, rels_path: &str) -> Vec<(String, String)> {
+    let Ok(xml) = read_zip_xml_string(archive, rels_path) else {
+        return Vec::new();
     };
-    format!(
-        r#"<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src http://127.0.0.1:* data:;" />
-<style>
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; padding: 16px;
-    background: {bg}; color: {text};
-    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 15px; line-height: 1.65; word-wrap: break-word;
-  }}
-  h1, h2, h3, h4 {{ margin: 1.1em 0 0.45em; line-height: 1.35; }}
-  h1 {{ font-size: 1.45em; border-bottom: 1px solid {border}; padding-bottom: 6px; }}
-  h2 {{ font-size: 1.25em; }}
-  h3 {{ font-size: 1.1em; }}
-  p {{ margin: 0.45em 0; }}
-  a {{ color: {accent}; text-decoration: none; }}
-  blockquote {{
-    margin: 0.7em 0; padding: 8px 12px;
-    border-left: 3px solid {accent};
-    background: {surface}; color: {dim};
-    border-radius: 0 8px 8px 0;
-  }}
-  pre {{
-    background: {code_bg}; border: 1px solid {border};
-    border-radius: 8px; padding: 12px; overflow-x: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
-  }}
-  code {{
-    background: {code_bg}; padding: 1px 5px; border-radius: 4px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em;
-  }}
-  pre code {{ background: none; padding: 0; }}
-  .table-wrap {{ overflow-x: auto; margin: 10px 0; border-radius: 8px; border: 1px solid {border}; }}
-  table {{ border-collapse: collapse; width: 100%; font-size: 13px; background: {surface}; }}
-  th, td {{ border: 1px solid {border}; padding: 6px 10px; text-align: left; vertical-align: top; white-space: nowrap; }}
-  th {{ background: {code_bg}; font-weight: 600; position: sticky; top: 0; z-index: 2; }}
-  .row-idx {{ background: {code_bg}; color: {dim}; font-variant-numeric: tabular-nums; position: sticky; left: 0; z-index: 1; text-align: center; }}
-  .slide {{
-    background: {surface}; border: 1px solid {border}; border-radius: 12px;
-    padding: 18px; margin-bottom: 14px; min-height: 180px;
-  }}
-  .slide-no {{ font-size: 11px; color: {accent}; font-weight: 600; margin-bottom: 8px; letter-spacing: 0.5px; }}
-  .notice {{
-    background: {surface}; border: 1px solid {border}; border-radius: 10px;
-    padding: 14px; color: {dim}; font-size: 14px;
-  }}
-</style>
-</head>
-<body>{body}</body>
-</html>"#
-    )
-}
-
-fn read_zip_xml_string(
-    archive: &mut ZipArchive<File>,
-    entry_name: &str,
-) -> Result<String, CoreError> {
-    let file = archive
-        .by_name(entry_name)
-        .map_err(|_| CoreError::InvalidInput(format!("文档缺少核心条目：{entry_name}")))?;
-    if file.size() > MAX_XML_ENTRY_BYTES {
-        return Err(CoreError::InvalidInput(
-            "文档内部 XML 超出安全大小上限".to_owned(),
-        ));
+    let mut reader = XmlReader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut id = String::new();
+                let mut target = String::new();
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        b"Id" => id = String::from_utf8_lossy(&attr.value).into_owned(),
+                        b"Target" => target = String::from_utf8_lossy(&attr.value).into_owned(),
+                        _ => {}
+                    }
+                }
+                if !id.is_empty() && !target.is_empty() && !target.contains("..") {
+                    out.push((id, target));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
     }
-    let mut text = String::new();
-    file.take(MAX_XML_ENTRY_BYTES)
-        .read_to_string(&mut text)
-        .map_err(|err| CoreError::Storage(format!("读取文档 XML 失败：{err}")))?;
-    Ok(text)
+    out
 }
 
-fn render_docx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, CoreError> {
+fn extract_embedded_image(
+    archive: &mut ZipArchive<File>,
+    zip_entry_path: &str,
+    media_dir: &Path,
+    media_url_prefix: &str,
+    extracted_total: &mut u64,
+    counter: &mut usize,
+) -> Option<String> {
+    if !is_supported_image_ext(zip_entry_path) || *extracted_total >= MAX_TOTAL_MEDIA_BYTES {
+        return None;
+    }
+    let ext = zip_entry_path.rsplit('.').next()?.to_ascii_lowercase();
+    let mut entry = archive.by_name(zip_entry_path).ok()?;
+    if entry.size() > MAX_EMBEDDED_IMAGE_BYTES {
+        return None;
+    }
+    if fs::create_dir_all(media_dir).is_err() {
+        return None;
+    }
+    let mut data = Vec::new();
+    entry
+        .by_ref()
+        .take(MAX_EMBEDDED_IMAGE_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX_EMBEDDED_IMAGE_BYTES {
+        return None;
+    }
+    *extracted_total = extracted_total.saturating_add(data.len() as u64);
+    *counter = counter.saturating_add(1);
+    let safe_name = format!("img_{counter}.{ext}");
+    let out_path = media_dir.join(&safe_name);
+    fs::write(&out_path, &data).ok()?;
+    Some(format!(
+        "{}/{}",
+        media_url_prefix.trim_end_matches('/'),
+        safe_name
+    ))
+}
+
+fn render_docx(
+    local_path: &Path,
+    title: &str,
+    dark_mode: bool,
+    media_dir: Option<&Path>,
+    media_url_prefix: Option<&str>,
+) -> Result<OfficePreviewHtml, CoreError> {
     let file = File::open(local_path)
         .map_err(|err| CoreError::Storage(format!("打开 DOCX 文件失败：{err}")))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|_| CoreError::InvalidInput("文件不是有效的 DOCX 文档".to_owned()))?;
     let xml = read_zip_xml_string(&mut archive, "word/document.xml")?;
+    let rels = if media_dir.is_some() && media_url_prefix.is_some() {
+        parse_rels_map(&mut archive, "word/_rels/document.xml.rels")
+    } else {
+        Vec::new()
+    };
+    let mut extracted_total = 0_u64;
+    let mut img_counter = 0_usize;
 
     let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(false);
@@ -481,7 +582,7 @@ fn render_docx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
                 b"tbl" => {
                     in_table = true;
-                    body.push_str("<div class='table-wrap'><table>");
+                    body.push_str("<div class='table-wrap'><table class='sheet-table'>");
                 }
                 b"tr" if in_table => {
                     in_row = true;
@@ -501,14 +602,41 @@ fn render_docx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
                         if attr.key.local_name().as_ref() == b"val" {
                             let val = String::from_utf8_lossy(&attr.value);
                             let low = val.to_ascii_lowercase();
-                            if low.contains("heading1") || low == "1" {
+                            if low.contains("heading1") || low == "1" || low.contains("title") {
                                 heading_level = 1;
                             } else if low.contains("heading2") || low == "2" {
                                 heading_level = 2;
                             } else if low.contains("heading3") || low == "3" {
                                 heading_level = 3;
-                            } else if low.contains("title") {
-                                heading_level = 1;
+                            }
+                        }
+                    }
+                }
+                b"blip" => {
+                    if let (Some(mdir), Some(prefix)) = (media_dir, media_url_prefix) {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"embed" {
+                                let rid = String::from_utf8_lossy(&attr.value);
+                                if let Some((_, target)) = rels.iter().find(|(id, _)| id == &*rid) {
+                                    let norm = if target.starts_with('/') {
+                                        target.trim_start_matches('/').to_owned()
+                                    } else {
+                                        format!("word/{}", target.trim_start_matches("./"))
+                                    };
+                                    if let Some(src) = extract_embedded_image(
+                                        &mut archive,
+                                        &norm,
+                                        mdir,
+                                        prefix,
+                                        &mut extracted_total,
+                                        &mut img_counter,
+                                    ) {
+                                        let _ = write!(
+                                            para_buf,
+                                            "<img class='doc-img' loading='lazy' src='{src}' />"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -577,7 +705,7 @@ fn render_docx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
         body.push_str("<div class='notice'>该文档暂无可显示的文本内容。</div>");
     }
     Ok(OfficePreviewHtml {
-        html: wrap_html(dark_mode, &body),
+        html: wrap_html(dark_mode, "doc", title, "", &body),
         sheets: Vec::new(),
         truncated: false,
         notice: None,
@@ -615,8 +743,28 @@ fn format_cell(cell: &Data) -> String {
     }
 }
 
+fn read_zip_xml_string(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+) -> Result<String, CoreError> {
+    let file = archive
+        .by_name(entry_name)
+        .map_err(|_| CoreError::InvalidInput(format!("文档缺少核心条目：{entry_name}")))?;
+    if file.size() > MAX_XML_ENTRY_BYTES {
+        return Err(CoreError::InvalidInput(
+            "文档内部 XML 超出安全大小上限".to_owned(),
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_XML_ENTRY_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|err| CoreError::Storage(format!("读取文档 XML 失败：{err}")))?;
+    Ok(text)
+}
+
 fn render_spreadsheet(
     local_path: &Path,
+    title: &str,
     dark_mode: bool,
     sheet_index: Option<usize>,
 ) -> Result<OfficePreviewHtml, CoreError> {
@@ -625,7 +773,13 @@ fn render_spreadsheet(
     let sheets = workbook.sheet_names();
     if sheets.is_empty() {
         return Ok(OfficePreviewHtml {
-            html: wrap_html(dark_mode, "<div class='notice'>工作簿为空。</div>"),
+            html: wrap_html(
+                dark_mode,
+                "sheet",
+                title,
+                "",
+                "<div class='notice'>工作簿为空。</div>",
+            ),
             sheets,
             truncated: false,
             notice: None,
@@ -647,10 +801,12 @@ fn render_spreadsheet(
     if truncated {
         let _ = write!(
             body,
-            "<div class='notice' style='margin-bottom:10px'>当前工作表共 {total_rows} 行 × {total_cols} 列，已展示前 {show_rows} 行 × {show_cols} 列以保证流畅浏览。</div>"
+            "<div class='notice'>当前工作表共 {total_rows} 行 × {total_cols} 列，已展示前 {show_rows} 行 × {show_cols} 列以保证流畅浏览（点击任意单元格可查看并复制完整内容）。</div>"
         );
     }
-    body.push_str("<div class='table-wrap'><table><thead><tr><th class='row-idx'>#</th>");
+    body.push_str(
+        "<div class='table-wrap'><table class='sheet-table'><thead><tr><th class='row-idx'>#</th>",
+    );
     for c in 0..show_cols {
         let _ = write!(body, "<th>{}</th>", col_label(c));
     }
@@ -666,14 +822,20 @@ fn render_spreadsheet(
     body.push_str("</tbody></table></div>");
 
     Ok(OfficePreviewHtml {
-        html: wrap_html(dark_mode, &body),
+        html: wrap_html(dark_mode, "sheet", title, "", &body),
         sheets,
         truncated,
         notice: truncated.then(|| "表格较大，已按安全行列上限截断展示".to_owned()),
     })
 }
 
-fn render_pptx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, CoreError> {
+fn render_pptx(
+    local_path: &Path,
+    title: &str,
+    dark_mode: bool,
+    media_dir: Option<&Path>,
+    media_url_prefix: Option<&str>,
+) -> Result<OfficePreviewHtml, CoreError> {
     let file = File::open(local_path)
         .map_err(|err| CoreError::Storage(format!("打开 PPTX 文件失败：{err}")))?;
     let mut archive = ZipArchive::new(file)
@@ -695,7 +857,18 @@ fn render_pptx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
 
     let total = slide_entries.len();
     let mut body = String::new();
-    for (idx, (_, entry_name)) in slide_entries.iter().enumerate() {
+    let mut extracted_total = 0_u64;
+    let mut img_counter = 0_usize;
+
+    for (idx, (slide_num, entry_name)) in slide_entries.iter().enumerate() {
+        let rels = if media_dir.is_some() && media_url_prefix.is_some() {
+            parse_rels_map(
+                &mut archive,
+                &format!("ppt/slides/_rels/slide{slide_num}.xml.rels"),
+            )
+        } else {
+            Vec::new()
+        };
         let xml = read_zip_xml_string(&mut archive, entry_name)?;
         let mut reader = XmlReader::from_str(&xml);
         let mut buf = Vec::new();
@@ -703,17 +876,47 @@ fn render_pptx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
         let mut in_para = false;
         let mut para = String::new();
         let mut lines = Vec::new();
+        let mut slide_imgs = Vec::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                    b"p" => {
-                        in_para = true;
-                        para.clear();
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                    match e.local_name().as_ref() {
+                        b"p" => {
+                            in_para = true;
+                            para.clear();
+                        }
+                        b"t" => in_text = true,
+                        b"blip" => {
+                            if let (Some(mdir), Some(prefix)) = (media_dir, media_url_prefix) {
+                                for attr in e.attributes().flatten() {
+                                    if attr.key.local_name().as_ref() == b"embed" {
+                                        let rid = String::from_utf8_lossy(&attr.value);
+                                        if let Some((_, target)) =
+                                            rels.iter().find(|(id, _)| id == &*rid)
+                                        {
+                                            let norm = target
+                                                .replace("../", "ppt/")
+                                                .trim_start_matches('/')
+                                                .to_owned();
+                                            if let Some(src) = extract_embedded_image(
+                                                &mut archive,
+                                                &norm,
+                                                mdir,
+                                                prefix,
+                                                &mut extracted_total,
+                                                &mut img_counter,
+                                            ) {
+                                                slide_imgs.push(src);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    b"t" => in_text = true,
-                    _ => {}
-                },
+                }
                 Ok(Event::Text(e)) if in_text && in_para => {
                     if let Ok(t) = e.unescape() {
                         para.push_str(&t);
@@ -743,8 +946,8 @@ fn render_pptx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
             "<div class='slide'><div class='slide-no'>第 {} / {total} 页</div>",
             idx + 1
         );
-        if lines.is_empty() {
-            body.push_str("<p style='color:gray'>（此页无可提取文字，可能为纯图片幻灯片）</p>");
+        if lines.is_empty() && slide_imgs.is_empty() {
+            body.push_str("<p style='color:gray'>（此页无可提取文字或图片）</p>");
         } else {
             for (li, line) in lines.iter().enumerate() {
                 if li == 0 {
@@ -752,6 +955,9 @@ fn render_pptx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
                 } else {
                     let _ = write!(body, "<p>{line}</p>");
                 }
+            }
+            for src in slide_imgs {
+                let _ = write!(body, "<img class='doc-img' loading='lazy' src='{src}' />");
             }
         }
         body.push_str("</div>");
@@ -761,14 +967,18 @@ fn render_pptx(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, 
         body.push_str("<div class='notice'>未找到可预览的幻灯片页面。</div>");
     }
     Ok(OfficePreviewHtml {
-        html: wrap_html(dark_mode, &body),
+        html: wrap_html(dark_mode, "pptx", title, "", &body),
         sheets: Vec::new(),
         truncated: false,
         notice: None,
     })
 }
 
-fn render_markdown(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHtml, CoreError> {
+fn render_markdown(
+    local_path: &Path,
+    title: &str,
+    dark_mode: bool,
+) -> Result<OfficePreviewHtml, CoreError> {
     let raw = fs::read(local_path)
         .map_err(|err| CoreError::Storage(format!("读取 Markdown 文件失败：{err}")))?;
     let truncated = raw.len() > MAX_MARKDOWN_BYTES;
@@ -777,9 +987,9 @@ fn render_markdown(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHt
     } else {
         &raw[..]
     };
-    let text = match std::str::from_utf8(slice) {
-        Ok(s) => s.to_owned(),
-        Err(_) => GB18030.decode(slice).0.into_owned(),
+    let (text, enc_label) = match std::str::from_utf8(slice) {
+        Ok(s) => (s.to_owned(), "UTF-8"),
+        Err(_) => (GB18030.decode(slice).0.into_owned(), "GB18030"),
     };
 
     let mut options = Options::empty();
@@ -794,30 +1004,52 @@ fn render_markdown(local_path: &Path, dark_mode: bool) -> Result<OfficePreviewHt
     }
 
     Ok(OfficePreviewHtml {
-        html: wrap_html(dark_mode, &rendered),
+        html: wrap_html(dark_mode, "md", title, enc_label, &rendered),
         sheets: Vec::new(),
         truncated,
         notice: truncated.then(|| "文件过大，已截断前 2 MB".to_owned()),
     })
 }
 
-fn render_plain_text_doc(
+fn render_code_html(
     local_path: &Path,
+    title: &str,
     dark_mode: bool,
 ) -> Result<OfficePreviewHtml, CoreError> {
-    let raw =
-        fs::read(local_path).map_err(|err| CoreError::Storage(format!("读取文档失败：{err}")))?;
-    let take = raw.len().min(MAX_MARKDOWN_BYTES);
-    let text = match std::str::from_utf8(&raw[..take]) {
-        Ok(s) => s.to_owned(),
-        Err(_) => GB18030.decode(&raw[..take]).0.into_owned(),
+    let raw = fs::read(local_path)
+        .map_err(|err| CoreError::Storage(format!("读取代码文件失败：{err}")))?;
+    let truncated = raw.len() > MAX_MARKDOWN_BYTES;
+    let slice = if truncated {
+        &raw[..MAX_MARKDOWN_BYTES]
+    } else {
+        &raw[..]
     };
-    let body = format!("<pre>{}</pre>", escape_html(&text));
+    let (text, enc_label) = if let Ok(s) = std::str::from_utf8(slice) {
+        (s.to_owned(), "UTF-8")
+    } else {
+        (GB18030.decode(slice).0.into_owned(), "GB18030")
+    };
+
+    let mut body = String::with_capacity(text.len() * 2 + 256);
+    if truncated {
+        body.push_str("<div class='notice'>文件超过 2 MB，仅展示前段内容。</div>");
+    }
+    body.push_str("<div class='code-viewer'><table class='code-table'><tbody>");
+    for (idx, line) in text.split('\n').enumerate() {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        let _ = write!(
+            body,
+            "<tr><td class='ln'>{}</td><td class='lc'>{}</td></tr>",
+            idx + 1,
+            escape_html(clean)
+        );
+    }
+    body.push_str("</tbody></table></div>");
     Ok(OfficePreviewHtml {
-        html: wrap_html(dark_mode, &body),
+        html: wrap_html(dark_mode, "code", title, enc_label, &body),
         sheets: Vec::new(),
-        truncated: raw.len() > MAX_MARKDOWN_BYTES,
-        notice: None,
+        truncated,
+        notice: truncated.then(|| "文件过大，已截断前 2 MB".to_owned()),
     })
 }
 

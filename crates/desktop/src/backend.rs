@@ -446,6 +446,32 @@ pub enum BackendCmd {
         /// 为 `true` 时优先使用 PanDesk 内置 WebView2 HTML5 播放器窗口。
         builtin: bool,
     },
+    /// 为 PDF / Office / Markdown / 源代码 / 音频拉起统一独立预览窗。
+    OpenRichPreview {
+        /// 网盘绝对路径。
+        remote_path: RemotePath,
+        /// 文件名。
+        file_name: String,
+        /// 扩展名（小写无点）。
+        ext: String,
+        /// 预览类型。
+        kind: RichPreviewKind,
+        /// 同目录选集列表（仅音频使用）。
+        playlist: Vec<pandesk_core::StreamPlaylistItem>,
+        /// 是否默认深池主题。
+        dark_mode: bool,
+    },
+}
+
+/// 桌面端独立预览窗支持的富媒体类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RichPreviewKind {
+    /// PDF（Chromium 原生 Range PDF + 三主题护眼滤镜）。
+    Pdf,
+    /// DOCX / XLSX / XLS / ODS / PPTX / Markdown / 源代码。
+    Document,
+    /// 音频流播（独立深池唱片窗 + 8 档倍速 + 选集 + 定时关闭）。
+    Audio,
 }
 
 /// 已在后台线程池预解码完成的 UI 就绪预览数据（零 UI 线程解码阻塞）。
@@ -3766,6 +3792,96 @@ impl BackendRuntime {
                                             let _ = tx
                                                 .send(BackendEvent::Error(format!(
                                                     "准备云端视频流失败：{err}"
+                                                )))
+                                                .await;
+                                        }
+                                    }
+                                });
+                            }
+                            BackendCmd::OpenRichPreview {
+                                remote_path,
+                                file_name,
+                                ext,
+                                kind,
+                                playlist,
+                                dark_mode,
+                            } => {
+                                let proxy = Arc::clone(&stream_proxy);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let (url_res, win_w, win_h, label) = match kind {
+                                        RichPreviewKind::Pdf => (
+                                            proxy
+                                                .register_pdf_preview(
+                                                    remote_path,
+                                                    file_name.clone(),
+                                                )
+                                                .await,
+                                            1080.0,
+                                            780.0,
+                                            "PDF 预览",
+                                        ),
+                                        RichPreviewKind::Document => (
+                                            proxy
+                                                .register_document_preview(
+                                                    remote_path,
+                                                    file_name.clone(),
+                                                    ext,
+                                                    dark_mode,
+                                                    60 * 1024 * 1024,
+                                                )
+                                                .await,
+                                            1080.0,
+                                            780.0,
+                                            "文档预览",
+                                        ),
+                                        RichPreviewKind::Audio => (
+                                            proxy
+                                                .register_audio_player(
+                                                    remote_path,
+                                                    file_name.clone(),
+                                                    playlist,
+                                                )
+                                                .await,
+                                            460.0,
+                                            700.0,
+                                            "音频播放",
+                                        ),
+                                    };
+                                    match url_res {
+                                        Ok(url) => {
+                                            #[cfg(target_os = "windows")]
+                                            let launch = {
+                                                let title = file_name.clone();
+                                                tokio::task::spawn_blocking(move || {
+                                                    crate::player_window::spawn_preview_window(
+                                                        &url, &title, win_w, win_h,
+                                                    )
+                                                })
+                                                .await
+                                            };
+                                            #[cfg(not(target_os = "windows"))]
+                                            let launch: Result<Result<String, String>, ()> =
+                                                Ok(Err("当前平台暂不支持内置预览窗".to_owned()));
+                                            let notice = match launch {
+                                                Ok(Ok(name)) => {
+                                                    format!("已在{name}中打开{label}「{file_name}」")
+                                                }
+                                                Ok(Err(hint)) => hint,
+                                                Err(_) => format!("启动{label}窗口失败"),
+                                            };
+                                            let _ = tx
+                                                .send(BackendEvent::VideoStreamReady {
+                                                    stream_url: String::new(),
+                                                    player_name: None,
+                                                    notice,
+                                                })
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            let _ = tx
+                                                .send(BackendEvent::Error(format!(
+                                                    "打开{label}失败：{err}"
                                                 )))
                                                 .await;
                                         }

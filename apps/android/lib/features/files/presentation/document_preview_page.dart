@@ -49,11 +49,13 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   void initState() {
     super.initState();
     _webCtrl = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.disabled)
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (req) {
-            if (req.url.startsWith('about:') || req.url.startsWith('data:')) {
+            if (req.url.startsWith('about:') ||
+                req.url.startsWith('data:') ||
+                req.url.startsWith('http://127.0.0.1:')) {
               return NavigationDecision.navigate;
             }
             return NavigationDecision.prevent;

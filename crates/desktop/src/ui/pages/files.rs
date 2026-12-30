@@ -1041,7 +1041,9 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                 this.stream_video_in_player(dbl_entry.clone(), false, true, cx);
                             } else if event.click_count() >= 2 && !is_dir {
                                 this.select_file(Some(fs_id), cx);
-                                this.open_lightbox(cx);
+                                if !this.try_open_rich_preview(dbl_entry.clone(), cx) {
+                                    this.open_lightbox(cx);
+                                }
                             } else {
                                 this.handle_row_click(
                                     fs_id,

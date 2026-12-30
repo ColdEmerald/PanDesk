@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{TITLE}} - PanDesk 音频</title>
+<style>
+  :root {
+    --bg: #080e17;
+    --panel: rgba(13, 21, 32, 0.94);
+    --hover: rgba(255, 255, 255, 0.08);
+    --border: rgba(125, 211, 252, 0.16);
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --text: #eef2f7;
+    --dim: #9aa4b2;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.16);
+    --accent-border: rgba(56, 189, 248, 0.45);
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: radial-gradient(circle at top, #132238 0%, var(--bg) 68%);
+    color: var(--text);
+    font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #app {
+    display: flex; flex-direction: column; height: 100%; position: relative;
+  }
+  .topbar {
+    padding: 14px 16px 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .badge {
+    font-size: 10.5px; font-weight: 700; color: var(--accent);
+    background: var(--accent-soft); border: 1px solid var(--accent-border);
+    padding: 2px 8px; border-radius: 999px;
+  }
+  .top-btns { display: flex; gap: 6px; }
+  .center {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 0 24px; min-height: 0;
+  }
+  .disc-wrap {
+    width: 196px; height: 196px; border-radius: 50%;
+    background: radial-gradient(circle, #182b44 0%, #0b1420 55%, #050910 100%);
+    border: 2px solid rgba(125, 211, 252, 0.22);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), 0 0 36px rgba(56, 189, 248, 0.14);
+    display: flex; align-items: center; justify-content: center;
+    animation: spinDisc 16s linear infinite;
+    animation-play-state: paused;
+  }
+  .disc-wrap.playing { animation-play-state: running; }
+  .disc-core {
+    width: 68px; height: 68px; border-radius: 50%;
+    background: #0d1724; border: 2px solid var(--accent-border);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--accent);
+  }
+  @keyframes spinDisc { to { transform: rotate(360deg); } }
+  .track-title {
+    margin-top: 24px; font-size: 18px; font-weight: 600;
+    text-align: center; max-width: 100%;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .track-meta {
+    margin-top: 6px; font-size: 12px; color: var(--dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .eq-bars {
+    margin-top: 16px; display: flex; align-items: flex-end; gap: 4px; height: 18px;
+  }
+  .eq-bars i {
+    width: 3px; height: 6px; border-radius: 2px; background: var(--accent);
+    animation: eq .75s ease-in-out infinite alternate;
+    animation-play-state: paused;
+  }
+  .eq-bars.playing i { animation-play-state: running; }
+  .eq-bars i:nth-child(2) { animation-delay: .18s; height: 13px; }
+  .eq-bars i:nth-child(3) { animation-delay: .36s; height: 9px; }
+  .eq-bars i:nth-child(4) { animation-delay: .54s; height: 15px; }
+  .eq-bars i:nth-child(5) { animation-delay: .27s; height: 8px; }
+  @keyframes eq { from { height: 4px; } to { height: 18px; } }
+
+  .controls {
+    padding: 12px 20px 22px;
+    background: linear-gradient(180deg, transparent, rgba(8, 14, 23, 0.85));
+  }
+  .progress {
+    width: 100%; accent-color: var(--accent); cursor: pointer;
+  }
+  .times {
+    display: flex; justify-content: space-between;
+    font-size: 11.5px; color: var(--dim); font-variant-numeric: tabular-nums;
+    margin-bottom: 12px;
+  }
+  .transport {
+    display: flex; align-items: center; justify-content: center; gap: 14px;
+    margin-bottom: 14px;
+  }
+  .sub-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  button, select {
+    background: rgba(255,255,255,0.08);
+    color: var(--text); border: 1px solid var(--border-subtle);
+    border-radius: 8px; height: 32px; padding: 0 10px;
+    font-size: 12px; cursor: pointer; outline: none;
+  }
+  button:hover, select:hover { background: rgba(255,255,255,0.16); border-color: var(--border); }
+  .circle {
+    border-radius: 50%; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .circle.play {
+    width: 58px; height: 58px;
+    background: var(--accent); color: #05101a; border: none;
+    box-shadow: 0 6px 24px rgba(56, 189, 248, 0.35);
+  }
+  .circle.side { width: 40px; height: 40px; }
+
+  #playlist-panel {
+    position: absolute; inset: 0; z-index: 10;
+    background: rgba(8, 14, 23, 0.97);
+    display: flex; flex-direction: column;
+    transform: translateY(102%);
+    transition: transform .22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #playlist-panel.open { transform: translateY(0); }
+  .pl-head {
+    padding: 14px 16px; display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .pl-body { flex: 1; overflow-y: auto; }
+  .pl-row {
+    padding: 11px 16px; display: flex; align-items: center; gap: 10px;
+    border-bottom: 1px solid rgba(255,255,255,0.04); cursor: pointer;
+    font-size: 13px;
+  }
+  .pl-row:hover { background: var(--hover); }
+  .pl-row.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .pl-num { font-size: 11.5px; color: var(--dim); width: 24px; font-variant-numeric: tabular-nums; }
+  .pl-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #timer-tip { font-size: 11px; color: var(--accent); }
+</style>
+</head>
+<body>
+<div id="app">
+  <audio id="a" src="{{STREAM_URL}}" autoplay preload="metadata"></audio>
+  <div class="topbar">
+    <span class="badge" id="ext-badge">AUDIO</span>
+    <span id="timer-tip"></span>
+    <div class="top-btns">
+      <button id="btn-pl" style="display:none;">列表</button>
+    </div>
+  </div>
+  <div class="center">
+    <div class="disc-wrap" id="disc">
+      <div class="disc-core">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+      </div>
+    </div>
+    <div class="track-title" id="title">{{TITLE}}</div>
+    <div class="track-meta" id="meta">正在缓冲云端音频流…</div>
+    <div class="eq-bars" id="eq"><i></i><i></i><i></i><i></i><i></i></div>
+  </div>
+  <div class="controls">
+    <input class="progress" id="seek" type="range" min="0" max="1000" value="0" />
+    <div class="times"><span id="cur">00:00</span><span id="dur">00:00</span></div>
+    <div class="transport">
+      <button class="circle side" id="btn-prev" title="上一首">⏮</button>
+      <button class="circle side" id="btn-back" title="快退 15s">-15</button>
+      <button class="circle play" id="btn-play" title="播放 / 暂停">⏸</button>
+      <button class="circle side" id="btn-fwd" title="快进 15s">+15</button>
+      <button class="circle side" id="btn-next" title="下一首">⏭</button>
+    </div>
+    <div class="sub-row">
+      <button id="btn-mode">顺序连播</button>
+      <select id="speed" title="倍速">
+        <option value="0.5">0.5x</option>
+        <option value="0.75">0.75x</option>
+        <option value="1" selected>1.0x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="2">2.0x</option>
+        <option value="2.5">2.5x</option>
+        <option value="3">3.0x</option>
+      </select>
+      <select id="sleep" title="定时关闭">
+        <option value="0">定时关闭</option>
+        <option value="15">15 分钟</option>
+        <option value="30">30 分钟</option>
+        <option value="60">60 分钟</option>
+      </select>
+    </div>
+  </div>
+  <div id="playlist-panel">
+    <div class="pl-head">
+      <strong id="pl-title">播放列表</strong>
+      <button id="btn-pl-close">关闭</button>
+    </div>
+    <div class="pl-body" id="pl-body"></div>
+  </div>
+</div>
+<script>
+(() => {
+  const a = document.getElementById('a');
+  const disc = document.getElementById('disc');
+  const eq = document.getElementById('eq');
+  const titleEl = document.getElementById('title');
+  const metaEl = document.getElementById('meta');
+  const badgeEl = document.getElementById('ext-badge');
+  const seek = document.getElementById('seek');
+  const curEl = document.getElementById('cur');
+  const durEl = document.getElementById('dur');
+  const btnPlay = document.getElementById('btn-play');
+  const btnMode = document.getElementById('btn-mode');
+  const speedSel = document.getElementById('speed');
+  const sleepSel = document.getElementById('sleep');
+  const timerTip = document.getElementById('timer-tip');
+  const btnPl = document.getElementById('btn-pl');
+  const plPanel = document.getElementById('playlist-panel');
+  const plBody = document.getElementById('pl-body');
+
+  const MODES = [
+    { id: 'seq', label: '顺序连播' },
+    { id: 'loop', label: '单曲循环' },
+    { id: 'shuffle', label: '随机播放' },
+  ];
+  let modeIdx = 0, playlist = [], currentIdx = 0, seeking = false, sleepTimer = null, sleepEndAt = 0, sleepTick = null;
+
+  const fmt = (s) => {
+    if (!Number.isFinite(s) || s < 0) return '00:00';
+    const t = Math.floor(s), m = Math.floor(t / 60), sec = t % 60;
+    return `${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+  };
+  const stripExt = (n) => {
+    const i = n.lastIndexOf('.');
+    return i > 0 ? n.slice(0, i) : n;
+  };
+  const extOf = (n) => {
+    const i = n.lastIndexOf('.');
+    return i >= 0 && i < n.length - 1 ? n.slice(i + 1).toUpperCase() : 'AUDIO';
+  };
+  const cmpNatural = (x, y) => x.localeCompare(y, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+
+  const syncPlayState = () => {
+    const playing = !a.paused;
+    disc.classList.toggle('playing', playing);
+    eq.classList.toggle('playing', playing);
+    btnPlay.textContent = playing ? '⏸' : '▶';
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: titleEl.textContent, artist: 'PanDesk' });
+    }
+  };
+
+  const loadTrack = (idx) => {
+    if (!playlist.length) return;
+    currentIdx = (idx + playlist.length) % playlist.length;
+    const item = playlist[currentIdx];
+    titleEl.textContent = stripExt(item.name);
+    badgeEl.textContent = extOf(item.name);
+    document.title = `${stripExt(item.name)} - PanDesk 音频`;
+    a.src = item.streamUrl;
+    a.playbackRate = parseFloat(speedSel.value) || 1;
+    a.loop = MODES[modeIdx].id === 'loop';
+    a.play().catch(() => {});
+    renderPlaylist();
+  };
+
+  const nextTrack = () => {
+    if (!playlist.length) return;
+    if (MODES[modeIdx].id === 'shuffle' && playlist.length > 1) {
+      let r = currentIdx;
+      while (r === currentIdx) r = Math.floor(Math.random() * playlist.length);
+      loadTrack(r);
+    } else {
+      loadTrack(currentIdx + 1);
+    }
+  };
+
+  const renderPlaylist = () => {
+    plBody.innerHTML = '';
+    playlist.forEach((item, idx) => {
+      const row = document.createElement('div');
+      row.className = `pl-row${idx === currentIdx ? ' active' : ''}`;
+      row.innerHTML = `<span class="pl-num">${String(idx+1).padStart(2,'0')}</span><span class="pl-name"></span>`;
+      row.querySelector('.pl-name').textContent = stripExt(item.name);
+      row.addEventListener('click', () => { loadTrack(idx); plPanel.classList.remove('open'); });
+      plBody.appendChild(row);
+    });
+    document.getElementById('pl-title').textContent = `播放列表 (${playlist.length})`;
+  };
+
+  const m = window.location.pathname.match(/\/audio\/([^/]+)/);
+  badgeEl.textContent = extOf(titleEl.textContent);
+  titleEl.textContent = stripExt(titleEl.textContent);
+  if (m) {
+    fetch(`/api/playlist/${m[1]}`).then((r) => r.ok ? r.json() : null).then((data) => {
+      if (!data || !Array.isArray(data.items) || !data.items.length) return;
+      const curItem = data.items[data.currentIndex] || data.items[0];
+      playlist = [...data.items].sort((x, y) => cmpNatural(x.name, y.name));
+      currentIdx = Math.max(0, playlist.findIndex((i) => i.streamUrl === curItem.streamUrl));
+      if (playlist.length > 1) btnPl.style.display = 'inline-flex';
+      renderPlaylist();
+    }).catch(() => {});
+  }
+
+  a.addEventListener('play', () => { metaEl.textContent = '在线流播中 · 零下载'; syncPlayState(); });
+  a.addEventListener('pause', syncPlayState);
+  a.addEventListener('ended', () => { if (MODES[modeIdx].id !== 'loop') nextTrack(); });
+  a.addEventListener('timeupdate', () => {
+    const dur = a.duration || 0, cur = a.currentTime || 0;
+    curEl.textContent = fmt(cur);
+    durEl.textContent = fmt(dur);
+    if (!seeking && dur > 0) seek.value = String(Math.round((cur / dur) * 1000));
+  });
+  a.addEventListener('error', () => { metaEl.textContent = '音频解码失败或节点暂不可用'; });
+
+  seek.addEventListener('input', () => { seeking = true; });
+  seek.addEventListener('change', () => {
+    if (a.duration > 0) a.currentTime = (parseFloat(seek.value) / 1000) * a.duration;
+    seeking = false;
+  });
+
+  btnPlay.addEventListener('click', () => { if (a.paused) a.play().catch(() => {}); else a.pause(); });
+  document.getElementById('btn-prev').addEventListener('click', () => loadTrack(currentIdx - 1));
+  document.getElementById('btn-next').addEventListener('click', nextTrack);
+  document.getElementById('btn-back').addEventListener('click', () => { a.currentTime = Math.max(0, (a.currentTime || 0) - 15); });
+  document.getElementById('btn-fwd').addEventListener('click', () => { a.currentTime = Math.min(a.duration || 1e9, (a.currentTime || 0) + 15); });
+  btnMode.addEventListener('click', () => {
+    modeIdx = (modeIdx + 1) % MODES.length;
+    btnMode.textContent = MODES[modeIdx].label;
+    a.loop = MODES[modeIdx].id === 'loop';
+  });
+  speedSel.addEventListener('change', () => { a.playbackRate = parseFloat(speedSel.value) || 1; });
+  sleepSel.addEventListener('change', () => {
+    clearTimeout(sleepTimer); clearInterval(sleepTick); timerTip.textContent = '';
+    const mins = parseInt(sleepSel.value, 10) || 0;
+    if (mins <= 0) return;
+    sleepEndAt = Date.now() + mins * 60000;
+    sleepTick = setInterval(() => {
+      const rem = Math.max(0, Math.round((sleepEndAt - Date.now()) / 1000));
+      timerTip.textContent = `${fmt(rem)} 后停止`;
+    }, 1000);
+    sleepTimer = setTimeout(() => { a.pause(); clearInterval(sleepTick); timerTip.textContent = '已定时暂停'; sleepSel.value = '0'; }, mins * 60000);
+  });
+  btnPl.addEventListener('click', () => plPanel.classList.add('open'));
+  document.getElementById('btn-pl-close').addEventListener('click', () => plPanel.classList.remove('open'));
+  window.addEventListener('keydown', (e) => {
+    if (e.key === ' ') { e.preventDefault(); btnPlay.click(); }
+    else if (e.key === 'ArrowLeft') { a.currentTime = Math.max(0, (a.currentTime || 0) - 5); }
+    else if (e.key === 'ArrowRight') { a.currentTime = Math.min(a.duration || 1e9, (a.currentTime || 0) + 5); }
+  });
+  syncPlayState();
+})();
+</script>
+</body>
+</html>

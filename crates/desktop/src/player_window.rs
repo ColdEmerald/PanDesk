@@ -23,18 +23,30 @@ enum PlayerUserEvent {
     ExitFullscreen,
 }
 
-/// 从命令行参数中解析内置播放器启动指令（仅接受本机回环 `http://127.0.0.1:` 地址）。
+/// 从命令行参数中解析内置播放器/预览窗口启动指令（仅接受本机回环 `http://127.0.0.1:` 地址）。
 #[must_use]
-pub fn parse_player_cli_args() -> Option<(String, String)> {
+pub fn parse_player_cli_args() -> Option<(String, String, f64, f64)> {
     let mut args = std::env::args().skip(1);
     let mut player_url: Option<String> = None;
     let mut title: Option<String> = None;
+    let mut width = 1120.0_f64;
+    let mut height = 660.0_f64;
 
     while let Some(arg) = args.next() {
         if arg == "--player-url" {
             player_url = args.next();
         } else if arg == "--title" {
             title = args.next();
+        } else if arg == "--width"
+            && let Some(raw) = args.next()
+            && let Ok(v) = raw.parse::<f64>()
+        {
+            width = v.clamp(380.0, 2400.0);
+        } else if arg == "--height"
+            && let Some(raw) = args.next()
+            && let Ok(v) = raw.parse::<f64>()
+        {
+            height = v.clamp(320.0, 1600.0);
         }
     }
 
@@ -42,7 +54,12 @@ pub fn parse_player_cli_args() -> Option<(String, String)> {
     if !url.starts_with("http://127.0.0.1:") {
         return None;
     }
-    Some((url, title.unwrap_or_else(|| "PanDesk 播放器".to_owned())))
+    Some((
+        url,
+        title.unwrap_or_else(|| "PanDesk 预览".to_owned()),
+        width,
+        height,
+    ))
 }
 
 fn resolve_webview2_data_dir() -> Option<PathBuf> {
@@ -55,13 +72,26 @@ fn resolve_webview2_data_dir() -> Option<PathBuf> {
 /// # Errors
 /// 播放器地址非法或拉起进程失败时返回中文错误文案。
 pub fn spawn_builtin_player(player_url: &str, title: &str) -> Result<String, String> {
-    if !player_url.starts_with("http://127.0.0.1:") {
-        return Err("仅允许打开本地回环播放器地址".to_owned());
+    spawn_preview_window(player_url, title, 1120.0, 660.0)
+}
+
+/// 启动自定义尺寸的内置预览/播放器独立子进程（仅允许回环地址）。
+///
+/// # Errors
+/// 地址非法或拉起进程失败时返回中文错误文案。
+pub fn spawn_preview_window(
+    url: &str,
+    title: &str,
+    width: f64,
+    height: f64,
+) -> Result<String, String> {
+    if !url.starts_with("http://127.0.0.1:") {
+        return Err("仅允许打开本地回环预览地址".to_owned());
     }
 
     if wry::webview_version().is_err() {
         Command::new("cmd")
-            .args(["/C", "start", "", player_url])
+            .args(["/C", "start", "", url])
             .spawn()
             .map_err(|err| format!("未检测到 WebView2 且回退默认浏览器失败：{err}"))?;
         return Ok("默认浏览器".to_owned());
@@ -70,23 +100,37 @@ pub fn spawn_builtin_player(player_url: &str, title: &str) -> Result<String, Str
     let exe =
         std::env::current_exe().map_err(|err| format!("获取 PanDesk 可执行文件路径失败：{err}"))?;
     Command::new(exe)
-        .args(["--player-url", player_url, "--title", title])
+        .args([
+            "--player-url",
+            url,
+            "--title",
+            title,
+            "--width",
+            &format!("{width:.0}"),
+            "--height",
+            &format!("{height:.0}"),
+        ])
         .spawn()
-        .map_err(|err| format!("拉起内置视频播放窗口失败：{err}"))?;
-    Ok("内置播放器".to_owned())
+        .map_err(|err| format!("拉起内置预览窗口失败：{err}"))?;
+    Ok("内置预览窗".to_owned())
 }
 
-/// 运行独立的 WebView2 视频播放窗口（阻塞直至用户关闭窗口）。
+/// 运行独立的 WebView2 预览/播放窗口（阻塞直至用户关闭窗口）。
 ///
 /// # Errors
 /// 窗口或 WebView2 初始化失败时返回错误文案。
-pub fn run_player_window(player_url: &str, title: &str) -> Result<(), String> {
+pub fn run_player_window(
+    player_url: &str,
+    title: &str,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<PlayerUserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title(format!("{title} - PanDesk"))
-        .with_inner_size(LogicalSize::new(1120.0, 660.0))
-        .with_min_inner_size(LogicalSize::new(640.0, 380.0))
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_min_inner_size(LogicalSize::new(380.0, 320.0))
         .build(&event_loop)
         .map_err(|err| format!("创建播放器窗口失败：{err}"))?;
 

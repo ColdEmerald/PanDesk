@@ -143,8 +143,19 @@ class MainActivity : FlutterActivity() {
                                 Bitmap.CompressFormat.WEBP
                             }
                             bitmap.compress(format, 90, out)
-                            val bytes = out.toByteArray()
-                            mainHandler.post { result.success(bytes) }
+                            val pageDir = File(cacheDir, "pdf_pages")
+                            if (!pageDir.exists()) pageDir.mkdirs()
+                            val outFile = File(pageDir, "s${sessionId}_p${pageIndex}_w${maxWidth}.webp")
+                            outFile.writeBytes(out.toByteArray())
+                            mainHandler.post {
+                                result.success(
+                                    mapOf(
+                                        "path" to outFile.absolutePath,
+                                        "width" to outW,
+                                        "height" to outH,
+                                    )
+                                )
+                            }
                         } catch (e: Exception) {
                             mainHandler.post { result.error("RENDER_FAILED", e.message ?: "渲染 PDF 页面失败", null) }
                         } finally {
@@ -158,6 +169,9 @@ class MainActivity : FlutterActivity() {
                     val sessionId = call.argument<Int>("sessionId") ?: -1
                     pdfExecutor.execute {
                         pdfSessions.remove(sessionId)?.closeQuietly()
+                        File(cacheDir, "pdf_pages")
+                            .listFiles { f -> f.name.startsWith("s${sessionId}_") }
+                            ?.forEach { runCatching { it.delete() } }
                         mainHandler.post { result.success(null) }
                     }
                 }
@@ -231,6 +245,7 @@ class MainActivity : FlutterActivity() {
         pdfExecutor.execute {
             pdfSessions.values.forEach { it.closeQuietly() }
             pdfSessions.clear()
+            runCatching { File(cacheDir, "pdf_pages").deleteRecursively() }
         }
         pdfExecutor.shutdown()
         super.onDestroy()

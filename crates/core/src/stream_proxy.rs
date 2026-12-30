@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -38,8 +39,69 @@ use crate::secret::SecretString;
 /// 内嵌 Deep Pool 深色 HTML5 视频播放器单文件页面（零外部 CDN）。
 const PLAYER_UI_HTML: &str = include_str!("player_ui.html");
 
+/// 内嵌 Deep Pool 桌面端独立音频播控页面（零外部 CDN）。
+const AUDIO_UI_HTML: &str = include_str!("audio_ui.html");
+
 /// 内存中最多保留的近期活跃视频流会话数（LRU 淘汰）。
 const MAX_STREAM_SESSIONS: usize = 8;
+
+/// 内存中最多保留的文档预览会话数（淘汰时自动删除临时图片目录）。
+const MAX_PREVIEW_SESSIONS: usize = 8;
+
+/// 文档预览临时会话（存储 HTML 与解出图片目录）。
+#[derive(Clone)]
+struct PreviewDocSession {
+    token: String,
+    html: Arc<String>,
+    temp_dir: PathBuf,
+}
+
+impl PreviewDocSession {
+    fn cleanup_dir(&self) {
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+/// 最小化 PDF 壳页面（顶部三主题滤镜栏 + 内嵌 Chromium 原生 Range PDF 引擎）。
+const PDF_SHELL_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{{TITLE}} - PanDesk PDF</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0f141c; color: #eef2f7; font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; }
+  #bar { height: 42px; padding: 0 12px; display: flex; align-items: center; gap: 8px; background: #0d1520; border-bottom: 1px solid rgba(125,211,252,0.16); flex-shrink: 0; }
+  .title { font-size: 13px; font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  button { height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.06); color: #eef2f7; font-size: 12px; cursor: pointer; }
+  button.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #38bdf8; font-weight: 600; }
+  #frame-wrap { flex: 1; background: #1e242e; overflow: hidden; }
+  iframe { width: 100%; height: 100%; border: none; transition: filter .15s ease; }
+  iframe.sepia { filter: sepia(0.32) brightness(0.95); }
+  iframe.dark { filter: invert(0.88) hue-rotate(180deg); }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <span class="title">{{TITLE}}</span>
+    <button data-f="none" class="active">白纸</button>
+    <button data-f="sepia">护眼</button>
+    <button data-f="dark">暗色反色</button>
+  </div>
+  <div id="frame-wrap"><iframe id="pdf" src="{{PDF_URL}}"></iframe></div>
+  <script>
+    const frame = document.getElementById('pdf');
+    document.querySelectorAll('button[data-f]').forEach((b) => {
+      b.addEventListener('click', () => {
+        document.querySelectorAll('button[data-f]').forEach((x) => x.classList.remove('active'));
+        b.classList.add('active');
+        frame.className = b.dataset.f === 'none' ? '' : b.dataset.f;
+      });
+    });
+  </script>
+</body>
+</html>"#;
 
 /// 跟随上游 30x 重定向的最大跳数（防 Cookie 跨站泄露）。
 const MAX_STREAM_REDIRECTS: usize = 5;
@@ -104,6 +166,7 @@ struct ActiveStreamTarget {
 pub struct LocalStreamProxy {
     auth_service: Arc<AuthService>,
     sessions: Arc<Mutex<VecDeque<StreamSession>>>,
+    preview_docs: Arc<Mutex<VecDeque<PreviewDocSession>>>,
     bound_port: OnceCell<u16>,
 }
 
@@ -114,6 +177,7 @@ impl LocalStreamProxy {
         Arc::new(Self {
             auth_service,
             sessions: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STREAM_SESSIONS))),
+            preview_docs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_PREVIEW_SESSIONS))),
             bound_port: OnceCell::new(),
         })
     }
@@ -277,6 +341,124 @@ impl LocalStreamProxy {
         ))
     }
 
+    /// 注册桌面端增强文档/代码预览会话（下载 → 解析 HTML + 解出插图 → 回环托管）。
+    ///
+    /// # Errors
+    /// 下载超限、解析失败或端口绑定失败时返回对应 `CoreError`。
+    pub async fn register_document_preview(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+        ext: String,
+        dark_mode: bool,
+        max_bytes: u64,
+    ) -> Result<String, CoreError> {
+        let port = self.ensure_started().await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let temp_dir = std::env::temp_dir()
+            .join("pandesk_preview_sessions")
+            .join(&token);
+        let safe_name: String = file_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let local_file = temp_dir.join(&safe_name);
+        let media_dir = temp_dir.join("media");
+        let media_prefix = format!("/preview/{token}/media");
+
+        if let Err(err) = self
+            .auth_service
+            .download_active_preview_file(&remote_path, &local_file, max_bytes)
+            .await
+        {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(err);
+        }
+
+        let ext_owned = ext.clone();
+        let local_for_parse = local_file.clone();
+        let media_for_parse = media_dir.clone();
+        let parsed = tokio::task::spawn_blocking(move || {
+            crate::baidu::render_document_html_with_media(
+                &local_for_parse,
+                &ext_owned,
+                dark_mode,
+                None,
+                Some(&media_for_parse),
+                Some(&media_prefix),
+            )
+        })
+        .await
+        .map_err(|_| CoreError::Network("文档解析线程异常中断".to_owned()))?;
+        let rendered = match parsed {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                return Err(err);
+            }
+        };
+
+        let mut evicted = None;
+        {
+            let mut guard = self
+                .preview_docs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.len() >= MAX_PREVIEW_SESSIONS {
+                evicted = guard.pop_front();
+            }
+            guard.push_back(PreviewDocSession {
+                token: token.clone(),
+                html: Arc::new(rendered.html),
+                temp_dir,
+            });
+        }
+        if let Some(old) = evicted {
+            old.cleanup_dir();
+        }
+        Ok(format!(
+            "http://127.0.0.1:{port}/preview/{token}/index.html"
+        ))
+    }
+
+    /// 注册 PDF 在线预览页面（Chromium 原生 Range PDF + 三主题护眼滤镜栏）。
+    ///
+    /// # Errors
+    /// 未登录、取链失败或端口绑定失败时返回 `CoreError`。
+    pub async fn register_pdf_preview(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+    ) -> Result<String, CoreError> {
+        let (_, token) = self
+            .register_stream_with_token(remote_path, file_name)
+            .await?;
+        let port = self.ensure_started().await?;
+        Ok(format!("http://127.0.0.1:{port}/preview/{token}/pdf"))
+    }
+
+    /// 注册桌面端独立音频播控窗口（含 8 档倍速、±15s、定时关闭与同目录播放列表）。
+    ///
+    /// # Errors
+    /// 未登录、取链失败或端口绑定失败时返回 `CoreError`。
+    pub async fn register_audio_player(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+        playlist: Vec<StreamPlaylistItem>,
+    ) -> Result<String, CoreError> {
+        let (player_url, _) = self
+            .register_player_playlist(remote_path, file_name, playlist)
+            .await?;
+        Ok(player_url.replace("/player/", "/audio/"))
+    }
+
     /// 显式销毁指定的音视频流会话令牌，立即拒绝后续 Range 请求。
     pub fn revoke_stream_token(&self, token: &str) {
         let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -297,6 +479,7 @@ impl LocalStreamProxy {
                     .port();
                 let auth_for_loop = Arc::clone(&me.auth_service);
                 let sessions_for_loop = Arc::clone(&me.sessions);
+                let previews_for_loop = Arc::clone(&me.preview_docs);
                 tokio::spawn(async move {
                     loop {
                         let Ok((socket, _)) = listener.accept().await else {
@@ -304,8 +487,9 @@ impl LocalStreamProxy {
                         };
                         let auth = Arc::clone(&auth_for_loop);
                         let sessions = Arc::clone(&sessions_for_loop);
+                        let previews = Arc::clone(&previews_for_loop);
                         tokio::spawn(async move {
-                            handle_player_connection(socket, auth, sessions).await;
+                            handle_player_connection(socket, auth, sessions, previews).await;
                         });
                     }
                 });
@@ -376,6 +560,12 @@ pub fn infer_media_mime(name: &str) -> &'static str {
         "wav" => "audio/wav",
         "m4a" => "audio/mp4",
         "ogg" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
         _ => "application/octet-stream",
     }
 }
@@ -472,6 +662,7 @@ async fn handle_player_connection(
     mut socket: TcpStream,
     auth_service: Arc<AuthService>,
     sessions: Arc<Mutex<VecDeque<StreamSession>>>,
+    preview_docs: Arc<Mutex<VecDeque<PreviewDocSession>>>,
 ) {
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0_u8; 2048];
@@ -501,6 +692,28 @@ async fn handle_player_connection(
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
+    let path_only = target.split('?').next().unwrap_or("");
+
+    // 处理预览会话显式关闭（POST /preview/<token>/close）
+    if method == "POST"
+        && let Some(rest) = path_only.strip_prefix("/preview/")
+        && let Some((tok, "close")) = rest.split_once('/')
+    {
+        let removed = {
+            let mut guard = preview_docs.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(idx) = guard.iter().position(|p| p.token == tok) {
+                guard.remove(idx)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            old.cleanup_dir();
+        }
+        write_simple_status(&mut socket, 204, "No Content").await;
+        return;
+    }
+
     let is_head = match method {
         "GET" => false,
         "HEAD" => true,
@@ -510,7 +723,138 @@ async fn handle_player_connection(
         }
     };
 
-    let path_only = target.split('?').next().unwrap_or("");
+    // 统一预览路由：/preview/<token>/{index.html|media/<name>|pdf|raw/<name>}
+    let mut raw_stream_rewrite: Option<String> = None;
+    if let Some(rest) = path_only.strip_prefix("/preview/")
+        && let Some((tok, sub)) = rest.split_once('/')
+    {
+        if sub == "index.html" {
+            let found = {
+                let guard = preview_docs.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .iter()
+                    .find(|p| p.token == tok)
+                    .map(|p| Arc::clone(&p.html))
+            };
+            let Some(html) = found else {
+                write_simple_status(&mut socket, 404, "Not Found").await;
+                return;
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                html.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            if !is_head {
+                let _ = socket.write_all(html.as_bytes()).await;
+            }
+            let _ = socket.flush().await;
+            return;
+        }
+        if let Some(fname) = sub.strip_prefix("media/") {
+            if fname.is_empty()
+                || fname.contains("..")
+                || fname.contains('/')
+                || fname.contains('\\')
+            {
+                write_simple_status(&mut socket, 400, "Bad Request").await;
+                return;
+            }
+            let media_path = {
+                let guard = preview_docs.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .iter()
+                    .find(|p| p.token == tok)
+                    .map(|p| p.temp_dir.join("media").join(fname))
+            };
+            let Some(file_path) = media_path else {
+                write_simple_status(&mut socket, 404, "Not Found").await;
+                return;
+            };
+            let Ok(Ok(bytes)) =
+                tokio::task::spawn_blocking(move || std::fs::read(&file_path)).await
+            else {
+                write_simple_status(&mut socket, 404, "Not Found").await;
+                return;
+            };
+            let mime = infer_media_mime(fname);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            if !is_head {
+                let _ = socket.write_all(&bytes).await;
+            }
+            let _ = socket.flush().await;
+            return;
+        }
+        if sub == "pdf" {
+            let found = {
+                let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.iter().find(|s| s.token == tok).cloned()
+            };
+            let Some(active) = found else {
+                write_simple_status(&mut socket, 404, "Not Found").await;
+                return;
+            };
+            let encoded = percent_encode_filename(&active.file_name);
+            let pdf_url = format!("/preview/{}/{encoded}", active.token).replace(
+                &format!("/preview/{}/", active.token),
+                &format!("/preview/{}/raw/", active.token),
+            );
+            let html = PDF_SHELL_HTML
+                .replace("{{TITLE}}", &escape_html_text(&active.file_name))
+                .replace("{{PDF_URL}}", &pdf_url);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                html.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            if !is_head {
+                let _ = socket.write_all(html.as_bytes()).await;
+            }
+            let _ = socket.flush().await;
+            return;
+        }
+        if let Some(raw_name) = sub.strip_prefix("raw/") {
+            raw_stream_rewrite = Some(format!("/stream/{tok}/{raw_name}"));
+        } else {
+            write_simple_status(&mut socket, 404, "Not Found").await;
+            return;
+        }
+    }
+
+    if let Some(audio_token) = path_only
+        .strip_prefix("/audio/")
+        .and_then(|rest| rest.split('/').next())
+    {
+        let found = {
+            let guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.iter().find(|s| s.token == audio_token).cloned()
+        };
+        let Some(active) = found else {
+            write_simple_status(&mut socket, 404, "Not Found").await;
+            return;
+        };
+        let encoded_name = percent_encode_filename(&active.file_name);
+        let stream_path = format!("/stream/{}/{encoded_name}", active.token);
+        let html = AUDIO_UI_HTML
+            .replace("{{TITLE}}", &escape_html_text(&active.file_name))
+            .replace("{{STREAM_URL}}", &stream_path);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            html.len()
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        if !is_head {
+            let _ = socket.write_all(html.as_bytes()).await;
+        }
+        let _ = socket.flush().await;
+        return;
+    }
+
+    let path_only = raw_stream_rewrite.as_deref().unwrap_or(path_only);
     if let Some(player_token) = path_only
         .strip_prefix("/player/")
         .and_then(|rest| rest.split('/').next())
