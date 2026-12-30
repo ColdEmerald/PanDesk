@@ -12,6 +12,7 @@ import '../../../src/rust/dto.dart';
 import 'video_player/auto_next_banner.dart';
 import 'video_player/episode_panel_content.dart';
 import 'video_player/episode_sorter.dart';
+import 'video_player/player_center_controls.dart';
 
 /// PanDesk Android 官方级内置视频播放器（直连 LocalStreamProxy + 横竖屏自适应选集系统/倍速/手势/全屏/锁屏/连播/外置兜底）。
 class VideoPlayerPage extends StatefulWidget {
@@ -46,6 +47,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     1.25,
     1.5,
     2.0,
+    2.5,
     3.0,
   ];
   static const double _portraitVerticalArThreshold = 0.85;
@@ -91,8 +93,18 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
   double _brightness = 0.5;
   double _volume = 0.5;
   String? _osdText;
+  IconData? _osdIcon;
   Timer? _hideTimer;
   Timer? _osdTimer;
+
+  // ±15s 乐观进度与 260ms 连点防抖状态
+  Duration? _optimisticPosition;
+  Duration? _skipBasePos;
+  int _accumulatedSkipSec = 0;
+  Timer? _skipCommitTimer;
+  Timer? _skipHudTimer;
+  String? _skipHudText;
+  bool _skipHudForward = true;
 
   Timer? _autoNextTimer;
   int _autoNextCountdown = 0;
@@ -158,6 +170,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     WidgetsBinding.instance.removeObserver(this);
     _hideTimer?.cancel();
     _osdTimer?.cancel();
+    _skipCommitTimer?.cancel();
+    _skipHudTimer?.cancel();
     _autoNextTimer?.cancel();
     _portraitListCtrl.dispose();
     _drawerListCtrl.dispose();
@@ -233,6 +247,10 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
 
   Future<void> _openByPath(String path, {bool isRetry = false}) async {
     _cancelAutoNext(notify: false);
+    _skipCommitTimer?.cancel();
+    _skipHudTimer?.cancel();
+    _skipBasePos = null;
+    _accumulatedSkipSec = 0;
     setState(() {
       _currentPath = path;
       _loading = true;
@@ -240,6 +258,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
       if (!isRetry) _retriedOnce = false;
       _completionHandled = false;
       _lastHasError = false;
+      _optimisticPosition = null;
+      _skipHudText = null;
       _pendingNextEpisode = null;
       _autoNextCountdown = 0;
       _showControls = true;
@@ -407,11 +427,64 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     });
   }
 
-  void _flashOsd(String text) {
+  void _flashOsd(String text, {IconData? icon}) {
     _osdTimer?.cancel();
-    setState(() => _osdText = text);
-    _osdTimer = Timer(const Duration(milliseconds: 950), () {
-      if (mounted) setState(() => _osdText = null);
+    setState(() {
+      _osdText = text;
+      _osdIcon = icon;
+    });
+    _osdTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) {
+        setState(() {
+          _osdText = null;
+          _osdIcon = null;
+        });
+      }
+    });
+  }
+
+  void _triggerSkip15(int deltaSeconds) {
+    final ctrl = _videoCtrl;
+    if (ctrl == null || !ctrl.value.isInitialized || _isLocked) return;
+    final dur = ctrl.value.duration;
+    if (dur <= Duration.zero) return;
+
+    _cancelAutoNext();
+    _completionHandled = false;
+    _skipBasePos ??= _optimisticPosition ?? ctrl.value.position;
+    _accumulatedSkipSec += deltaSeconds;
+
+    final maxMs = (dur.inMilliseconds - 500).clamp(0, dur.inMilliseconds);
+    final targetMs = (_skipBasePos!.inMilliseconds + _accumulatedSkipSec * 1000)
+        .clamp(0, maxMs);
+    final target = Duration(milliseconds: targetMs);
+
+    HapticFeedback.selectionClick();
+    setState(() {
+      _optimisticPosition = target;
+      _skipHudText =
+          '${_accumulatedSkipSec > 0 ? '+' : ''}${_accumulatedSkipSec}s · ${_fmtDuration(target)}';
+      _skipHudForward = _accumulatedSkipSec >= 0;
+    });
+    _scheduleHide();
+    _skipHudTimer?.cancel();
+    _skipHudTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) {
+        setState(() => _skipHudText = null);
+      }
+    });
+
+    _skipCommitTimer?.cancel();
+    _skipCommitTimer = Timer(const Duration(milliseconds: 260), () async {
+      final commitTarget = _optimisticPosition;
+      _skipBasePos = null;
+      _accumulatedSkipSec = 0;
+      if (commitTarget != null && mounted && _videoCtrl == ctrl) {
+        await ctrl.seekTo(commitTarget);
+        if (mounted) {
+          setState(() => _optimisticPosition = null);
+        }
+      }
     });
   }
 
@@ -510,7 +583,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     if (!mounted) return;
     HapticFeedback.selectionClick();
     _closePanel();
-    _flashOsd('倍速 ${speed}x');
+    _flashOsd('倍速 ${speed}x', icon: Icons.speed_rounded);
   }
 
   void _cyclePlayMode() {
@@ -670,157 +743,270 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
     final activeNum = _displayIndexByPath[_currentPath] ?? 1;
 
     return LayoutBuilder(
-      builder: (ctx, box) => GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          if (_activePanel != _PlayerPanel.none) {
-            _closePanel();
-            return;
-          }
-          setState(() => _showControls = !_showControls);
-          if (_showControls) _scheduleHide();
-        },
-        onDoubleTap:
-            _isLocked || ctrl == null || _activePanel != _PlayerPanel.none
-            ? null
-            : () {
-                final playing = ctrl.value.isPlaying;
-                if (playing) {
-                  unawaited(ctrl.pause());
-                  _flashOsd('已暂停');
-                } else {
-                  unawaited(ctrl.play());
-                  _flashOsd('继续播放');
-                }
-                _scheduleHide();
-              },
-        onLongPressStart:
-            _isLocked || ctrl == null || _activePanel != _PlayerPanel.none
-            ? null
-            : (details) {
-                if (details.localPosition.dx >= box.maxWidth * 0.5) {
-                  HapticFeedback.lightImpact();
-                  setState(() => _speedBoosting = true);
-                  unawaited(ctrl.setPlaybackSpeed(2.0));
-                }
-              },
-        onLongPressEnd: (_) {
-          if (_speedBoosting) {
-            setState(() => _speedBoosting = false);
-            unawaited(_videoCtrl?.setPlaybackSpeed(_playbackSpeed));
-            _scheduleHide();
-          }
-        },
-        onHorizontalDragStart:
-            _isLocked ||
-                ctrl == null ||
-                _activePanel != _PlayerPanel.none ||
-                ctrl.value.duration <= Duration.zero
-            ? null
-            : (details) {
-                _cancelAutoNext();
-                _dragMode = _DragMode.seek;
-                _dragStartCoord = details.localPosition.dx;
-                _dragPreviewPos = ctrl.value.position;
-                _hideTimer?.cancel();
-              },
-        onHorizontalDragUpdate:
-            _isLocked || ctrl == null || _activePanel != _PlayerPanel.none
-            ? null
-            : (details) {
-                if (_dragMode != _DragMode.seek) return;
-                final dur = ctrl.value.duration;
-                final dx = details.localPosition.dx - _dragStartCoord;
-                final spanSecs = (dur.inSeconds * 0.25).clamp(60, 180);
-                final deltaMs = ((dx / box.maxWidth) * spanSecs * 1000).round();
-                final targetMs = (ctrl.value.position.inMilliseconds + deltaMs)
-                    .clamp(0, dur.inMilliseconds);
-                setState(() {
-                  _dragPreviewPos = Duration(milliseconds: targetMs);
-                  _osdText =
-                      '${_fmtDuration(_dragPreviewPos)} / ${_fmtDuration(dur)}';
-                });
-              },
-        onHorizontalDragEnd: (_) {
-          if (_dragMode != _DragMode.seek) return;
-          final target = _dragPreviewPos;
-          _dragMode = _DragMode.none;
-          _completionHandled = false;
-          unawaited(_videoCtrl?.seekTo(target));
-          _flashOsd('已跳转至 ${_fmtDuration(target)}');
-          _scheduleHide();
-        },
-        onVerticalDragStart: _isLocked || _activePanel != _PlayerPanel.none
-            ? null
-            : (details) {
-                final y = details.localPosition.dy;
-                if (y < 36 || y > box.maxHeight - 36) return;
-                if (details.localPosition.dx < box.maxWidth * 0.5) {
-                  _dragMode = _DragMode.brightness;
-                  _dragStartValue = _brightness;
-                } else {
-                  _dragMode = _DragMode.volume;
-                  _dragStartValue = _volume;
-                }
-                _dragStartCoord = y;
-              },
-        onVerticalDragUpdate: _isLocked || _activePanel != _PlayerPanel.none
-            ? null
-            : (details) {
-                if (_dragMode != _DragMode.brightness &&
-                    _dragMode != _DragMode.volume) {
-                  return;
-                }
-                final delta =
-                    (_dragStartCoord - details.localPosition.dy) /
-                    (box.maxHeight * 0.7);
-                final next = (_dragStartValue + delta).clamp(0.0, 1.0);
-                if (_dragMode == _DragMode.brightness) {
-                  _brightness = next;
-                  unawaited(
-                    _deviceChannel.invokeMethod<void>(
-                      'setBrightness',
-                      <String, dynamic>{'value': next.clamp(0.01, 1.0)},
-                    ),
-                  );
-                  setState(() => _osdText = '亮度 ${(next * 100).round()}%');
-                } else {
-                  _volume = next;
-                  unawaited(
-                    _deviceChannel.invokeMethod<void>(
-                      'setVolume',
-                      <String, dynamic>{'value': next},
-                    ),
-                  );
-                  setState(() => _osdText = '音量 ${(next * 100).round()}%');
-                }
-              },
-        onVerticalDragEnd: (_) {
-          if (_dragMode == _DragMode.brightness ||
-              _dragMode == _DragMode.volume) {
-            _dragMode = _DragMode.none;
-            _osdTimer?.cancel();
-            _osdTimer = Timer(const Duration(milliseconds: 600), () {
-              if (mounted) setState(() => _osdText = null);
-            });
-          }
-        },
-        child: Container(
+      builder: (ctx, box) {
+        final isLandscape = _isLandscapeLayout;
+        final double centerSize;
+        final double centerIconSize;
+        final double skipSize;
+        final double skipIconSize;
+        final double centerGap;
+        if (isLandscape) {
+          centerSize = 62;
+          centerIconSize = 34;
+          skipSize = 48;
+          skipIconSize = 26;
+          centerGap = 80;
+        } else if (isOverlayLayout) {
+          centerSize = 56;
+          centerIconSize = 30;
+          skipSize = 44;
+          skipIconSize = 24;
+          centerGap = 44;
+        } else {
+          centerSize = 48;
+          centerIconSize = 26;
+          skipSize = 40;
+          skipIconSize = 22;
+          centerGap = 38;
+        }
+
+        final showCenterTransport =
+            _error == null &&
+            _activePanel == _PlayerPanel.none &&
+            _dragMode == _DragMode.none &&
+            !_speedBoosting &&
+            ((_showControls && !_isLocked) || _loading);
+
+        return Container(
           color: Colors.black,
           child: Stack(
             alignment: Alignment.center,
             children: [
-              if (ctrl != null && val != null && val.isInitialized)
-                Center(
-                  child: AspectRatio(
-                    aspectRatio: _lastAspectRatio,
-                    child: VideoPlayer(ctrl),
-                  ),
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    if (_activePanel != _PlayerPanel.none) {
+                      _closePanel();
+                      return;
+                    }
+                    setState(() => _showControls = !_showControls);
+                    if (_showControls) _scheduleHide();
+                  },
+                  onDoubleTap:
+                      _isLocked ||
+                          ctrl == null ||
+                          _activePanel != _PlayerPanel.none
+                      ? null
+                      : () {
+                          final playing = ctrl.value.isPlaying;
+                          if (playing) {
+                            unawaited(ctrl.pause());
+                            _flashOsd('已暂停', icon: Icons.pause_rounded);
+                          } else {
+                            unawaited(ctrl.play());
+                            _flashOsd('继续播放', icon: Icons.play_arrow_rounded);
+                          }
+                          _scheduleHide();
+                        },
+                  onLongPressStart:
+                      _isLocked ||
+                          ctrl == null ||
+                          _activePanel != _PlayerPanel.none
+                      ? null
+                      : (details) {
+                          if (details.localPosition.dx >= box.maxWidth * 0.5) {
+                            HapticFeedback.lightImpact();
+                            setState(() => _speedBoosting = true);
+                            unawaited(ctrl.setPlaybackSpeed(2.0));
+                          }
+                        },
+                  onLongPressEnd: (_) {
+                    if (_speedBoosting) {
+                      setState(() => _speedBoosting = false);
+                      unawaited(_videoCtrl?.setPlaybackSpeed(_playbackSpeed));
+                      _scheduleHide();
+                    }
+                  },
+                  onHorizontalDragStart:
+                      _isLocked ||
+                          ctrl == null ||
+                          _activePanel != _PlayerPanel.none ||
+                          ctrl.value.duration <= Duration.zero
+                      ? null
+                      : (details) {
+                          _cancelAutoNext();
+                          _dragMode = _DragMode.seek;
+                          _dragStartCoord = details.localPosition.dx;
+                          _dragPreviewPos =
+                              _optimisticPosition ?? ctrl.value.position;
+                          _hideTimer?.cancel();
+                        },
+                  onHorizontalDragUpdate:
+                      _isLocked ||
+                          ctrl == null ||
+                          _activePanel != _PlayerPanel.none
+                      ? null
+                      : (details) {
+                          if (_dragMode != _DragMode.seek) return;
+                          final dur = ctrl.value.duration;
+                          final dx = details.localPosition.dx - _dragStartCoord;
+                          final spanSecs = (dur.inSeconds * 0.25).clamp(
+                            60,
+                            180,
+                          );
+                          final deltaMs =
+                              ((dx / box.maxWidth) * spanSecs * 1000).round();
+                          final targetMs =
+                              (ctrl.value.position.inMilliseconds + deltaMs)
+                                  .clamp(0, dur.inMilliseconds);
+                          setState(() {
+                            _dragPreviewPos = Duration(milliseconds: targetMs);
+                            _osdText =
+                                '${_fmtDuration(_dragPreviewPos)} / ${_fmtDuration(dur)}';
+                            _osdIcon = deltaMs >= 0
+                                ? Icons.fast_forward_rounded
+                                : Icons.fast_rewind_rounded;
+                          });
+                        },
+                  onHorizontalDragEnd: (_) {
+                    if (_dragMode != _DragMode.seek) return;
+                    final target = _dragPreviewPos;
+                    _dragMode = _DragMode.none;
+                    _completionHandled = false;
+                    unawaited(_videoCtrl?.seekTo(target));
+                    _flashOsd(
+                      '已跳转至 ${_fmtDuration(target)}',
+                      icon: Icons.play_arrow_rounded,
+                    );
+                    _scheduleHide();
+                  },
+                  onVerticalDragStart:
+                      _isLocked || _activePanel != _PlayerPanel.none
+                      ? null
+                      : (details) {
+                          final y = details.localPosition.dy;
+                          if (y < 36 || y > box.maxHeight - 36) return;
+                          if (details.localPosition.dx < box.maxWidth * 0.5) {
+                            _dragMode = _DragMode.brightness;
+                            _dragStartValue = _brightness;
+                          } else {
+                            _dragMode = _DragMode.volume;
+                            _dragStartValue = _volume;
+                          }
+                          _dragStartCoord = y;
+                        },
+                  onVerticalDragUpdate:
+                      _isLocked || _activePanel != _PlayerPanel.none
+                      ? null
+                      : (details) {
+                          if (_dragMode != _DragMode.brightness &&
+                              _dragMode != _DragMode.volume) {
+                            return;
+                          }
+                          final delta =
+                              (_dragStartCoord - details.localPosition.dy) /
+                              (box.maxHeight * 0.7);
+                          final next = (_dragStartValue + delta).clamp(
+                            0.0,
+                            1.0,
+                          );
+                          if (_dragMode == _DragMode.brightness) {
+                            _brightness = next;
+                            unawaited(
+                              _deviceChannel.invokeMethod<void>(
+                                'setBrightness',
+                                <String, dynamic>{
+                                  'value': next.clamp(0.01, 1.0),
+                                },
+                              ),
+                            );
+                            setState(() {
+                              _osdText = '亮度 ${(next * 100).round()}%';
+                              _osdIcon = Icons.brightness_6_rounded;
+                            });
+                          } else {
+                            _volume = next;
+                            unawaited(
+                              _deviceChannel.invokeMethod<void>(
+                                'setVolume',
+                                <String, dynamic>{'value': next},
+                              ),
+                            );
+                            setState(() {
+                              _osdText = '音量 ${(next * 100).round()}%';
+                              _osdIcon = next <= 0.01
+                                  ? Icons.volume_off_rounded
+                                  : Icons.volume_up_rounded;
+                            });
+                          }
+                        },
+                  onVerticalDragEnd: (_) {
+                    if (_dragMode == _DragMode.brightness ||
+                        _dragMode == _DragMode.volume) {
+                      _dragMode = _DragMode.none;
+                      _osdTimer?.cancel();
+                      _osdTimer = Timer(const Duration(milliseconds: 600), () {
+                        if (mounted) {
+                          setState(() {
+                            _osdText = null;
+                            _osdIcon = null;
+                          });
+                        }
+                      });
+                    }
+                  },
+                  child: ctrl != null && val != null && val.isInitialized
+                      ? Center(
+                          child: AspectRatio(
+                            aspectRatio: _lastAspectRatio,
+                            child: VideoPlayer(ctrl),
+                          ),
+                        )
+                      : const ColoredBox(color: Colors.black),
                 ),
-              if (_loading)
-                const Center(
-                  child: CircularProgressIndicator(color: Colors.white),
-                ),
+              ),
+              if (showCenterTransport)
+                ctrl == null
+                    ? PlayerCenterControls(
+                        isPlaying: false,
+                        isBuffering: true,
+                        isInitialized: false,
+                        centerSize: centerSize,
+                        centerIconSize: centerIconSize,
+                        skipSize: skipSize,
+                        skipIconSize: skipIconSize,
+                        gap: centerGap,
+                        onTogglePlay: () {},
+                        onSkipBackward: () {},
+                        onSkipForward: () {},
+                      )
+                    : ValueListenableBuilder<VideoPlayerValue>(
+                        valueListenable: ctrl,
+                        builder: (_, liveVal, _) => PlayerCenterControls(
+                          isPlaying: liveVal.isPlaying,
+                          isBuffering: _loading || liveVal.isBuffering,
+                          isInitialized: liveVal.isInitialized && !_loading,
+                          centerSize: centerSize,
+                          centerIconSize: centerIconSize,
+                          skipSize: skipSize,
+                          skipIconSize: skipIconSize,
+                          gap: centerGap,
+                          onTogglePlay: () {
+                            _cancelAutoNext();
+                            if (liveVal.isPlaying) {
+                              unawaited(ctrl.pause());
+                              _flashOsd('已暂停', icon: Icons.pause_rounded);
+                            } else {
+                              unawaited(ctrl.play());
+                              _flashOsd('继续播放', icon: Icons.play_arrow_rounded);
+                            }
+                            _scheduleHide();
+                          },
+                          onSkipBackward: () => _triggerSkip15(-15),
+                          onSkipForward: () => _triggerSkip15(15),
+                        ),
+                      ),
               if (_error != null)
                 Center(
                   child: Padding(
@@ -862,62 +1048,141 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
                       vertical: AppSpacing.xs,
                     ),
                     decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.72),
+                      color: const Color(0xD909111C),
                       borderRadius: AppRadius.borderPill,
+                      border: Border.all(
+                        color: tokens.accentBorder.withValues(alpha: 0.6),
+                      ),
                     ),
-                    child: const Text(
-                      '▶▶ 2.0x 倍速播放中',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.fast_forward_rounded,
+                          size: 16,
+                          color: tokens.accent,
+                        ),
+                        const SizedBox(width: 4),
+                        const Text(
+                          '2.0x 倍速播放中',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (_skipHudText != null && !_isLocked)
+                Positioned(
+                  top: isOverlayLayout ? 64 : 44,
+                  child: IgnorePointer(
+                    child: Container(
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xD909111C),
+                        borderRadius: AppRadius.borderPill,
+                        border: Border.all(
+                          color: tokens.accentBorder.withValues(alpha: 0.65),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _skipHudForward
+                                ? Icons.fast_forward_rounded
+                                : Icons.fast_rewind_rounded,
+                            size: 18,
+                            color: tokens.accent,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            _skipHudText!,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ).tabular,
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
               if (_osdText != null)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.l,
-                    vertical: AppSpacing.s,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.76),
-                    borderRadius: AppRadius.borderM,
-                  ),
-                  child: Text(
-                    _osdText!,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600,
-                    ).tabular,
+                IgnorePointer(
+                  child: Container(
+                    constraints: const BoxConstraints(minWidth: 112),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.l,
+                      vertical: AppSpacing.m,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xCC09111C),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.14),
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_osdIcon != null) ...[
+                          Icon(_osdIcon, color: Colors.white, size: 32),
+                          const SizedBox(height: 6),
+                        ],
+                        Text(
+                          _osdText!,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ).tabular,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              if (_showControls)
+              if (_showControls && (_isLocked || isLandscape))
                 Positioned(
-                  left: AppSpacing.s,
-                  child: IconButton.filledTonal(
-                    tooltip: _isLocked ? '解锁屏幕' : '锁定屏幕防误触',
-                    style: IconButton.styleFrom(
-                      backgroundColor: Colors.black54,
-                      foregroundColor: Colors.white,
+                  left: AppSpacing.m,
+                  child: SafeArea(
+                    right: false,
+                    top: false,
+                    bottom: false,
+                    child: IconButton.filledTonal(
+                      tooltip: _isLocked ? '解锁屏幕' : '锁定屏幕防误触',
+                      style: IconButton.styleFrom(
+                        backgroundColor: const Color(0x9909111C),
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: Icon(
+                        _isLocked
+                            ? Icons.lock_rounded
+                            : Icons.lock_open_rounded,
+                        size: 20,
+                      ),
+                      onPressed: () {
+                        setState(() {
+                          _isLocked = !_isLocked;
+                          if (_isLocked) {
+                            _activePanel = _PlayerPanel.none;
+                            _searchFocusNode.unfocus();
+                          }
+                        });
+                        _flashOsd(
+                          _isLocked ? '已锁屏' : '已解锁',
+                          icon: _isLocked
+                              ? Icons.lock_rounded
+                              : Icons.lock_open_rounded,
+                        );
+                        _scheduleHide();
+                      },
                     ),
-                    icon: Icon(
-                      _isLocked ? Icons.lock_rounded : Icons.lock_open_rounded,
-                      size: 20,
-                    ),
-                    onPressed: () {
-                      setState(() {
-                        _isLocked = !_isLocked;
-                        if (_isLocked) {
-                          _activePanel = _PlayerPanel.none;
-                          _searchFocusNode.unfocus();
-                        }
-                      });
-                      _flashOsd(_isLocked ? '已锁屏' : '已解锁');
-                      _scheduleHide();
-                    },
                   ),
                 ),
               if (hasControls)
@@ -976,6 +1241,24 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
                                   fontSize: 13,
                                 ).tabular,
                               ),
+                            ),
+                          if (!isLandscape)
+                            IconButton(
+                              tooltip: '锁定屏幕防误触',
+                              icon: const Icon(
+                                Icons.lock_open_rounded,
+                                color: Colors.white,
+                                size: 19,
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  _isLocked = true;
+                                  _activePanel = _PlayerPanel.none;
+                                  _searchFocusNode.unfocus();
+                                });
+                                _flashOsd('已锁屏', icon: Icons.lock_rounded);
+                                _scheduleHide();
+                              },
                             ),
                           IconButton(
                             tooltip: '使用外部播放器打开',
@@ -1053,7 +1336,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
                                   final dur = liveVal.duration;
                                   final pos = _dragMode == _DragMode.seek
                                       ? _dragPreviewPos
-                                      : liveVal.position;
+                                      : (_optimisticPosition ??
+                                            liveVal.position);
                                   return Column(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
@@ -1091,6 +1375,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
                                             onChangeEnd: (v) {
                                               _dragMode = _DragMode.none;
                                               _completionHandled = false;
+                                              _optimisticPosition = null;
                                               unawaited(
                                                 ctrl.seekTo(
                                                   Duration(
@@ -1120,8 +1405,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
                 ),
             ],
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -1199,6 +1484,119 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
           onPressed: _toggleFullscreen,
         ),
       ],
+    );
+  }
+
+  Widget _buildPortraitSpeedGridSheet(BuildContext context) {
+    final tokens = context.tokens;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xF50D1520),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        border: Border(
+          top: BorderSide(
+            color: const Color(0xFF7DD3FC).withValues(alpha: 0.16),
+          ),
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AppSpacing.m,
+            8,
+            AppSpacing.m,
+            AppSpacing.m,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 8),
+                decoration: BoxDecoration(
+                  color: Colors.white24,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Row(
+                children: [
+                  const Text(
+                    '播放倍速',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const Text(
+                    '长按画面右侧 2.0x',
+                    style: TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: Colors.white70,
+                      size: 20,
+                    ),
+                    onPressed: _closePanel,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              GridView.count(
+                crossAxisCount: 4,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 8,
+                childAspectRatio: 1.9,
+                children: _speeds
+                    .map((s) {
+                      final active = s == _playbackSpeed;
+                      return Material(
+                        color: active
+                            ? const Color(0xFF12334D)
+                            : const Color(0xFF152233),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(
+                            width: active ? 1.5 : 1.0,
+                            color: active
+                                ? tokens.accent
+                                : Colors.white.withValues(alpha: 0.08),
+                          ),
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () => unawaited(_setSpeed(s)),
+                          child: Center(
+                            child: Text(
+                              '${s}x',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: active
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: active
+                                    ? tokens.accent
+                                    : const Color(0xFFD8E3EF),
+                              ).tabular,
+                            ),
+                          ),
+                        ),
+                      );
+                    })
+                    .toList(growable: false),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -1370,27 +1768,41 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
             ),
           ],
         ),
-        if (_activePanel == _PlayerPanel.speed) ...[
-          Positioned.fill(
+        Positioned.fill(
+          child: IgnorePointer(
+            ignoring: _activePanel != _PlayerPanel.speed,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _closePanel,
-              child: Container(color: Colors.black54),
-            ),
-          ),
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: Material(
-              color: const Color(0xF50D1520),
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(20),
+              child: AnimatedOpacity(
+                opacity: _activePanel == _PlayerPanel.speed ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 200),
+                child: Container(color: Colors.black54),
               ),
-              child: _buildSpeedOverlay(context, isRightDrawer: false),
             ),
           ),
-        ],
+        ),
+        Positioned.fill(
+          child: ClipRect(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: IgnorePointer(
+                ignoring: _activePanel != _PlayerPanel.speed,
+                child: ExcludeSemantics(
+                  excluding: _activePanel != _PlayerPanel.speed,
+                  child: AnimatedSlide(
+                    offset: _activePanel == _PlayerPanel.speed
+                        ? Offset.zero
+                        : const Offset(0, 1),
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    child: _buildPortraitSpeedGridSheet(context),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -1420,120 +1832,179 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
             ),
           ),
         if (isLandscape) ...[
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 240),
-            curve: Curves.easeOutCubic,
-            top: 0,
-            bottom: 0,
-            right: showEpisodes ? 0 : -drawerWidth - 8,
-            width: drawerWidth,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onHorizontalDragEnd: (details) {
-                if ((details.primaryVelocity ?? 0) > 220) {
-                  _closePanel();
-                }
-              },
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    begin: Alignment.centerLeft,
-                    end: Alignment.centerRight,
-                    colors: <Color>[Color(0xE009111C), Color(0xF6080E17)],
-                  ),
-                  border: Border(
-                    left: BorderSide(
-                      color: const Color(0xFF7DD3FC).withValues(alpha: 0.16),
+          Positioned.fill(
+            child: ClipRect(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: IgnorePointer(
+                  ignoring: !showEpisodes,
+                  child: ExcludeSemantics(
+                    excluding: !showEpisodes,
+                    child: AnimatedSlide(
+                      offset: showEpisodes ? Offset.zero : const Offset(1, 0),
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      child: SizedBox(
+                        width: drawerWidth,
+                        height: double.infinity,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onHorizontalDragEnd: (details) {
+                            if ((details.primaryVelocity ?? 0) > 220) {
+                              _closePanel();
+                            }
+                          },
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: const LinearGradient(
+                                begin: Alignment.centerLeft,
+                                end: Alignment.centerRight,
+                                colors: <Color>[
+                                  Color(0xE009111C),
+                                  Color(0xF6080E17),
+                                ],
+                              ),
+                              border: Border(
+                                left: BorderSide(
+                                  color: const Color(0xFF7DD3FC)
+                                      .withValues(alpha: 0.16),
+                                ),
+                              ),
+                            ),
+                            child: SafeArea(
+                              left: false,
+                              child: _buildEpisodePanel(
+                                isCompactDrawer: true,
+                                scrollController: _drawerListCtrl,
+                                onClose: _closePanel,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-                child: SafeArea(
-                  left: false,
-                  child: _buildEpisodePanel(
-                    isCompactDrawer: true,
-                    scrollController: _drawerListCtrl,
-                    onClose: _closePanel,
                   ),
                 ),
               ),
             ),
           ),
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            top: 0,
-            bottom: 0,
-            right: showSpeed ? 0 : -240,
-            width: 220,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: const Color(0xF2080E17),
-                border: Border(
-                  left: BorderSide(
-                    color: const Color(0xFF7DD3FC).withValues(alpha: 0.16),
+          Positioned.fill(
+            child: ClipRect(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: IgnorePointer(
+                  ignoring: !showSpeed,
+                  child: ExcludeSemantics(
+                    excluding: !showSpeed,
+                    child: AnimatedSlide(
+                      offset: showSpeed ? Offset.zero : const Offset(1, 0),
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      child: SizedBox(
+                        width: 240,
+                        height: double.infinity,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: const Color(0xF2080E17),
+                            border: Border(
+                              left: BorderSide(
+                                color: const Color(0xFF7DD3FC)
+                                    .withValues(alpha: 0.16),
+                              ),
+                            ),
+                          ),
+                          child: _buildSpeedOverlay(
+                            context,
+                            isRightDrawer: true,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-              child: _buildSpeedOverlay(context, isRightDrawer: true),
             ),
           ),
         ] else ...[
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 240),
-            curve: Curves.easeOutCubic,
-            left: 0,
-            right: 0,
-            bottom: showEpisodes ? 0 : -sheetHeight - 16,
-            height: sheetHeight,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: const Color(0xF20D1520),
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(20),
-                ),
-                border: Border(
-                  top: BorderSide(
-                    color: const Color(0xFF7DD3FC).withValues(alpha: 0.16),
+          Positioned.fill(
+            child: ClipRect(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: IgnorePointer(
+                  ignoring: !showEpisodes,
+                  child: ExcludeSemantics(
+                    excluding: !showEpisodes,
+                    child: AnimatedSlide(
+                      offset: showEpisodes ? Offset.zero : const Offset(0, 1),
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      child: SizedBox(
+                        width: double.infinity,
+                        height: sheetHeight,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: const Color(0xF20D1520),
+                            borderRadius: const BorderRadius.vertical(
+                              top: Radius.circular(20),
+                            ),
+                            border: Border(
+                              top: BorderSide(
+                                color: const Color(0xFF7DD3FC)
+                                    .withValues(alpha: 0.16),
+                              ),
+                            ),
+                          ),
+                          child: SafeArea(
+                            top: false,
+                            child: Column(
+                              children: [
+                                Container(
+                                  margin: const EdgeInsets.only(
+                                    top: 8,
+                                    bottom: 2,
+                                  ),
+                                  width: 36,
+                                  height: 4,
+                                  decoration: BoxDecoration(
+                                    color: Colors.white24,
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: _buildEpisodePanel(
+                                    isCompactDrawer: true,
+                                    scrollController: _drawerListCtrl,
+                                    onClose: _closePanel,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              child: SafeArea(
-                top: false,
-                child: Column(
-                  children: [
-                    Container(
-                      margin: const EdgeInsets.only(top: 8, bottom: 2),
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                    Expanded(
-                      child: _buildEpisodePanel(
-                        isCompactDrawer: true,
-                        scrollController: _drawerListCtrl,
-                        onClose: _closePanel,
-                      ),
-                    ),
-                  ],
                 ),
               ),
             ),
           ),
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            left: 0,
-            right: 0,
-            bottom: showSpeed ? 0 : -340,
-            child: Material(
-              color: const Color(0xF50D1520),
-              borderRadius: const BorderRadius.vertical(
-                top: Radius.circular(20),
+          Positioned.fill(
+            child: ClipRect(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: IgnorePointer(
+                  ignoring: !showSpeed,
+                  child: ExcludeSemantics(
+                    excluding: !showSpeed,
+                    child: AnimatedSlide(
+                      offset: showSpeed ? Offset.zero : const Offset(0, 1),
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      child: _buildPortraitSpeedGridSheet(context),
+                    ),
+                  ),
+                ),
               ),
-              child: _buildSpeedOverlay(context, isRightDrawer: false),
             ),
           ),
         ],
