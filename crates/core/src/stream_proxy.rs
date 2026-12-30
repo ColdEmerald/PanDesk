@@ -48,6 +48,21 @@ const MAX_STREAM_SESSIONS: usize = 8;
 /// 内存中最多保留的文档预览会话数（淘汰时自动删除临时图片目录）。
 const MAX_PREVIEW_SESSIONS: usize = 8;
 
+/// 本地文档媒体代理会话信息（供移动端 WebView 加载 `/preview/<token>/index.html` 与 `/media/*`）。
+#[derive(Debug, Clone)]
+pub struct DocumentPreviewSessionInfo {
+    /// 本地回环预览页完整 URL。
+    pub preview_url: String,
+    /// 会话一次性令牌（关闭或切换时用于主动释放临时目录）。
+    pub token: String,
+    /// 工作表名称列表（仅电子表格文件非空）。
+    pub sheets: Vec<String>,
+    /// 内容是否发生安全截断。
+    pub truncated: bool,
+    /// 可选提示信息。
+    pub notice: Option<String>,
+}
+
 /// 文档预览临时会话（存储 HTML 与解出图片目录）。
 #[derive(Clone)]
 struct PreviewDocSession {
@@ -457,6 +472,98 @@ impl LocalStreamProxy {
             .register_player_playlist(remote_path, file_name, playlist)
             .await?;
         Ok(player_url.replace("/player/", "/audio/"))
+    }
+
+    /// 为本地已缓存的文档文件注册带媒体资源目录的回环预览会话（供 Android/桌面端加载 `/preview/<token>/index.html`）。
+    ///
+    /// # Errors
+    /// 本地端口绑定失败、文档读取或解析失败时返回 `CoreError`。
+    pub async fn register_local_document_preview(
+        self: &Arc<Self>,
+        local_path: PathBuf,
+        ext: String,
+        dark_mode: bool,
+        sheet_index: Option<usize>,
+    ) -> Result<DocumentPreviewSessionInfo, CoreError> {
+        let port = self.ensure_started().await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let temp_dir = std::env::temp_dir()
+            .join("pandesk_preview_sessions")
+            .join(&token);
+        let media_dir = temp_dir.join("media");
+        let media_prefix = format!("/preview/{token}/media");
+        let media_for_parse = media_dir.clone();
+
+        let parsed = tokio::task::spawn_blocking(move || {
+            crate::baidu::render_document_html_with_media(
+                &local_path,
+                &ext,
+                dark_mode,
+                sheet_index,
+                Some(&media_for_parse),
+                Some(&media_prefix),
+            )
+        })
+        .await
+        .map_err(|_| CoreError::Network("文档解析线程异常中断".to_owned()))?;
+
+        let rendered = match parsed {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                return Err(err);
+            }
+        };
+
+        let mut evicted = None;
+        {
+            let mut guard = self
+                .preview_docs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.len() >= MAX_PREVIEW_SESSIONS {
+                evicted = guard.pop_front();
+            }
+            guard.push_back(PreviewDocSession {
+                token: token.clone(),
+                html: Arc::new(rendered.html),
+                temp_dir,
+            });
+        }
+        if let Some(old) = evicted {
+            old.cleanup_dir();
+        }
+        Ok(DocumentPreviewSessionInfo {
+            preview_url: format!("http://127.0.0.1:{port}/preview/{token}/index.html"),
+            token,
+            sheets: rendered.sheets,
+            truncated: rendered.truncated,
+            notice: rendered.notice,
+        })
+    }
+
+    /// 显式销毁指定文档预览会话并清理临时解出的图片目录。
+    pub fn close_preview_session(&self, token: &str) {
+        let mut removed = Vec::new();
+        {
+            let mut guard = self
+                .preview_docs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].token == token {
+                    if let Some(item) = guard.remove(i) {
+                        removed.push(item);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for item in removed {
+            item.cleanup_dir();
+        }
     }
 
     /// 显式销毁指定的音视频流会话令牌，立即拒绝后续 Range 请求。

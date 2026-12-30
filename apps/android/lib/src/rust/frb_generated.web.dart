@@ -70,6 +70,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DocumentPreviewDto dco_decode_document_preview_dto(dynamic raw);
 
   @protected
+  DocumentPreviewSessionDto dco_decode_document_preview_session_dto(
+    dynamic raw,
+  );
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -237,6 +242,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DocumentPreviewDto sse_decode_document_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DocumentPreviewSessionDto sse_decode_document_preview_session_dto(
     SseDeserializer deserializer,
   );
 
@@ -441,6 +451,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_document_preview_dto(
     DocumentPreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_document_preview_session_dto(
+    DocumentPreviewSessionDto self,
     SseSerializer serializer,
   );
 

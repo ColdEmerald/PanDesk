@@ -9,6 +9,7 @@ mod locate;
 mod ops;
 mod preview;
 mod preview_doc;
+mod preview_ole;
 mod profile;
 mod recycle;
 mod share;

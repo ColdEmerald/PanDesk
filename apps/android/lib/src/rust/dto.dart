@@ -381,6 +381,51 @@ class DocumentPreviewDto {
           notice == other.notice;
 }
 
+/// 带本地媒体代理资源的文档预览会话 DTO（支持 DOCX/DOC/PPTX/PPT 内嵌图片渲染）。
+class DocumentPreviewSessionDto {
+  /// 本地回环预览页 URL（`http://127.0.0.1:<port>/preview/<token>/index.html`）。
+  final String previewUrl;
+
+  /// 会话一次性令牌（关闭或切换时传入 `close_document_preview_session` 释放资源）。
+  final String token;
+
+  /// 工作表名称列表（仅表格文件非空）。
+  final List<String> sheets;
+
+  /// 是否发生安全截断。
+  final bool truncated;
+
+  /// 可选提示信息。
+  final String? notice;
+
+  const DocumentPreviewSessionDto({
+    required this.previewUrl,
+    required this.token,
+    required this.sheets,
+    required this.truncated,
+    this.notice,
+  });
+
+  @override
+  int get hashCode =>
+      previewUrl.hashCode ^
+      token.hashCode ^
+      sheets.hashCode ^
+      truncated.hashCode ^
+      notice.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DocumentPreviewSessionDto &&
+          runtimeType == other.runtimeType &&
+          previewUrl == other.previewUrl &&
+          token == other.token &&
+          sheets == other.sheets &&
+          truncated == other.truncated &&
+          notice == other.notice;
+}
+
 /// 网盘文件或文件夹条目 DTO。
 class FileEntryDto {
   /// 百度网盘唯一文件 ID。

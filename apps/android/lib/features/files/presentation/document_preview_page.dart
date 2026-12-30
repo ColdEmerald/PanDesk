@@ -34,9 +34,24 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   bool _needsConfirm = false;
   String? _error;
   String? _localPath;
+  String? _previewToken;
   List<String> _sheets = const <String>[];
   int _activeSheet = 0;
   String? _notice;
+
+  @override
+  void dispose() {
+    _releaseSession();
+    super.dispose();
+  }
+
+  void _releaseSession() {
+    final tok = _previewToken;
+    _previewToken = null;
+    if (tok != null && tok.isNotEmpty) {
+      unawaited(rust_api.closeDocumentPreviewSession(token: tok));
+    }
+  }
 
   String get _ext {
     final name = widget.entry.name;
@@ -93,18 +108,23 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
             maxBytes: BigInt.from(_hardMaxBytes),
           );
       _localPath = path;
-      final rendered = await rust_api.renderDocumentPreview(
+      final session = await rust_api.registerDocumentPreviewSession(
         localPath: path,
         ext: _ext,
         darkMode: isDark,
         sheetIndex: sheetIndex,
       );
-      if (!mounted) return;
-      await _webCtrl.loadHtmlString(rendered.html);
+      if (!mounted) {
+        unawaited(rust_api.closeDocumentPreviewSession(token: session.token));
+        return;
+      }
+      _releaseSession();
+      _previewToken = session.token;
+      await _webCtrl.loadRequest(Uri.parse(session.previewUrl));
       setState(() {
-        _sheets = rendered.sheets;
+        _sheets = session.sheets;
         _activeSheet = sheetIndex;
-        _notice = rendered.notice;
+        _notice = session.notice;
         _loading = false;
       });
     } catch (err) {

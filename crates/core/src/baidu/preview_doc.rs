@@ -54,9 +54,6 @@ const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 /// Markdown 最大直渲染字节数（2 MiB）。
 const MAX_MARKDOWN_BYTES: usize = 2 * 1024 * 1024;
 
-/// OLE2 旧版二进制 Office 魔数（`.doc` / `.ppt` / `.xls`）。
-const OLE2_MAGIC: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0];
-
 /// 文档预览 HTML 输出结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfficePreviewHtml {
@@ -397,28 +394,20 @@ pub fn render_document_html_with_media(
         }
         "pptx" => render_pptx(local_path, &title, dark_mode, media_dir, media_url_prefix),
         "md" | "markdown" => render_markdown(local_path, &title, dark_mode),
-        "doc" | "ppt" => {
-            if is_ole2_file(local_path) {
-                Ok(OfficePreviewHtml {
-                    html: wrap_html(
-                        dark_mode,
-                        "doc",
-                        &title,
-                        "",
-                        "<div class='notice'>检测到旧版二进制 Office 格式（.doc / .ppt）。受限于安全与轻量体积策略，请点击下载并使用系统 WPS / Office 打开。</div>",
-                    ),
-                    sheets: Vec::new(),
-                    truncated: false,
-                    notice: Some("旧版二进制 Office 格式暂不支持直接解析预览".to_owned()),
-                })
-            } else if lower == "doc" {
-                render_code_html(local_path, &title, dark_mode)
-            } else {
-                Err(CoreError::InvalidInput(
-                    "暂不支持预览该 .ppt 文件".to_owned(),
-                ))
-            }
-        }
+        "doc" => super::preview_ole::render_legacy_doc(
+            local_path,
+            &title,
+            dark_mode,
+            media_dir,
+            media_url_prefix,
+        ),
+        "ppt" => super::preview_ole::render_legacy_ppt(
+            local_path,
+            &title,
+            dark_mode,
+            media_dir,
+            media_url_prefix,
+        ),
         other if is_code_filename(&format!("file.{other}")) => {
             render_code_html(local_path, &title, dark_mode)
         }
@@ -428,15 +417,7 @@ pub fn render_document_html_with_media(
     }
 }
 
-fn is_ole2_file(path: &Path) -> bool {
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut head = [0_u8; 4];
-    f.read_exact(&mut head).is_ok() && head == OLE2_MAGIC
-}
-
-fn escape_html(raw: &str) -> String {
+pub(crate) fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -451,7 +432,13 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
-fn wrap_html(dark_mode: bool, kind: &str, title: &str, encoding: &str, body: &str) -> String {
+pub(crate) fn wrap_html(
+    dark_mode: bool,
+    kind: &str,
+    title: &str,
+    encoding: &str,
+    body: &str,
+) -> String {
     let theme = if dark_mode { "dark" } else { "light" };
     PREVIEW_SHELL_HTML
         .replace("{{THEME}}", theme)
@@ -544,7 +531,7 @@ fn extract_embedded_image(
     ))
 }
 
-fn render_docx(
+pub(crate) fn render_docx(
     local_path: &Path,
     title: &str,
     dark_mode: bool,
@@ -829,7 +816,7 @@ fn render_spreadsheet(
     })
 }
 
-fn render_pptx(
+pub(crate) fn render_pptx(
     local_path: &Path,
     title: &str,
     dark_mode: bool,
@@ -1011,7 +998,7 @@ fn render_markdown(
     })
 }
 
-fn render_code_html(
+pub(crate) fn render_code_html(
     local_path: &Path,
     title: &str,
     dark_mode: bool,

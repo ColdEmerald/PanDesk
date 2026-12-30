@@ -664,6 +664,21 @@ pub struct DocumentPreviewDto {
     pub notice: Option<String>,
 }
 
+/// 带本地媒体代理资源的文档预览会话 DTO（支持 DOCX/DOC/PPTX/PPT 内嵌图片渲染）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentPreviewSessionDto {
+    /// 本地回环预览页 URL（`http://127.0.0.1:<port>/preview/<token>/index.html`）。
+    pub preview_url: String,
+    /// 会话一次性令牌（关闭或切换时传入 `close_document_preview_session` 释放资源）。
+    pub token: String,
+    /// 工作表名称列表（仅表格文件非空）。
+    pub sheets: Vec<String>,
+    /// 是否发生安全截断。
+    pub truncated: bool,
+    /// 可选提示信息。
+    pub notice: Option<String>,
+}
+
 /// 转存完成结果 DTO。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveShareDto {

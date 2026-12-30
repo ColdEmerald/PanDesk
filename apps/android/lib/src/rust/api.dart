@@ -291,3 +291,20 @@ Future<DocumentPreviewDto> renderDocumentPreview({
   darkMode: darkMode,
   sheetIndex: sheetIndex,
 );
+
+/// 为本地文档注册带媒体资源目录的回环预览会话，供移动端 WebView 加载 HTML 及内嵌图片。
+Future<DocumentPreviewSessionDto> registerDocumentPreviewSession({
+  required String localPath,
+  required String ext,
+  required bool darkMode,
+  int? sheetIndex,
+}) => RustLib.instance.api.crateApiRegisterDocumentPreviewSession(
+  localPath: localPath,
+  ext: ext,
+  darkMode: darkMode,
+  sheetIndex: sheetIndex,
+);
+
+/// 销毁指定的文档预览会话并清理临时解出的图片目录。
+Future<void> closeDocumentPreviewSession({required String token}) =>
+    RustLib.instance.api.crateApiCloseDocumentPreviewSession(token: token);

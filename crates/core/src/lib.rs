@@ -251,6 +251,7 @@ pub use store::FileCredentialStore;
 pub use store::MemoryCredentialStore;
 pub use store::StoredAccount;
 pub use store::StoredAccountsState;
+pub use stream_proxy::DocumentPreviewSessionInfo;
 pub use stream_proxy::LocalStreamProxy;
 pub use stream_proxy::StreamPlaylistItem;
 pub use stream_proxy::infer_media_mime;

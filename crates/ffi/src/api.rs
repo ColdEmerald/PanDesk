@@ -28,6 +28,7 @@ use crate::dto::CreatedShareDto;
 use crate::dto::DailyTasksDto;
 use crate::dto::DirectoryListingDto;
 use crate::dto::DocumentPreviewDto;
+use crate::dto::DocumentPreviewSessionDto;
 use crate::dto::FileEntryDto;
 use crate::dto::FilePreviewDto;
 use crate::dto::MediaStreamDto;
@@ -804,6 +805,47 @@ pub async fn render_document_preview(
         truncated: rendered.truncated,
         notice: rendered.notice,
     })
+}
+
+/// 为本地文档注册带媒体资源目录的回环预览会话，供移动端 WebView 加载 HTML 及内嵌图片。
+pub async fn register_document_preview_session(
+    local_path: String,
+    ext: String,
+    dark_mode: bool,
+    sheet_index: Option<u32>,
+) -> Result<DocumentPreviewSessionDto, String> {
+    let backend = require_backend()?;
+    let idx = sheet_index.map(|v| v as usize);
+    let stream_proxy = std::sync::Arc::clone(&backend.stream_proxy);
+    let info = backend
+        .rt
+        .spawn(async move {
+            stream_proxy
+                .register_local_document_preview(
+                    std::path::PathBuf::from(local_path),
+                    ext,
+                    dark_mode,
+                    idx,
+                )
+                .await
+        })
+        .await
+        .map_err(|_| "注册文档预览会话任务异常中断".to_owned())?
+        .map_err(|e| e.to_string())?;
+    Ok(DocumentPreviewSessionDto {
+        preview_url: info.preview_url,
+        token: info.token,
+        sheets: info.sheets,
+        truncated: info.truncated,
+        notice: info.notice,
+    })
+}
+
+/// 销毁指定的文档预览会话并清理临时解出的图片目录。
+pub async fn close_document_preview_session(token: String) -> Result<(), String> {
+    let backend = require_backend()?;
+    backend.stream_proxy.close_preview_session(&token);
+    Ok(())
 }
 
 fn parse_task_id(raw: &str) -> Result<TaskId, String> {
