@@ -58,6 +58,8 @@ pub struct BaiduEndpoints {
     pub file_search: String,
     /// 网盘文件元信息与缩略图/下载链接接口。
     pub file_metas: String,
+    /// 网盘 Web 文件元信息与云端文档转码 PDF 接口（`/api/filemetas`）。
+    pub file_metas_web: String,
     /// PCS `locatedownload` 直链获取接口（Cookie 鉴权）。
     pub locate_download: String,
     /// 网盘新建文件夹接口（Web 版，需 `PANPSC` 与 `bdstoken`）。
@@ -118,6 +120,7 @@ impl Default for BaiduEndpoints {
             file_list: "https://pan.baidu.com/rest/2.0/xpan/file".to_owned(),
             file_search: "https://pan.baidu.com/api/search".to_owned(),
             file_metas: "https://pan.baidu.com/rest/2.0/xpan/multimedia".to_owned(),
+            file_metas_web: "https://pan.baidu.com/api/filemetas".to_owned(),
             locate_download: "https://pcs.baidu.com/rest/2.0/pcs/file".to_owned(),
             file_create: "https://pan.baidu.com/api/create".to_owned(),
             file_manager: "https://pan.baidu.com/api/filemanager".to_owned(),
@@ -161,6 +164,7 @@ impl BaiduEndpoints {
             file_list: format!("{base}/rest/2.0/xpan/file"),
             file_search: format!("{base}/api/search"),
             file_metas: format!("{base}/rest/2.0/xpan/multimedia"),
+            file_metas_web: format!("{base}/api/filemetas"),
             locate_download: format!("{base}/rest/2.0/pcs/file"),
             file_create: format!("{base}/api/create"),
             file_manager: format!("{base}/api/filemanager"),

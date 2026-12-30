@@ -369,6 +369,49 @@ impl LocalStreamProxy {
         max_bytes: u64,
     ) -> Result<String, CoreError> {
         let port = self.ensure_started().await?;
+        // Word/PPT 优先尝试百度云端原版 PDF 转码直链，直接复用 Chromium 原生 Range PDF 引擎实现 100% 原格式排版。
+        if crate::baidu::is_cloud_pdf_convertible_ext(&ext)
+            && let Ok(Some((pdf_dlink, auth_cookie, https_only))) = self
+                .auth_service
+                .fetch_active_cloud_pdf_dlink(&remote_path)
+                .await
+        {
+            let token = Uuid::new_v4().simple().to_string();
+            let pdf_name = match file_name.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() => format!("{stem}.pdf"),
+                _ => format!("{file_name}.pdf"),
+            };
+            let session = StreamSession {
+                token: token.clone(),
+                remote_path: remote_path.clone(),
+                file_name: pdf_name.clone(),
+                urls: vec![pdf_dlink.clone()],
+                auth_cookie: auth_cookie.clone(),
+                https_only,
+                total_size: None,
+                content_type: Some("application/pdf".to_owned()),
+                initial_index: 0,
+                playlist: vec![EpisodeSlot {
+                    remote_path,
+                    file_name: pdf_name,
+                    size_bytes: 0,
+                    urls: vec![pdf_dlink],
+                    auth_cookie: Some(auth_cookie),
+                    https_only,
+                    total_size: None,
+                    content_type: Some("application/pdf".to_owned()),
+                }],
+            };
+            {
+                let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.len() >= MAX_STREAM_SESSIONS {
+                    guard.pop_front();
+                }
+                guard.push_back(session);
+            }
+            return Ok(format!("http://127.0.0.1:{port}/preview/{token}/pdf"));
+        }
+
         let token = Uuid::new_v4().simple().to_string();
         let temp_dir = std::env::temp_dir()
             .join("pandesk_preview_sessions")

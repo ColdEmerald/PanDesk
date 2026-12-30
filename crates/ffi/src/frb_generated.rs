@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 2131832706;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1601112660;
 
 // Section: executor
 
@@ -1269,6 +1269,49 @@ fn wire__crate__api__poll_qr_status_impl(
                 transform_result_sse::<_, String>(
                     (move || async move {
                         let output_ok = crate::api::poll_qr_status(api_generation).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__prepare_cloud_pdf_preview_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "prepare_cloud_pdf_preview",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_remote_path = <String>::sse_decode(&mut deserializer);
+            let api_file_name = <String>::sse_decode(&mut deserializer);
+            let api_max_bytes = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::prepare_cloud_pdf_preview(
+                            api_remote_path,
+                            api_file_name,
+                            api_max_bytes,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2774,30 +2817,31 @@ fn pde_ffi_dispatcher_primary_impl(
         32 => wire__crate__api__pause_all_transfers_impl(port, ptr, rust_vec_len, data_len),
         33 => wire__crate__api__pause_transfer_impl(port, ptr, rust_vec_len, data_len),
         34 => wire__crate__api__poll_qr_status_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__prepare_preview_file_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__preview_file_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__refresh_active_quota_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__register_document_preview_session_impl(
+        35 => wire__crate__api__prepare_cloud_pdf_preview_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__prepare_preview_file_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__preview_file_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__refresh_active_quota_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__register_document_preview_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        39 => wire__crate__api__register_media_stream_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__rename_entry_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__render_document_preview_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__resolve_share_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__restore_recycle_entries_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__resume_all_transfers_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__resume_transfer_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__revoke_media_stream_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__run_daily_tasks_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__save_share_files_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__search_files_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__start_qr_login_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__switch_account_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__update_app_config_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__register_media_stream_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__rename_entry_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__render_document_preview_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__resolve_share_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__restore_recycle_entries_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__resume_all_transfers_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__resume_transfer_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__revoke_media_stream_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__run_daily_tasks_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__save_share_files_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__search_files_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__start_qr_login_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__switch_account_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__update_app_config_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

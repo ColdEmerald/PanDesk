@@ -268,6 +268,17 @@ Future<MediaStreamDto> registerMediaStream({
 Future<void> revokeMediaStream({required String token}) =>
     RustLib.instance.api.crateApiRevokeMediaStream(token: token);
 
+/// 尝试拉取百度云端转码的原版排版 PDF 并落盘至预览缓存目录；不可用时返回 `Ok(None)`。
+Future<String?> prepareCloudPdfPreview({
+  required String remotePath,
+  required String fileName,
+  required BigInt maxBytes,
+}) => RustLib.instance.api.crateApiPrepareCloudPdfPreview(
+  remotePath: remotePath,
+  fileName: fileName,
+  maxBytes: maxBytes,
+);
+
 /// 将指定网盘文档流式下载至临时预览缓存目录，返回本地文件路径。
 Future<String> preparePreviewFile({
   required String remotePath,

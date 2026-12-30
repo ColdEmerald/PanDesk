@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use calamine::Data;
 use calamine::Reader;
@@ -24,13 +25,17 @@ use reqwest::Client;
 use reqwest::Url;
 use reqwest::header::LOCATION;
 use reqwest::header::RANGE;
+use reqwest::header::REFERER;
 use reqwest::header::USER_AGENT;
+use serde::Deserialize;
 use zip::ZipArchive;
 
 use crate::baidu::client::build_sensitive_cookie_header;
 use crate::baidu::client::sanitize_reqwest_error;
+use crate::baidu::endpoints::DEFAULT_USER_AGENT;
 use crate::baidu::locate::MOBILE_USER_AGENT;
 use crate::error::CoreError;
+use crate::model::RemotePath;
 use crate::secret::SecretString;
 
 /// 电子表格单页最大渲染行数（支持 2500 行流畅浏览，超越基础 500 行）。
@@ -297,6 +302,102 @@ pub async fn download_preview_file(
         CoreError::Storage(format!("提交预览缓存文件失败：{err}"))
     })?;
     Ok(())
+}
+
+/// 判断扩展名是否支持通过百度云端转码获取原版排版 PDF。
+#[must_use]
+pub fn is_cloud_pdf_convertible_ext(ext: &str) -> bool {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    matches!(lower.as_str(), "doc" | "docx" | "ppt" | "pptx")
+}
+
+/// 校验本地文件头部魔数是否为合法 PDF（`%PDF-`）。
+#[must_use]
+pub fn is_valid_pdf_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0_u8; 5];
+    file.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudPdfMetaResponse {
+    #[serde(default)]
+    errno: i64,
+    #[serde(default)]
+    info: Vec<CloudPdfMetaEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudPdfMetaEntry {
+    #[serde(default)]
+    pdf_errno: Option<i64>,
+    #[serde(default)]
+    pdf_dlink: Option<String>,
+}
+
+/// 向百度 `/api/filemetas?origin=pdf&pdf_dlink=1` 请求文档原版排版 PDF 直链。
+///
+/// 云端未完成转码或返回非 0 `pdf_errno` 时，等待 1200ms 最多重试 1 次；
+/// 仍不可用则返回 `Ok(None)`，由调用方无感降级至本地解析重排引擎。
+///
+/// # Errors
+/// 仅在参数序列化失败或底层 HTTP 客户端建请求/收包异常时返回 `CoreError`。
+pub async fn fetch_cloud_pdf_dlink(
+    client: &Client,
+    file_metas_web_url: &str,
+    remote_path: &RemotePath,
+    auth_cookie: &SecretString,
+) -> Result<Option<String>, CoreError> {
+    let target_json = serde_json::to_string(&[remote_path.as_str()])
+        .map_err(|err| CoreError::InvalidInput(format!("序列化文件路径失败：{err}")))?;
+    let cookie_header = build_sensitive_cookie_header(auth_cookie.expose_secret())?;
+
+    for attempt in 0..2_u8 {
+        let resp = client
+            .get(file_metas_web_url)
+            .query(&[
+                ("target", target_json.as_str()),
+                ("dlink", "1"),
+                ("origin", "pdf"),
+                ("pdf_dlink", "1"),
+                ("app_id", "250528"),
+                ("clienttype", "0"),
+                ("web", "1"),
+            ])
+            .header(USER_AGENT, DEFAULT_USER_AGENT)
+            .header(REFERER, "https://pan.baidu.com/pfile/docview")
+            .header("Cookie", cookie_header.clone())
+            .send()
+            .await
+            .map_err(|err| sanitize_reqwest_error("请求云端原版 PDF 预览地址失败", &err))?;
+
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body = resp
+            .json::<CloudPdfMetaResponse>()
+            .await
+            .map_err(|err| sanitize_reqwest_error("解析云端 PDF 元信息失败", &err))?;
+
+        if body.errno != 0 {
+            return Ok(None);
+        }
+        if let Some(entry) = body.info.first()
+            && entry.pdf_errno.unwrap_or(0) == 0
+            && let Some(raw_link) = entry.pdf_dlink.as_deref()
+        {
+            let trimmed = raw_link.trim();
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+    }
+    Ok(None)
 }
 
 /// 判断文件名是否为可进行语法高亮与行号预览的源代码/文本文件。
@@ -1072,5 +1173,43 @@ mod tests {
 
         let out = render_document_html(&path, "docx", false, None).expect("render docx");
         assert!(out.html.contains("<h1>Hello &lt;World&gt;</h1>"));
+    }
+
+    #[test]
+    fn cloud_pdf_ext_and_magic_checks_work() {
+        assert!(is_cloud_pdf_convertible_ext("doc"));
+        assert!(is_cloud_pdf_convertible_ext(".DOCX"));
+        assert!(is_cloud_pdf_convertible_ext("ppt"));
+        assert!(is_cloud_pdf_convertible_ext("pptx"));
+        assert!(!is_cloud_pdf_convertible_ext("pdf"));
+        assert!(!is_cloud_pdf_convertible_ext("xlsx"));
+        assert!(!is_cloud_pdf_convertible_ext("txt"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf_path = dir.path().join("ok.pdf");
+        fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj\n").expect("write pdf");
+        assert!(is_valid_pdf_file(&pdf_path));
+
+        let bad_path = dir.path().join("bad.pdf");
+        fs::write(&bad_path, b"<html>not pdf</html>").expect("write bad");
+        assert!(!is_valid_pdf_file(&bad_path));
+    }
+
+    #[test]
+    fn parses_cloud_pdf_meta_response_shapes() {
+        let ok: CloudPdfMetaResponse = serde_json::from_str(
+            r#"{"errno":0,"info":[{"pdf_errno":0,"pdf_dlink":"https://bjbgp01.baidupcs.com/file/abc"}]}"#,
+        )
+        .expect("parse ok");
+        assert_eq!(ok.errno, 0);
+        assert_eq!(
+            ok.info[0].pdf_dlink.as_deref(),
+            Some("https://bjbgp01.baidupcs.com/file/abc")
+        );
+
+        let fail: CloudPdfMetaResponse =
+            serde_json::from_str(r#"{"errno":0,"info":[{"pdf_errno":31001,"pdf_dlink":""}]}"#)
+                .expect("parse fail");
+        assert_eq!(fail.info[0].pdf_errno, Some(31001));
     }
 }

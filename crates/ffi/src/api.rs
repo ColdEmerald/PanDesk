@@ -745,6 +745,49 @@ pub async fn revoke_media_stream(token: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 尝试拉取百度云端转码的原版排版 PDF 并落盘至预览缓存目录；不可用时返回 `Ok(None)`。
+pub async fn prepare_cloud_pdf_preview(
+    remote_path: String,
+    file_name: String,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    let backend = require_backend()?;
+    let remote = RemotePath::try_new(remote_path).map_err(|e| e.to_string())?;
+    let safe_name: String = file_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let hash_hex = Uuid::new_v5(&Uuid::NAMESPACE_URL, remote.as_str().as_bytes())
+        .simple()
+        .to_string();
+    let dest_path = backend
+        .preview_cache_dir
+        .join(format!("{hash_hex}_{safe_name}.cloud.pdf"));
+    let auth_service = std::sync::Arc::clone(&backend.auth_service);
+    let dest_for_task = dest_path.clone();
+    let ok = backend
+        .rt
+        .spawn(async move {
+            auth_service
+                .download_active_cloud_pdf_preview(&remote, &dest_for_task, max_bytes)
+                .await
+        })
+        .await
+        .map_err(|_| "下载云端原版 PDF 预览任务异常中断".to_owned())?
+        .map_err(|e| e.to_string())?;
+    if ok {
+        Ok(Some(dest_path.to_string_lossy().into_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
 /// 将指定网盘文档流式下载至临时预览缓存目录，返回本地文件路径。
 pub async fn prepare_preview_file(
     remote_path: String,

@@ -336,6 +336,100 @@ impl AuthService {
             .map(|ctx| ctx.urls)
     }
 
+    /// 通过百度云端转码接口获取 Word/PPT 原版排版 PDF 直链。
+    ///
+    /// 返回 `Ok(Some((pdf_dlink, auth_cookie, https_only)))` 表示可用；返回 `Ok(None)` 表示该文件暂无法云端转码，调用方可降级本地重排。
+    ///
+    /// # Errors
+    /// 未登录或底层网络请求异常时返回对应 `CoreError`。
+    pub async fn fetch_active_cloud_pdf_dlink(
+        &self,
+        remote_path: &RemotePath,
+    ) -> Result<Option<(String, SecretString, bool)>, CoreError> {
+        let cookie_raw = {
+            let guard = self.state_lock.lock().await;
+            let Some(active_id) = guard.accounts_state.active_id.as_ref() else {
+                return Err(CoreError::NotFound("当前无活跃账号，请先登录".to_owned()));
+            };
+            let Some(acc) = guard
+                .accounts_state
+                .accounts
+                .iter()
+                .find(|a| &a.id == active_id)
+            else {
+                return Err(CoreError::NotFound("活跃账号记录缺失".to_owned()));
+            };
+            let creds = &acc.credentials;
+            let mut parts = vec![format!("BDUSS={}", creds.bduss.expose_secret())];
+            if let Some(st) = creds.preferred_pan_stoken()
+                && !st.is_empty()
+            {
+                parts.push(format!("STOKEN={}", st.expose_secret()));
+            }
+            if let Some(pt) = creds.ptoken.as_ref()
+                && !pt.is_empty()
+            {
+                parts.push(format!("PTOKEN={}", pt.expose_secret()));
+            }
+            if let Some(psc) = creds.panpsc.as_ref()
+                && !psc.is_empty()
+            {
+                parts.push(format!("PANPSC={}", psc.expose_secret()));
+            }
+            parts.join("; ")
+        };
+
+        let auth_cookie = SecretString::new(cookie_raw);
+        let client = self.preview_http_client()?;
+        let link = crate::baidu::fetch_cloud_pdf_dlink(
+            &client,
+            &self.endpoints.file_metas_web,
+            remote_path,
+            &auth_cookie,
+        )
+        .await?;
+        Ok(link.map(|raw| {
+            let normalized = normalize_baidu_url_scheme(&raw, self.https_only);
+            (normalized, auth_cookie, self.https_only)
+        }))
+    }
+
+    /// 尝试下载百度云端转码的原版排版 PDF 至 `dest_path`，成功并校验魔数通过返回 `Ok(true)`。
+    ///
+    /// # Errors
+    /// 未登录、超出上限或网络/写入失败时返回对应 `CoreError`。
+    pub async fn download_active_cloud_pdf_preview(
+        &self,
+        remote_path: &RemotePath,
+        dest_path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<bool, CoreError> {
+        if dest_path.exists() && crate::baidu::is_valid_pdf_file(dest_path) {
+            return Ok(true);
+        }
+        let Some((pdf_url, auth_cookie, https_only)) =
+            self.fetch_active_cloud_pdf_dlink(remote_path).await?
+        else {
+            return Ok(false);
+        };
+        let client = self.http1_client()?;
+        crate::baidu::download_preview_file(
+            &client,
+            &[pdf_url],
+            &auth_cookie,
+            dest_path,
+            max_bytes,
+            https_only,
+        )
+        .await?;
+        if crate::baidu::is_valid_pdf_file(dest_path) {
+            Ok(true)
+        } else {
+            let _ = std::fs::remove_file(dest_path);
+            Ok(false)
+        }
+    }
+
     /// 解析活跃账号下载直链并将预览文件原子流式写入本地缓存路径（带字节上限防 OOM）。
     ///
     /// # Errors
