@@ -8,6 +8,7 @@
 //! - 缩放统一交由 `fast_image_resize`（`CatmullRom` 卷积 + 运行期 SIMD），将纹理长边封顶为 `MAX_PREVIEW_TEXTURE_EDGE`；
 //! - PNG / 静态 WebP 先用 `image` 解码并缩放，再仅对缩小后的小图做原地 `RGBA -> BGRA` 转换。
 
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::time::Instant;
 
@@ -106,6 +107,11 @@ fn choose_jpeg_idct_scale(width: u32, height: u32, max_edge: u32) -> Option<Jpeg
     None
 }
 
+thread_local! {
+    /// 线程局部复用 `fast_image_resize::Resizer`，避免每张图片重复分配内部工作缓冲。
+    static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
+
 fn resize_u8x4(
     src_w: u32,
     src_h: u32,
@@ -121,14 +127,109 @@ fn resize_u8x4(
     let src_view = FirImageRef::new(src_w, src_h, &src_buf, PixelType::U8x4)
         .map_err(|_| "构造待缩放像素视图失败".to_owned())?;
     let mut dst_image = FirImage::new(dst_w, dst_h, PixelType::U8x4);
-    let mut resizer = Resizer::new();
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
         .use_alpha(use_alpha);
-    resizer
-        .resize(&src_view, &mut dst_image, &options)
+    RESIZER
+        .with(|cell| {
+            let mut resizer = cell.borrow_mut();
+            resizer.resize(&src_view, &mut dst_image, &options)
+        })
         .map_err(|_| "SIMD 缩放预览图片失败".to_owned())?;
     Ok((dst_w, dst_h, dst_image.into_vec()))
+}
+
+/// 零分配扫描 JPEG APP1 EXIF 段落以读取 Orientation（避免初始化第二套 JPEG 解码器）。
+fn read_jpeg_exif_orientation(bytes: &[u8]) -> Orientation {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Orientation::NoTransforms;
+    }
+    let mut pos = 2_usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        // 跳过填充字节 0xFF
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // 遇到 SOS(0xDA) 或 EOI(0xD9) 说明头部结束
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        // 独立无长度字段的 RST0..7 / SOI / TEM
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xE1 && payload.len() >= 14 && payload.starts_with(b"Exif\0\0") {
+            return parse_tiff_orientation(&payload[6..]);
+        }
+        pos += seg_len;
+    }
+    Orientation::NoTransforms
+}
+
+fn parse_tiff_orientation(tiff: &[u8]) -> Orientation {
+    if tiff.len() < 8 {
+        return Orientation::NoTransforms;
+    }
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Orientation::NoTransforms,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if little_endian {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if little_endian {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    if read_u16(2) != Some(42) {
+        return Orientation::NoTransforms;
+    }
+    let Some(ifd_offset_u32) = read_u32(4) else {
+        return Orientation::NoTransforms;
+    };
+    let ifd_offset = ifd_offset_u32 as usize;
+    let Some(entry_count) = read_u16(ifd_offset) else {
+        return Orientation::NoTransforms;
+    };
+    for i in 0..usize::from(entry_count) {
+        let entry_off = ifd_offset.saturating_add(2 + i * 12);
+        if read_u16(entry_off) == Some(0x0112) {
+            if let Some(raw_val) = read_u16(entry_off + 8)
+                && let Ok(code) = u8::try_from(raw_val)
+                && let Some(orient) = Orientation::from_exif(code)
+            {
+                return orient;
+            }
+            break;
+        }
+    }
+    Orientation::NoTransforms
 }
 
 fn apply_orientation_if_needed(mut img: RgbaImage, orientation: Orientation) -> RgbaImage {
@@ -141,11 +242,7 @@ fn apply_orientation_if_needed(mut img: RgbaImage, orientation: Orientation) -> 
 }
 
 fn try_decode_jpeg_bgra(bytes: &[u8], max_edge: u32) -> Option<(u32, u32, Vec<u8>, Orientation)> {
-    let orientation = ImageReader::with_format(Cursor::new(bytes), RustImageFormat::Jpeg)
-        .into_decoder()
-        .ok()
-        .and_then(|mut decoder| decoder.orientation().ok())
-        .unwrap_or(Orientation::NoTransforms);
+    let orientation = read_jpeg_exif_orientation(bytes);
 
     let mut header_decoder = JpegDecoder::new(ZCursor::new(bytes));
     header_decoder.decode_headers().ok()?;

@@ -124,8 +124,6 @@ class _PanDeskShellState extends State<PanDeskShell> {
             );
           }
 
-          final activeCount = widget.controller.activeTransferCount;
-
           return PopScope(
             canPop: false,
             onPopInvokedWithResult: (didPop, _) {
@@ -170,14 +168,24 @@ class _PanDeskShellState extends State<PanDeskShell> {
                       label: '文件',
                     ),
                     NavigationDestination(
-                      icon: Badge(
-                        isLabelVisible: activeCount > 0,
-                        label: Text('$activeCount'),
+                      icon: ValueListenableBuilder<int>(
+                        valueListenable:
+                            widget.controller.activeTransferCountNotifier,
+                        builder: (_, count, child) => Badge(
+                          isLabelVisible: count > 0,
+                          label: Text('$count'),
+                          child: child,
+                        ),
                         child: const Icon(Icons.swap_vert_outlined),
                       ),
-                      selectedIcon: Badge(
-                        isLabelVisible: activeCount > 0,
-                        label: Text('$activeCount'),
+                      selectedIcon: ValueListenableBuilder<int>(
+                        valueListenable:
+                            widget.controller.activeTransferCountNotifier,
+                        builder: (_, count, child) => Badge(
+                          isLabelVisible: count > 0,
+                          label: Text('$count'),
+                          child: child,
+                        ),
                         child: const Icon(Icons.swap_vert_rounded),
                       ),
                       label: '传输',

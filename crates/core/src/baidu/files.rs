@@ -216,6 +216,59 @@ pub(crate) fn build_auth_cookie(bduss: &SecretString, stoken: Option<&SecretStri
     cookie
 }
 
+fn deserialize_opt_errno<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ErrnoValue {
+        Int(i64),
+        Str(String),
+    }
+
+    let Some(val) = Option::<ErrnoValue>::deserialize(deserializer)? else {
+        return Ok(0);
+    };
+    match val {
+        ErrnoValue::Int(code) => Ok(code),
+        ErrnoValue::Str(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| serde::de::Error::custom("invalid errno string")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawListResponse {
+    #[serde(default, deserialize_with = "deserialize_opt_errno")]
+    errno: i64,
+    #[serde(default)]
+    list: Vec<RawFileItem>,
+    #[serde(default)]
+    contentlist: Vec<RawFileItem>,
+}
+
+/// 零中间 AST 直接将百度网盘目录/搜索 JSON 字节流解析为 `Vec<FileEntry>`。
+///
+/// # Errors
+/// JSON 格式非法或业务 `errno != 0` 时返回对应 `CoreError`。
+pub fn parse_file_list_json(bytes: &[u8]) -> Result<Vec<FileEntry>, CoreError> {
+    let parsed: RawListResponse = serde_json::from_slice(bytes)
+        .map_err(|_| CoreError::Network("文件列表条目格式异常".to_owned()))?;
+    if parsed.errno != 0 {
+        return Err(map_baidu_errno(parsed.errno, "获取文件列表失败"));
+    }
+    let total = parsed.list.len() + parsed.contentlist.len();
+    let mut out = Vec::with_capacity(total);
+    for item in parsed.list.into_iter().chain(parsed.contentlist) {
+        if let Some(entry) = convert_raw_item(item) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
 /// 获取指定网盘目录的文件列表。
 ///
 /// # Errors
@@ -227,25 +280,17 @@ pub async fn fetch_file_list(
     stoken: Option<&SecretString>,
     options: &ListOptions<'_>,
 ) -> Result<Vec<FileEntry>, CoreError> {
-    let mut json = fetch_directory_page(client, endpoints, bduss, stoken, options).await?;
-    let raw_items: Vec<RawFileItem> = json
-        .get_mut("list")
-        .map(Value::take)
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| CoreError::Network("文件列表条目格式异常".to_owned()))?
-        .unwrap_or_default();
-
-    Ok(raw_items.into_iter().filter_map(convert_raw_item).collect())
+    let bytes = fetch_directory_page_bytes(client, endpoints, bduss, stoken, options).await?;
+    parse_file_list_json(&bytes)
 }
 
-async fn fetch_directory_page(
+async fn fetch_directory_page_bytes(
     client: &Client,
     endpoints: &BaiduEndpoints,
     bduss: &SecretString,
     stoken: Option<&SecretString>,
     options: &ListOptions<'_>,
-) -> Result<Value, CoreError> {
+) -> Result<Vec<u8>, CoreError> {
     let order = match options.sort_field {
         SortField::Name => "name",
         SortField::Size => "size",
@@ -280,16 +325,28 @@ async fn fetch_directory_page(
         .await
         .map_err(|err| sanitize_reqwest_error("获取文件列表失败", &err))?;
 
-    let json: Value = resp
-        .json()
+    let bytes = resp
+        .bytes()
         .await
         .map_err(|err| sanitize_reqwest_error("解析文件列表响应失败", &err))?;
 
+    Ok(bytes.to_vec())
+}
+
+async fn fetch_directory_page(
+    client: &Client,
+    endpoints: &BaiduEndpoints,
+    bduss: &SecretString,
+    stoken: Option<&SecretString>,
+    options: &ListOptions<'_>,
+) -> Result<Value, CoreError> {
+    let bytes = fetch_directory_page_bytes(client, endpoints, bduss, stoken, options).await?;
+    let json: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| CoreError::Network("解析文件列表响应失败".to_owned()))?;
     let errno = directory_errno(&json)?;
     if errno != 0 {
         return Err(map_baidu_errno(errno, "获取文件列表失败"));
     }
-
     Ok(json)
 }
 
@@ -345,34 +402,23 @@ pub async fn search_files(
         .await
         .map_err(|err| sanitize_reqwest_error("搜索文件失败", &err))?;
 
-    let json: Value = resp
-        .json()
+    let bytes = resp
+        .bytes()
         .await
         .map_err(|err| sanitize_reqwest_error("解析搜索响应失败", &err))?;
-
-    let errno = json["errno"].as_i64().unwrap_or(0);
-    if errno != 0 {
-        return Err(map_baidu_errno(errno, "搜索文件失败"));
+    let parsed: RawListResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| CoreError::Network("搜索结果格式异常".to_owned()))?;
+    if parsed.errno != 0 {
+        return Err(map_baidu_errno(parsed.errno, "搜索文件失败"));
     }
-
-    let mut raw_items: Vec<RawFileItem> = json
-        .get("list")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| CoreError::Network("搜索结果格式异常".to_owned()))?
-        .unwrap_or_default();
-
-    let extra_items: Vec<RawFileItem> = json
-        .get("contentlist")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| CoreError::Network("搜索结果格式异常".to_owned()))?
-        .unwrap_or_default();
-    raw_items.extend(extra_items);
-
-    Ok(raw_items.into_iter().filter_map(convert_raw_item).collect())
+    let total = parsed.list.len() + parsed.contentlist.len();
+    let mut out = Vec::with_capacity(total);
+    for item in parsed.list.into_iter().chain(parsed.contentlist) {
+        if let Some(entry) = convert_raw_item(item) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]

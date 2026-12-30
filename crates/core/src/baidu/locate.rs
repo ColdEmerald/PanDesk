@@ -162,16 +162,14 @@ impl Md5Hasher {
             }
         }
 
-        while input.len() >= 64 {
-            let mut block = [0_u8; 64];
-            block.copy_from_slice(&input[..64]);
-            self.compress_block(&block);
-            input = &input[64..];
+        let (chunks, remainder) = input.as_chunks::<64>();
+        for block in chunks {
+            self.compress_block(block);
         }
 
-        if !input.is_empty() {
-            self.buffer[..input.len()].copy_from_slice(input);
-            self.buffered = input.len();
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffered = remainder.len();
         }
     }
 
@@ -225,20 +223,88 @@ impl Md5Hasher {
         let mut c = self.state[2];
         let mut d = self.state[3];
 
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let temp = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(MD5_K[i]).wrapping_add(m[g]);
-            b = b.wrapping_add(sum.rotate_left(MD5_SHIFTS[i]));
-            a = temp;
+        // 四段各 16 轮展开，消除内层循环 match 分支与取模运算（纯 Safe Rust）。
+        macro_rules! md5_step {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $f:expr, $g:literal, $i:literal) => {{
+                let sum = $a
+                    .wrapping_add($f)
+                    .wrapping_add(MD5_K[$i])
+                    .wrapping_add(m[$g]);
+                $a = $b.wrapping_add(sum.rotate_left(MD5_SHIFTS[$i]));
+            }};
         }
+
+        // Round 1 (0..16): F = (b & c) | (!b & d), g = i
+        md5_step!(a, b, c, d, (b & c) | ((!b) & d), 0, 0);
+        md5_step!(d, a, b, c, (a & b) | ((!a) & c), 1, 1);
+        md5_step!(c, d, a, b, (d & a) | ((!d) & b), 2, 2);
+        md5_step!(b, c, d, a, (c & d) | ((!c) & a), 3, 3);
+        md5_step!(a, b, c, d, (b & c) | ((!b) & d), 4, 4);
+        md5_step!(d, a, b, c, (a & b) | ((!a) & c), 5, 5);
+        md5_step!(c, d, a, b, (d & a) | ((!d) & b), 6, 6);
+        md5_step!(b, c, d, a, (c & d) | ((!c) & a), 7, 7);
+        md5_step!(a, b, c, d, (b & c) | ((!b) & d), 8, 8);
+        md5_step!(d, a, b, c, (a & b) | ((!a) & c), 9, 9);
+        md5_step!(c, d, a, b, (d & a) | ((!d) & b), 10, 10);
+        md5_step!(b, c, d, a, (c & d) | ((!c) & a), 11, 11);
+        md5_step!(a, b, c, d, (b & c) | ((!b) & d), 12, 12);
+        md5_step!(d, a, b, c, (a & b) | ((!a) & c), 13, 13);
+        md5_step!(c, d, a, b, (d & a) | ((!d) & b), 14, 14);
+        md5_step!(b, c, d, a, (c & d) | ((!c) & a), 15, 15);
+
+        // Round 2 (16..32): G = (d & b) | (!d & c), g = (5i + 1) % 16
+        md5_step!(a, b, c, d, (d & b) | ((!d) & c), 1, 16);
+        md5_step!(d, a, b, c, (c & a) | ((!c) & b), 6, 17);
+        md5_step!(c, d, a, b, (b & d) | ((!b) & a), 11, 18);
+        md5_step!(b, c, d, a, (a & c) | ((!a) & d), 0, 19);
+        md5_step!(a, b, c, d, (d & b) | ((!d) & c), 5, 20);
+        md5_step!(d, a, b, c, (c & a) | ((!c) & b), 10, 21);
+        md5_step!(c, d, a, b, (b & d) | ((!b) & a), 15, 22);
+        md5_step!(b, c, d, a, (a & c) | ((!a) & d), 4, 23);
+        md5_step!(a, b, c, d, (d & b) | ((!d) & c), 9, 24);
+        md5_step!(d, a, b, c, (c & a) | ((!c) & b), 14, 25);
+        md5_step!(c, d, a, b, (b & d) | ((!b) & a), 3, 26);
+        md5_step!(b, c, d, a, (a & c) | ((!a) & d), 8, 27);
+        md5_step!(a, b, c, d, (d & b) | ((!d) & c), 13, 28);
+        md5_step!(d, a, b, c, (c & a) | ((!c) & b), 2, 29);
+        md5_step!(c, d, a, b, (b & d) | ((!b) & a), 7, 30);
+        md5_step!(b, c, d, a, (a & c) | ((!a) & d), 12, 31);
+
+        // Round 3 (32..48): H = b ^ c ^ d, g = (3i + 5) % 16
+        md5_step!(a, b, c, d, b ^ c ^ d, 5, 32);
+        md5_step!(d, a, b, c, a ^ b ^ c, 8, 33);
+        md5_step!(c, d, a, b, d ^ a ^ b, 11, 34);
+        md5_step!(b, c, d, a, c ^ d ^ a, 14, 35);
+        md5_step!(a, b, c, d, b ^ c ^ d, 1, 36);
+        md5_step!(d, a, b, c, a ^ b ^ c, 4, 37);
+        md5_step!(c, d, a, b, d ^ a ^ b, 7, 38);
+        md5_step!(b, c, d, a, c ^ d ^ a, 10, 39);
+        md5_step!(a, b, c, d, b ^ c ^ d, 13, 40);
+        md5_step!(d, a, b, c, a ^ b ^ c, 0, 41);
+        md5_step!(c, d, a, b, d ^ a ^ b, 3, 42);
+        md5_step!(b, c, d, a, c ^ d ^ a, 6, 43);
+        md5_step!(a, b, c, d, b ^ c ^ d, 9, 44);
+        md5_step!(d, a, b, c, a ^ b ^ c, 12, 45);
+        md5_step!(c, d, a, b, d ^ a ^ b, 15, 46);
+        md5_step!(b, c, d, a, c ^ d ^ a, 2, 47);
+
+        // Round 4 (48..64): I = c ^ (b | !d), g = (7i) % 16
+        md5_step!(a, b, c, d, c ^ (b | (!d)), 0, 48);
+        md5_step!(d, a, b, c, b ^ (a | (!c)), 7, 49);
+        md5_step!(c, d, a, b, a ^ (d | (!b)), 14, 50);
+        md5_step!(b, c, d, a, d ^ (c | (!a)), 5, 51);
+        md5_step!(a, b, c, d, c ^ (b | (!d)), 12, 52);
+        md5_step!(d, a, b, c, b ^ (a | (!c)), 3, 53);
+        md5_step!(c, d, a, b, a ^ (d | (!b)), 10, 54);
+        md5_step!(b, c, d, a, d ^ (c | (!a)), 1, 55);
+        md5_step!(a, b, c, d, c ^ (b | (!d)), 8, 56);
+        md5_step!(d, a, b, c, b ^ (a | (!c)), 15, 57);
+        md5_step!(c, d, a, b, a ^ (d | (!b)), 6, 58);
+        md5_step!(b, c, d, a, d ^ (c | (!a)), 13, 59);
+        md5_step!(a, b, c, d, c ^ (b | (!d)), 4, 60);
+        md5_step!(d, a, b, c, b ^ (a | (!c)), 11, 61);
+        md5_step!(c, d, a, b, a ^ (d | (!b)), 2, 62);
+        md5_step!(b, c, d, a, d ^ (c | (!a)), 9, 63);
 
         self.state[0] = self.state[0].wrapping_add(a);
         self.state[1] = self.state[1].wrapping_add(b);

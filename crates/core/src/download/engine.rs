@@ -34,9 +34,8 @@ use crate::baidu::sanitize_reqwest_error;
 use crate::config::DownloadConfig;
 use crate::crypto::ENCRYPTED_FILE_EXT;
 use crate::crypto::EncryptionVault;
-use crate::crypto::decrypt_file;
+use crate::crypto::decrypt_file_to_dir;
 use crate::crypto::is_encrypted_filename;
-use crate::crypto::read_encrypted_original_name;
 use crate::download::store::ChunkProgress;
 use crate::download::store::PersistedTransferRecord;
 use crate::download::store::TransferQueueStore;
@@ -494,9 +493,7 @@ impl DownloadManager {
 
         {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            for rec in new_records.into_iter().rev() {
-                guard.records.insert(0, rec);
-            }
+            guard.records.splice(0..0, new_records);
             let snapshot = collect_persisted(&guard);
             self.store.save(&snapshot)?;
         }
@@ -1150,14 +1147,14 @@ fn auto_decrypt_downloaded_file(
     cipher_path: &Path,
     passphrase: &SecretString,
 ) -> Result<PathBuf, CoreError> {
-    let orig_name = read_encrypted_original_name(cipher_path, passphrase)?;
-    let safe_name = sanitize_decrypted_file_name(&orig_name, cipher_path);
     let parent = cipher_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let plain_path = parent.join(safe_name);
-    let _ = decrypt_file(cipher_path, &plain_path, passphrase)?;
+    // 单次 Argon2id 同时解密头部原始文件名与正文，KDF 计算耗时减半。
+    let (plain_path, _meta) = decrypt_file_to_dir(cipher_path, &parent, passphrase, |orig_name| {
+        sanitize_decrypted_file_name(orig_name, cipher_path)
+    })?;
     let _ = fs::remove_file(cipher_path);
     Ok(plain_path)
 }
@@ -1310,19 +1307,23 @@ async fn flush_chunk_buffer(
     if buffer.is_empty() {
         return Ok(0);
     }
-    let bytes = std::mem::take(buffer);
+    let mut bytes = std::mem::take(buffer);
     let len = bytes.len() as u64;
     let file_arc = Arc::clone(part_file);
-    tokio::task::spawn_blocking(move || {
+    let mut returned = tokio::task::spawn_blocking(move || {
         let mut file = file_arc.lock().unwrap_or_else(PoisonError::into_inner);
         file.seek(SeekFrom::Start(write_offset))
             .map_err(|err| CoreError::Storage(format!("定位分片偏移失败：{err}")))?;
         file.write_all(&bytes)
             .map_err(|err| CoreError::Storage(format!("写入分片数据失败：{err}")))?;
-        Ok::<(), CoreError>(())
+        bytes.clear();
+        Ok::<Vec<u8>, CoreError>(bytes)
     })
     .await
     .map_err(|_| CoreError::Storage("分片落盘线程异常中断".to_owned()))??;
+    // 归还并复用 256 KiB 缓冲，消除高频堆分配。
+    returned.clear();
+    *buffer = returned;
 
     live_bytes.fetch_add(len, Ordering::Relaxed);
     {

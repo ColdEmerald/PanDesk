@@ -45,6 +45,7 @@ pub use files::calculate_folder_size;
 pub use files::calculate_folder_subtree_stats;
 pub use files::collect_folder_files;
 pub use files::fetch_file_list;
+pub use files::parse_file_list_json;
 pub use files::search_files;
 pub use locate::LocateSign;
 pub use locate::MOBILE_USER_AGENT;

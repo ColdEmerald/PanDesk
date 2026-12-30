@@ -298,10 +298,9 @@ class _TransfersPageState extends State<TransfersPage> {
     final tokens = context.tokens;
     final textTheme = Theme.of(context).textTheme;
 
-    return ListenableBuilder(
-      listenable: widget.controller,
-      builder: (_, _) {
-        final queue = widget.controller.transfers;
+    return ValueListenableBuilder<TransferQueueDto>(
+      valueListenable: widget.controller.transferNotifier,
+      builder: (_, queue, _) {
         final hasActive = queue.tasks.any(
           (t) => t.status == 'running' || t.status == 'pending',
         );

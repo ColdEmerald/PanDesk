@@ -34,6 +34,9 @@ class AppController extends ChangeNotifier {
     downloadSpeedBps: BigInt.zero,
     uploadSpeedBps: BigInt.zero,
   );
+  late final ValueNotifier<TransferQueueDto> transferNotifier =
+      ValueNotifier<TransferQueueDto>(_transfers);
+  final ValueNotifier<int> activeTransferCountNotifier = ValueNotifier<int>(0);
   DailyTasksDto? _lastDailyTasks;
 
   Timer? _transferTimer;
@@ -172,17 +175,52 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 刷新全量传输队列快照。
+  bool _hasQueueChanged(TransferQueueDto prev, TransferQueueDto next) {
+    if (prev.activeDownloads != next.activeDownloads ||
+        prev.activeUploads != next.activeUploads ||
+        prev.completedCount != next.completedCount ||
+        prev.downloadSpeedBps != next.downloadSpeedBps ||
+        prev.uploadSpeedBps != next.uploadSpeedBps ||
+        prev.tasks.length != next.tasks.length) {
+      return true;
+    }
+    for (var i = 0; i < prev.tasks.length; i++) {
+      final a = prev.tasks[i];
+      final b = next.tasks[i];
+      if (a.id != b.id ||
+          a.status != b.status ||
+          a.transferredBytes != b.transferredBytes ||
+          a.speedBps != b.speedBps ||
+          a.errorMessage != b.errorMessage) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 刷新全量传输队列快照（细粒度通知，空闲轮询零全壳重绘）。
   Future<void> refreshTransfers() async {
     if (!_initialized) return;
     try {
-      _transfers = await rust_api.listTransfers();
-      if (_downloadSpeedHistory.length >= 28) {
-        _downloadSpeedHistory.removeAt(0);
+      final prev = _transfers;
+      final next = await rust_api.listTransfers();
+      final hadNonZeroHistory = _downloadSpeedHistory.any((v) => v != 0);
+      final speedNow = next.downloadSpeedBps.toInt();
+      if (speedNow != 0 || hadNonZeroHistory) {
+        if (_downloadSpeedHistory.length >= 28) {
+          _downloadSpeedHistory.removeAt(0);
+        }
+        _downloadSpeedHistory.add(speedNow);
       }
-      _downloadSpeedHistory.add(_transfers.downloadSpeedBps.toInt());
+      _transfers = next;
       _syncTransferPolling();
-      notifyListeners();
+      final nextActive = next.activeDownloads + next.activeUploads;
+      if (activeTransferCountNotifier.value != nextActive) {
+        activeTransferCountNotifier.value = nextActive;
+      }
+      if (_hasQueueChanged(prev, next) || speedNow != 0 || hadNonZeroHistory) {
+        transferNotifier.value = next;
+      }
     } catch (err) {
       AppLogger.warn('拉取传输队列失败：$err');
     }
@@ -341,6 +379,8 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _transferTimer?.cancel();
+    transferNotifier.dispose();
+    activeTransferCountNotifier.dispose();
     super.dispose();
   }
 }

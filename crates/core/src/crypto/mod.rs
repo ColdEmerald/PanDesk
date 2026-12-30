@@ -12,6 +12,7 @@ pub use container::EncryptedHeaderInfo;
 pub use container::FolderCryptoReport;
 pub use container::decrypt_directory;
 pub use container::decrypt_file;
+pub use container::decrypt_file_to_dir;
 pub use container::derive_key_argon2id;
 pub use container::encrypt_directory;
 pub use container::encrypt_file;

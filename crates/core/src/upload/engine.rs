@@ -551,7 +551,7 @@ impl UploadManager {
         Ok(task_id)
     }
 
-    /// 批量将多个本地文件加入上传队列，返回成功入队的文件数量。
+    /// 批量将多个本地文件加入上传队列（单次加锁 + 单次落盘 + 单次调度），返回成功入队的文件数量。
     ///
     /// # Errors
     /// 若传入路径均无效或持久化失败则返回对应 `CoreError`。
@@ -561,11 +561,85 @@ impl UploadManager {
         local_paths: &[PathBuf],
         remote_parent: &RemotePath,
     ) -> Result<usize, CoreError> {
-        let mut count = 0_usize;
-        for path in local_paths {
-            self.enqueue_file(account_id.clone(), path, remote_parent)?;
-            count += 1;
+        if local_paths.is_empty() {
+            return Ok(0);
         }
+        let (enc_cfg, vault_opt) = self.encryption_runtime();
+        let should_encrypt = enc_cfg.enabled;
+        if should_encrypt {
+            let unlocked = vault_opt
+                .as_ref()
+                .and_then(|v| v.active_passphrase())
+                .is_some();
+            if !unlocked {
+                return Err(CoreError::Auth(
+                    "已开启端侧加密上传，请先在「系统设置 → 安全与备份」中设置或解锁主密码"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let now = now_unix_secs();
+        let mut new_records = Vec::with_capacity(local_paths.len());
+        for local_path in local_paths {
+            let meta = fs::metadata(local_path)
+                .map_err(|err| CoreError::Storage(format!("读取本地文件信息失败：{err}")))?;
+            if !meta.is_file() {
+                return Err(CoreError::InvalidInput("仅支持上传普通本地文件".to_owned()));
+            }
+            let orig_file_name = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| CoreError::InvalidInput("无法解析本地文件名".to_owned()))?
+                .to_owned();
+            let upload_file_name = if should_encrypt {
+                if enc_cfg.encrypt_filename {
+                    generate_obfuscated_filename()?
+                } else {
+                    format!("{orig_file_name}{ENCRYPTED_FILE_EXT}")
+                }
+            } else {
+                orig_file_name
+            };
+            let remote_path = join_remote_child(remote_parent, &upload_file_name)?;
+            let persisted = PersistedUploadRecord {
+                task: TransferTask {
+                    id: TaskId::new(),
+                    direction: TransferDirection::Upload,
+                    file_name: upload_file_name,
+                    remote_path,
+                    local_path: local_path.to_string_lossy().into_owned(),
+                    total_bytes: meta.len(),
+                    transferred_bytes: 0,
+                    speed_bps: 0,
+                    status: TransferStatus::Pending,
+                    encrypted: should_encrypt,
+                    error_message: None,
+                },
+                account_id: account_id.clone(),
+                upload_id: None,
+                chunk_size: self.chunk_size,
+                block_md5s: Vec::new(),
+                completed_parts: Vec::new(),
+                created_at_unix: now,
+            };
+            new_records.push(RuntimeUploadRecord {
+                persisted,
+                live_bytes: Arc::new(AtomicU64::new(0)),
+                control_tx: None,
+            });
+        }
+
+        let count = new_records.len();
+        let to_save = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.records.extend(new_records);
+            collect_persisted(&guard)
+        };
+        self.store.save(&to_save)?;
+        self.emit_change();
+        self.schedule_next();
         Ok(count)
     }
 
@@ -887,6 +961,9 @@ impl UploadManager {
         if let Some(records) = to_save {
             let _ = self.store.save(&records);
             self.emit_change();
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
         }
         for (persisted, live_bytes, ctrl_rx, enable_rapid) in to_spawn {
             let mgr = Arc::clone(self);

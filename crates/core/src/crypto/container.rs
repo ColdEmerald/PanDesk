@@ -21,6 +21,7 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::KeyInit;
 use aes_gcm::Nonce as AesNonce;
 use aes_gcm::aead::Aead;
+use aes_gcm::aead::AeadInPlace;
 use aes_gcm::aead::Payload;
 use argon2::Algorithm as Argon2Algorithm;
 use argon2::Argon2;
@@ -49,6 +50,9 @@ pub const DEFAULT_CRYPTO_CHUNK_SIZE: u32 = 1024 * 1024;
 
 /// AEAD 认证标签长度（16 字节）。
 const AEAD_TAG_LEN: usize = 16;
+
+/// 流式读写大缓冲大小（256 KiB，消除默认 8 KiB 的高频小系统调用与拷贝）。
+const IO_BUFFER_BYTES: usize = 256 * 1024;
 
 /// 固定二进制文件头长度（48 字节）。
 const FIXED_HEADER_LEN: usize = 48;
@@ -207,29 +211,68 @@ fn build_chunk_aad(chunk_idx: u32, is_last: bool) -> [u8; 16] {
     aad
 }
 
-fn aead_encrypt(
-    algo: EncryptionAlgorithm,
-    key: &DerivedKey,
-    nonce: &[u8; 12],
-    plaintext: &[u8],
-    aad: &[u8],
-) -> Result<Vec<u8>, CoreError> {
-    let payload = Payload {
-        msg: plaintext,
-        aad,
-    };
-    match algo {
-        EncryptionAlgorithm::Aes256Gcm => {
-            let cipher = Aes256Gcm::new(key.as_bytes().into());
-            cipher
-                .encrypt(AesNonce::from_slice(nonce), payload)
-                .map_err(|_| CoreError::Storage("AES-256-GCM 加密分块失败".to_owned()))
+/// 单文件级复用的 AEAD 密码实例（避免每 1 MiB 分块重复执行密钥扩展）。
+enum StreamAead {
+    Aes(Box<Aes256Gcm>),
+    ChaCha(Box<ChaCha20Poly1305>),
+}
+
+impl StreamAead {
+    fn new(algo: EncryptionAlgorithm, key: &DerivedKey) -> Self {
+        match algo {
+            EncryptionAlgorithm::Aes256Gcm => {
+                Self::Aes(Box::new(Aes256Gcm::new(key.as_bytes().into())))
+            }
+            EncryptionAlgorithm::ChaCha20Poly1305 => {
+                Self::ChaCha(Box::new(ChaCha20Poly1305::new(key.as_bytes().into())))
+            }
         }
-        EncryptionAlgorithm::ChaCha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
-            cipher
-                .encrypt(ChaChaNonce::from_slice(nonce), payload)
-                .map_err(|_| CoreError::Storage("ChaCha20-Poly1305 加密分块失败".to_owned()))
+    }
+
+    fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN], CoreError> {
+        match self {
+            Self::Aes(cipher) => cipher
+                .encrypt_in_place_detached(AesNonce::from_slice(nonce), aad, buffer)
+                .map(|tag| {
+                    let mut out = [0_u8; AEAD_TAG_LEN];
+                    out.copy_from_slice(&tag);
+                    out
+                })
+                .map_err(|_| CoreError::Storage("AES-256-GCM 加密分块失败".to_owned())),
+            Self::ChaCha(cipher) => cipher
+                .encrypt_in_place_detached(ChaChaNonce::from_slice(nonce), aad, buffer)
+                .map(|tag| {
+                    let mut out = [0_u8; AEAD_TAG_LEN];
+                    out.copy_from_slice(&tag);
+                    out
+                })
+                .map_err(|_| CoreError::Storage("ChaCha20-Poly1305 加密分块失败".to_owned())),
+        }
+    }
+
+    fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> Result<(), CoreError> {
+        match self {
+            Self::Aes(cipher) => cipher
+                .decrypt_in_place_detached(AesNonce::from_slice(nonce), aad, buffer, tag.into())
+                .map_err(|_| {
+                    CoreError::Auth("解密校验失败：主密码不正确或加密文件已被篡改/损坏".to_owned())
+                }),
+            Self::ChaCha(cipher) => cipher
+                .decrypt_in_place_detached(ChaChaNonce::from_slice(nonce), aad, buffer, tag.into())
+                .map_err(|_| {
+                    CoreError::Auth("解密校验失败：主密码不正确或加密文件已被篡改/损坏".to_owned())
+                }),
         }
     }
 }
@@ -419,8 +462,10 @@ pub fn encrypt_file_with_chunk_size(
         .map_err(|_| CoreError::InvalidInput("文件名元数据长度溢出".to_owned()))?;
     header[46..48].copy_from_slice(&meta_len_u16.to_le_bytes());
 
+    let aead = StreamAead::new(algorithm, &key);
     let meta_nonce = build_nonce(&nonce_prefix, 0);
-    let meta_cipher = aead_encrypt(algorithm, &key, &meta_nonce, meta_bytes, &header)?;
+    let mut meta_buf = meta_bytes.to_vec();
+    let meta_tag = aead.encrypt_in_place_detached(&meta_nonce, &header, &mut meta_buf)?;
 
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -432,18 +477,20 @@ pub fn encrypt_file_with_chunk_size(
     let result = (|| -> Result<u64, CoreError> {
         let src = File::open(input_path)
             .map_err(|err| CoreError::Storage(format!("打开待加密文件失败：{err}")))?;
-        let mut reader = BufReader::new(src);
+        let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, src);
         let dst = File::create(output_path)
             .map_err(|err| CoreError::Storage(format!("创建密文文件失败：{err}")))?;
-        let mut writer = BufWriter::new(dst);
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, dst);
 
         writer
             .write_all(&header)
-            .and_then(|()| writer.write_all(&meta_cipher))
+            .and_then(|()| writer.write_all(&meta_buf))
+            .and_then(|()| writer.write_all(&meta_tag))
             .map_err(|err| CoreError::Storage(format!("写入加密文件头失败：{err}")))?;
 
-        let mut written = (FIXED_HEADER_LEN + meta_cipher.len()) as u64;
+        let mut written = (FIXED_HEADER_LEN + meta_buf.len() + AEAD_TAG_LEN) as u64;
         let chunk_usize = chunk_size as usize;
+        // 单一复用缓冲原地加密，消除每分块 1 MiB 堆分配与拷贝。
         let mut buf = vec![0_u8; chunk_usize];
         let mut remaining = orig_size;
 
@@ -458,11 +505,12 @@ pub fn encrypt_file_with_chunk_size(
             let is_last = idx_u64 == expected_chunks;
             let nonce = build_nonce(&nonce_prefix, chunk_idx);
             let aad = build_chunk_aad(chunk_idx, is_last);
-            let cipher = aead_encrypt(algorithm, &key, &nonce, &buf[..to_read], &aad)?;
+            let tag = aead.encrypt_in_place_detached(&nonce, &aad, &mut buf[..to_read])?;
             writer
-                .write_all(&cipher)
+                .write_all(&buf[..to_read])
+                .and_then(|()| writer.write_all(&tag))
                 .map_err(|err| CoreError::Storage(format!("写入密文分块失败：{err}")))?;
-            written = written.saturating_add(cipher.len() as u64);
+            written = written.saturating_add((to_read + AEAD_TAG_LEN) as u64);
             remaining = remaining.saturating_sub(to_read as u64);
         }
 
@@ -495,9 +543,41 @@ pub fn decrypt_file(
     output_path: &Path,
     passphrase: &SecretString,
 ) -> Result<DecryptedFileMeta, CoreError> {
+    let (_, meta) = decrypt_file_inner(input_path, passphrase, |_| output_path.to_path_buf())?;
+    Ok(meta)
+}
+
+/// 单次 Argon2id 密钥派生同时解密 `.pdesk` 元数据头与正文，并按 `resolve_name` 原子落盘至 `output_dir`。
+///
+/// 用于下载完成后自动解密，相比先调 `read_encrypted_original_name` 再调 `decrypt_file` 省去一次完整 Argon2id 计算。
+///
+/// # Errors
+/// 密文格式损坏、密码错误、任意分块被篡改/截断或 IO 失败时返回对应 `CoreError`，并自动清理临时文件。
+pub fn decrypt_file_to_dir<F>(
+    input_path: &Path,
+    output_dir: &Path,
+    passphrase: &SecretString,
+    resolve_name: F,
+) -> Result<(PathBuf, DecryptedFileMeta), CoreError>
+where
+    F: FnOnce(&str) -> String,
+{
+    decrypt_file_inner(input_path, passphrase, |orig_name| {
+        output_dir.join(resolve_name(orig_name))
+    })
+}
+
+fn decrypt_file_inner<F>(
+    input_path: &Path,
+    passphrase: &SecretString,
+    resolve_output_path: F,
+) -> Result<(PathBuf, DecryptedFileMeta), CoreError>
+where
+    F: FnOnce(&str) -> PathBuf,
+{
     let src = File::open(input_path)
         .map_err(|err| CoreError::Storage(format!("打开加密文件失败：{err}")))?;
-    let mut reader = BufReader::new(src);
+    let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, src);
 
     let mut raw_header = [0_u8; FIXED_HEADER_LEN];
     reader.read_exact(&mut raw_header).map_err(|_| {
@@ -505,23 +585,21 @@ pub fn decrypt_file(
     })?;
     let header = parse_fixed_header(raw_header)?;
     let key = derive_key_argon2id(passphrase.expose_secret(), &header.salt)?;
+    let aead = StreamAead::new(header.algorithm, &key);
 
-    let meta_cipher_len = usize::from(header.meta_plain_len) + AEAD_TAG_LEN;
-    let mut meta_cipher = vec![0_u8; meta_cipher_len];
+    let meta_plain_len = usize::from(header.meta_plain_len);
+    let mut meta_buf = vec![0_u8; meta_plain_len];
+    let mut meta_tag = [0_u8; AEAD_TAG_LEN];
     reader
-        .read_exact(&mut meta_cipher)
+        .read_exact(&mut meta_buf)
+        .and_then(|()| reader.read_exact(&mut meta_tag))
         .map_err(|_| CoreError::Auth("加密文件头不完整或已损坏".to_owned()))?;
     let meta_nonce = build_nonce(&header.nonce_prefix, 0);
-    let meta_plain = aead_decrypt(
-        header.algorithm,
-        &key,
-        &meta_nonce,
-        &meta_cipher,
-        &header.raw,
-    )?;
-    let original_file_name = String::from_utf8(meta_plain)
+    aead.decrypt_in_place_detached(&meta_nonce, &header.raw, &mut meta_buf, &meta_tag)?;
+    let original_file_name = String::from_utf8(meta_buf)
         .map_err(|_| CoreError::Auth("加密文件元数据编码异常".to_owned()))?;
 
+    let output_path = resolve_output_path(&original_file_name);
     let expected_chunks = if header.orig_size == 0 {
         0_u64
     } else {
@@ -539,28 +617,31 @@ pub fn decrypt_file(
     let decode_res = (|| -> Result<(), CoreError> {
         let dst = File::create(&tmp_output)
             .map_err(|err| CoreError::Storage(format!("创建解密临时文件失败：{err}")))?;
-        let mut writer = BufWriter::new(dst);
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, dst);
         let mut remaining = header.orig_size;
+        // 单一复用缓冲原地解密，消除每分块 1 MiB 堆分配与拷贝。
+        let mut chunk_buf = vec![0_u8; header.chunk_size as usize];
+        let mut tag = [0_u8; AEAD_TAG_LEN];
 
         for idx_u64 in 1..=expected_chunks {
             let chunk_idx = u32::try_from(idx_u64)
                 .map_err(|_| CoreError::InvalidInput("解密分块索引溢出".to_owned()))?;
             let plain_len = usize::try_from(remaining.min(u64::from(header.chunk_size)))
                 .unwrap_or(header.chunk_size as usize);
-            let mut cipher_buf = vec![0_u8; plain_len + AEAD_TAG_LEN];
             reader
-                .read_exact(&mut cipher_buf)
+                .read_exact(&mut chunk_buf[..plain_len])
+                .and_then(|()| reader.read_exact(&mut tag))
                 .map_err(|_| CoreError::Auth("加密文件数据被截断或不完整".to_owned()))?;
             let is_last = idx_u64 == expected_chunks;
             let nonce = build_nonce(&header.nonce_prefix, chunk_idx);
             let aad = build_chunk_aad(chunk_idx, is_last);
-            let mut plain = aead_decrypt(header.algorithm, &key, &nonce, &cipher_buf, &aad)?;
+            aead.decrypt_in_place_detached(&nonce, &aad, &mut chunk_buf[..plain_len], &tag)?;
             writer
-                .write_all(&plain)
+                .write_all(&chunk_buf[..plain_len])
                 .map_err(|err| CoreError::Storage(format!("写入解密明文失败：{err}")))?;
-            plain.zeroize();
             remaining = remaining.saturating_sub(plain_len as u64);
         }
+        chunk_buf.zeroize();
 
         // 严禁文件尾部出现额外未认证字节。
         let mut trailing = [0_u8; 1];
@@ -582,18 +663,21 @@ pub fn decrypt_file(
     }
 
     if output_path.exists() {
-        let _ = fs::remove_file(output_path);
+        let _ = fs::remove_file(&output_path);
     }
-    fs::rename(&tmp_output, output_path).map_err(|err| {
+    fs::rename(&tmp_output, &output_path).map_err(|err| {
         let _ = fs::remove_file(&tmp_output);
         CoreError::Storage(format!("提交解密文件失败：{err}"))
     })?;
 
-    Ok(DecryptedFileMeta {
-        algorithm: header.algorithm,
-        original_file_name,
-        original_size: header.orig_size,
-    })
+    Ok((
+        output_path,
+        DecryptedFileMeta {
+            algorithm: header.algorithm,
+            original_file_name,
+            original_size: header.orig_size,
+        },
+    ))
 }
 
 /// 仅解密 `.pdesk` 文件元数据头以获取原始文件名（无需解密整个大文件正文）。
