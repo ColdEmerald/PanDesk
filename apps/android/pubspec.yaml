@@ -1,7 +1,7 @@
 name: pandesk_android
 description: "PanDesk 百度网盘独立 Android 客户端（共享 Rust pandesk-core 核心）"
 publish_to: 'none'
-version: 0.3.0+3
+version: 0.4.0+4
 
 environment:
   sdk: ^3.14.4

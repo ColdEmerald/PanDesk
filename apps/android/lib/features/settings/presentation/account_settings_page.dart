@@ -520,7 +520,7 @@ class _AccountSettingsPageState extends State<AccountSettingsPage> {
                           ),
                           const SizedBox(height: AppSpacing.xs),
                           Text(
-                            '共享核心 pandesk-core v${coreInfo?.coreVersion ?? '0.3.0'} · 零中转直连',
+                            '共享核心 pandesk-core v${coreInfo?.coreVersion ?? '0.4.0'} · 零中转直连',
                             style: textTheme.labelSmall?.copyWith(
                               color: tokens.textDim,
                             ),

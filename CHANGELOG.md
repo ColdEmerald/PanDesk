@@ -1,5 +1,32 @@
 # PanDesk 更新记录
 
+## v0.4.0 (2026-12-30)
+
+### 独立 Android 客户端上线与双端视觉精修
+
+- **首个独立 Android ARM64 客户端**：基于 Flutter + `flutter_rust_bridge` v2.13.0 复用零 UI 共享核心 `pandesk-core`，直连百度官方接口不经过第三方中转；完整支持多账号管理、云盘浏览/搜索/预览、多线程断点续传下载与秒传上传、离线下载、分享解析转存、回收站与 `.pdesk` 端侧加密保险箱（与桌面端互通）。
+- **官方移动 WebView 短信验证码登录**：默认采用百度官方移动登录页（`wappass.baidu.com`），通过原生 `MethodChannel` 提取会话并在导入后清空页面缓存，同时保留 Cookie 导入与扫码登录模式。
+- **双端 Deep Pool 视觉精修**：统一 `#0F1114` / `#15181C` / `#4F8EF7` 主题 Token 与全局 `SegmentedButton` 配色；桌面端新增分组侧栏 `3×16px` 指示条、多段配额条、标题栏实时传输胶囊与 36 柱速率火花图。
+- **Android 全 7 页面 P0 交互打磨**：
+  - 新增通用网盘目录选择器 `RemoteDirectoryPickerSheet`（彻底替代移动/转存/离线下载 3 处手打路径）与创建分享弹窗 `CreateShareSheet`（支持 `1 / 7 / 30 天 / 永久` 及自定义 4 位提取码）；
+  - 文件页：方向感知 Shared-Axis X 目录切换与独立 `Material` 画布隔离水波纹（根除跨目录残留高亮）、24 条内存目录缓存、长按震动进入多选与批量操作栏、滚动自动收窄 FAB；
+  - 在线预览页：同目录图片左右滑动切图、双击 `1.0x ↔ 2.5x` 平滑缩放、单击沉浸隐显渐变顶栏、文本复制全文与换行切换；
+  - 传输页：FluxDown 进度浸润卡片、AppBar 按队列状态动态显隐防误触、路径弹窗与移除确认；
+  - 分享页：拆分为「转存链接 / 我的分享」双 Tab，支持完整子目录面包屑栈与取消分享二次确认；
+  - 回收站页：修复分页覆盖改为按 `fsId` 追加合并与触底加载更多，补齐「全选/取消全选」与底部固定批量操作条；
+  - 我的与设置页：OpenLogi 风格分组重构、退出账号移至底部并加二次确认、新增下载保存目录复制、临时缓存统计清理与最近 200 条运行日志查看器。
+  - 修复文件操作底部弹窗截断无法下滑与 `SegmentedQuotaBar` 彩色分段高度塌缩问题。
+
+### 全栈热点性能重构与隐患清零
+
+- **批量入队 O(N²) 消灭**：`UploadManager::enqueue_files` 改为单锁批量构造 + 单次持久化 + 单次调度（200 文件入队 `2086.83 ms → 10.93 ms`，**190.9× 提速**），并修复 `schedule_next` 缺少 Tokio runtime 守卫的潜在 panic；`DownloadManager::enqueue_folder` 改为 O(N) `splice`，`flush_chunk_buffer` 复用 256 KiB 缓冲。
+- **Android 空闲轮询零全壳重绘**：拆分细粒度 `transferNotifier` / `activeTransferCountNotifier`，10 次空闲轮询触发全壳重建从 `10/10` 清零至 `0/10`。
+- **加密、哈希、JSON 与图片热路径优化**：
+  - `.pdesk` 流式加密引入单文件复用 `StreamAead` + `AeadInPlace` 原地加解密 + 256 KiB 大缓冲，新增 `decrypt_file_to_dir` 实现单次 Argon2id 自动解密（`74.43 ms → 46.22 ms`，**1.61×**）；32 MiB AES-GCM 解密 `61.14 ms → 45.29 ms`（`706.5 MB/s`，**1.35×**）；
+  - 纯 Rust `Md5Hasher` 改用 `as_chunks::<64>()` 零拷贝与四段 16 轮展开（32 MiB 双 MD5 `110.53 ms → 89.18 ms`，**1.24×**）；
+  - 目录/搜索 JSON 改用 `RawListResponse` 零中间 `Value` AST 直解析（1000 条/页 `2.446 ms → 1.288 ms`，**1.90×**）；
+  - `pandesk-media` 新增零分配 EXIF Orientation 扫描器并复用线程局部 `Resizer`（4K 缩放段 `10.30 ms → 8.10 ms`，**1.27×**）。
+
 ## v0.3.0 (2026-12-29)
 
 ### 传输与浏览高频体验升级（外置播放器串流、全局限速、分类网格视图、常用目录收藏与现代托盘菜单）
