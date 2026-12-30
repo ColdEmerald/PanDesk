@@ -354,6 +354,7 @@ impl AuthService {
             &dl_ctx.auth_cookie,
             dest_path,
             max_bytes,
+            dl_ctx.https_only,
         )
         .await
     }

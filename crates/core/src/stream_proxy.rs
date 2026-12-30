@@ -47,6 +47,9 @@ const MAX_STREAM_REDIRECTS: usize = 5;
 /// 请求头读取上限（16 KiB，防止恶意超大头耗尽内存）。
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 
+/// 单个上游 Range 子窗口上限（2 MiB，规避百度 P2SP CDN 大跨度/开放式 Range 403 拦截）。
+const MAX_UPSTREAM_RANGE_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 struct StreamSession {
     token: String,
@@ -55,6 +58,8 @@ struct StreamSession {
     urls: Vec<String>,
     auth_cookie: SecretString,
     https_only: bool,
+    total_size: Option<u64>,
+    content_type: Option<String>,
 }
 
 /// 跨端共享的本地回环流媒体代理服务（延迟启动，常驻后台运行）。
@@ -119,6 +124,8 @@ impl LocalStreamProxy {
             urls: dl_ctx.urls,
             auth_cookie: dl_ctx.auth_cookie,
             https_only: dl_ctx.https_only,
+            total_size: None,
+            content_type: None,
         };
         {
             let mut guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -451,38 +458,220 @@ async fn handle_player_connection(
         return;
     };
 
-    let mut upstream_resp = None;
+    // 1. 探测并缓存文件总长度与真实 MIME（严格使用 `bytes=0-0` 有界探测，规避百度 P2SP 403）。
+    let (total_size, content_type) = match (active.total_size, active.content_type.clone()) {
+        (Some(sz), Some(ct)) => (sz, ct),
+        _ => {
+            let Some((sz, ct)) =
+                probe_stream_meta(&client, &auth_service, &sessions, &mut active).await
+            else {
+                warn!("探测云端音视频元数据失败：所有候选节点均不可用");
+                write_simple_status(&mut socket, 502, "Bad Gateway").await;
+                return;
+            };
+            (sz, ct)
+        }
+    };
+
+    if total_size == 0 {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.flush().await;
+        return;
+    }
+
+    let Ok((start, end, is_partial)) = parse_client_range(range_header.as_deref(), total_size)
+    else {
+        let resp = format!(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.flush().await;
+        return;
+    };
+
+    let response_len = end.saturating_sub(start).saturating_add(1);
+    let mut header_out = if is_partial {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total_size}\r\nContent-Length: {response_len}\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {response_len}\r\nConnection: close\r\n\r\n"
+        )
+    };
+
+    if socket.write_all(header_out.as_bytes()).await.is_err() {
+        return;
+    }
+    header_out.clear();
+    if is_head {
+        let _ = socket.flush().await;
+        return;
+    }
+
+    // 2. 按 <= 2 MiB 的有界 Range 窗口连续向上游拉流并实时透传给播放器，彻底规避开放式 Range 403。
+    let mut cursor = start;
+    while cursor <= end {
+        let win_end = cursor.saturating_add(MAX_UPSTREAM_RANGE_BYTES - 1).min(end);
+        let win_range = format!("bytes={cursor}-{win_end}");
+        let Some(mut resp) =
+            fetch_bounded_window(&client, &auth_service, &sessions, &mut active, &win_range).await
+        else {
+            warn!(cursor, win_end, "云端视频流子窗口拉取失败，终止当前连接");
+            break;
+        };
+
+        let expected_window_bytes = win_end.saturating_sub(cursor).saturating_add(1);
+        let mut window_written = 0_u64;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if chunk.is_empty() {
+                continue;
+            }
+            let remaining = expected_window_bytes.saturating_sub(window_written);
+            if remaining == 0 {
+                break;
+            }
+            let take = (chunk.len() as u64).min(remaining) as usize;
+            if socket.write_all(&chunk[..take]).await.is_err() {
+                // 播放器拖动进度条或关闭连接时立刻停止向上游拉流。
+                return;
+            }
+            window_written = window_written.saturating_add(take as u64);
+            cursor = cursor.saturating_add(take as u64);
+        }
+        if window_written == 0 {
+            break;
+        }
+    }
+    let _ = socket.flush().await;
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total_part) = header.trim().rsplit_once('/')?;
+    if total_part == "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
+}
+
+fn parse_client_range(range_header: Option<&str>, total_size: u64) -> Result<(u64, u64, bool), ()> {
+    let Some(raw) = range_header else {
+        return Ok((0, total_size.saturating_sub(1), false));
+    };
+    let Some(spec) = raw
+        .trim()
+        .strip_prefix("bytes=")
+        .and_then(|s| s.split(',').next())
+    else {
+        return Ok((0, total_size.saturating_sub(1), false));
+    };
+    let Some((start_str, end_str)) = spec.trim().split_once('-') else {
+        return Err(());
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        let suffix = end_str.parse::<u64>().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Ok((start, total_size.saturating_sub(1), true));
+    }
+
+    let start = start_str.parse::<u64>().map_err(|_| ())?;
+    if start >= total_size {
+        return Err(());
+    }
+    let end = if end_str.is_empty() {
+        total_size.saturating_sub(1)
+    } else {
+        let parsed_end = end_str.parse::<u64>().map_err(|_| ())?;
+        if parsed_end < start {
+            return Err(());
+        }
+        parsed_end.min(total_size.saturating_sub(1))
+    };
+    Ok((start, end, true))
+}
+
+async fn probe_stream_meta(
+    client: &Client,
+    auth_service: &Arc<AuthService>,
+    sessions: &Arc<Mutex<VecDeque<StreamSession>>>,
+    active: &mut StreamSession,
+) -> Option<(u64, String)> {
+    let resp = fetch_bounded_window(client, auth_service, sessions, active, "bytes=0-0").await?;
+    let total_size = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total)
+        .or_else(|| {
+            resp.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })?;
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.eq_ignore_ascii_case("application/octet-stream"))
+        .unwrap_or_else(|| infer_media_mime(&active.file_name))
+        .to_owned();
+
+    active.total_size = Some(total_size);
+    active.content_type = Some(content_type.clone());
+    let mut guard = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(slot) = guard.iter_mut().find(|s| s.token == active.token) {
+        slot.total_size = Some(total_size);
+        slot.content_type = Some(content_type.clone());
+    }
+    Some((total_size, content_type))
+}
+
+async fn fetch_bounded_window(
+    client: &Client,
+    auth_service: &Arc<AuthService>,
+    sessions: &Arc<Mutex<VecDeque<StreamSession>>>,
+    active: &mut StreamSession,
+    range_header: &str,
+) -> Option<reqwest::Response> {
     for refresh_round in 0..2 {
         for url in &active.urls {
             match send_upstream_request(
-                &client,
+                client,
                 url,
                 &active.auth_cookie,
-                range_header.as_deref(),
-                is_head,
+                Some(range_header),
+                false,
                 active.https_only,
             )
             .await
             {
-                Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 416 => {
-                    upstream_resp = Some(resp);
-                    break;
+                Ok(resp) if resp.status().is_success() => {
+                    return Some(resp);
                 }
                 Ok(resp) => {
                     debug!(
                         status = resp.status().as_u16(),
+                        range = range_header,
                         "视频流候选节点返回非成功状态，尝试切换节点"
                     );
                 }
                 Err(err) => {
-                    debug!(error = %err, "视频流候选节点请求失败，尝试切换节点");
+                    debug!(error = %err, range = range_header, "视频流候选节点请求失败，尝试切换节点");
                 }
             }
         }
-        if upstream_resp.is_some() || refresh_round == 1 {
+        if refresh_round == 1 {
             break;
         }
-        // 直链可能过期，自动重新解析直链并更新会话缓存。
         if let Ok(fresh) = auth_service
             .locate_active_download_context(&active.remote_path)
             .await
@@ -497,57 +686,7 @@ async fn handle_player_connection(
             }
         }
     }
-
-    let Some(mut resp) = upstream_resp else {
-        warn!("所有云端视频流候选节点均不可用");
-        write_simple_status(&mut socket, 502, "Bad Gateway").await;
-        return;
-    };
-
-    let status = resp.status();
-    let reason = status.canonical_reason().unwrap_or("OK");
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.eq_ignore_ascii_case("application/octet-stream"))
-        .unwrap_or_else(|| infer_media_mime(&active.file_name));
-
-    let mut header_out = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
-        status.as_u16()
-    );
-    if let Some(len) = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-    {
-        header_out.push_str(&format!("Content-Length: {len}\r\n"));
-    }
-    if let Some(cr) = resp
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-    {
-        header_out.push_str(&format!("Content-Range: {cr}\r\n"));
-    }
-    header_out.push_str("\r\n");
-
-    if socket.write_all(header_out.as_bytes()).await.is_err() {
-        return;
-    }
-    if is_head {
-        let _ = socket.flush().await;
-        return;
-    }
-
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if socket.write_all(&chunk).await.is_err() {
-            // 播放器拖动进度条或关闭连接时立刻停止向上游拉流。
-            break;
-        }
-    }
-    let _ = socket.flush().await;
+    None
 }
 
 fn escape_html_text(raw: &str) -> String {

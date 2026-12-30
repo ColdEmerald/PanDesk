@@ -768,10 +768,17 @@ pub async fn prepare_preview_file(
     let dest_path = backend
         .preview_cache_dir
         .join(format!("{hash_hex}_{safe_name}"));
+    let auth_service = std::sync::Arc::clone(&backend.auth_service);
+    let dest_for_task = dest_path.clone();
     backend
-        .auth_service
-        .download_active_preview_file(&remote, &dest_path, max_bytes)
+        .rt
+        .spawn(async move {
+            auth_service
+                .download_active_preview_file(&remote, &dest_for_task, max_bytes)
+                .await
+        })
         .await
+        .map_err(|_| "下载预览文件任务异常中断".to_owned())?
         .map_err(|e| e.to_string())?;
     Ok(dest_path.to_string_lossy().into_owned())
 }

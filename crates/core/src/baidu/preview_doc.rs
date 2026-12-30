@@ -21,6 +21,9 @@ use pulldown_cmark::html::push_html;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 use reqwest::Client;
+use reqwest::Url;
+use reqwest::header::LOCATION;
+use reqwest::header::RANGE;
 use reqwest::header::USER_AGENT;
 use zip::ZipArchive;
 
@@ -58,7 +61,89 @@ pub struct OfficePreviewHtml {
     pub notice: Option<String>,
 }
 
-/// 将候选直链对应文件流式下载至本地预览缓存路径（原子 `.part` 重命名 + 严格字节上限）。
+/// 单个预览下载 Range 子窗口上限（2 MiB，规避百度 P2SP CDN 全量/大跨度 Range 403 拦截）。
+const PREVIEW_RANGE_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 跟随上游重定向的最大跳数（防 Cookie 跨站泄露）。
+const MAX_PREVIEW_REDIRECTS: usize = 5;
+
+fn is_baidu_cookie_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "baidu.com"
+        || lower.ends_with(".baidu.com")
+        || lower == "baidupcs.com"
+        || lower.ends_with(".baidupcs.com")
+}
+
+fn should_attach_preview_cookie(url: &Url, https_only: bool) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if is_baidu_cookie_host(host) {
+        return url.scheme() == "https" || !https_only;
+    }
+    let lower = host.to_ascii_lowercase();
+    !https_only && (lower == "127.0.0.1" || lower == "localhost")
+}
+
+async fn send_preview_range_request(
+    client: &Client,
+    initial_url: &str,
+    auth_cookie: &SecretString,
+    range_header: &str,
+    https_only: bool,
+) -> Result<reqwest::Response, CoreError> {
+    let mut current_url = Url::parse(initial_url)
+        .map_err(|_| CoreError::Network("预览节点地址格式无效".to_owned()))?;
+    for _ in 0..=MAX_PREVIEW_REDIRECTS {
+        if https_only
+            && current_url.scheme() == "http"
+            && current_url.host_str().is_some_and(is_baidu_cookie_host)
+        {
+            let _ = current_url.set_scheme("https");
+        }
+        let mut req = client
+            .get(current_url.clone())
+            .header(USER_AGENT, MOBILE_USER_AGENT)
+            .header(RANGE, range_header);
+        if should_attach_preview_cookie(&current_url, https_only) {
+            let cookie_header = build_sensitive_cookie_header(auth_cookie.expose_secret())?;
+            req = req.header("Cookie", cookie_header);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| sanitize_reqwest_error("下载预览文件失败", &err))?;
+        if resp.status().is_redirection()
+            && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+            && let Ok(next) = current_url.join(loc)
+        {
+            current_url = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(CoreError::Network("预览下载重定向次数过多".to_owned()))
+}
+
+fn parse_total_from_probe(resp: &reqwest::Response) -> Option<u64> {
+    if let Some(cr) = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        && let Some((_, total_part)) = cr.trim().rsplit_once('/')
+        && total_part != "*"
+        && let Ok(total) = total_part.trim().parse::<u64>()
+    {
+        return Some(total);
+    }
+    resp.headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// 将候选直链对应文件按 `<= 2 MiB` 有界 Range 分段流式下载至本地预览缓存路径（原子 `.part` 重命名 + 严格字节上限）。
 ///
 /// # Errors
 /// 无法获取直链、超过 `max_bytes` 上限、网络或写入异常时返回对应 `CoreError`。
@@ -68,6 +153,7 @@ pub async fn download_preview_file(
     auth_cookie: &SecretString,
     dest_path: &Path,
     max_bytes: u64,
+    https_only: bool,
 ) -> Result<(), CoreError> {
     if dest_path.exists()
         && dest_path
@@ -76,6 +162,9 @@ pub async fn download_preview_file(
     {
         return Ok(());
     }
+    if urls.is_empty() {
+        return Err(CoreError::Network("未能获取到可用预览节点".to_owned()));
+    }
     if let Some(parent) = dest_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -83,29 +172,19 @@ pub async fn download_preview_file(
             .map_err(|err| CoreError::Storage(format!("创建预览缓存目录失败：{err}")))?;
     }
 
-    let cookie_header = build_sensitive_cookie_header(auth_cookie.expose_secret())?;
-
+    // 1. 先以 `bytes=0-0` 探测真实总长度，提前拦截超限文件并规避百度 P2SP 403。
     let mut last_err = None;
-    let mut got_resp = None;
-    for url in urls {
-        match client
-            .get(url)
-            .header(USER_AGENT, MOBILE_USER_AGENT)
-            .header("Cookie", cookie_header.clone())
-            .send()
-            .await
-        {
+    let mut probed_total = None;
+    let mut preferred_idx = 0_usize;
+    for (idx, url) in urls.iter().enumerate() {
+        match send_preview_range_request(client, url, auth_cookie, "bytes=0-0", https_only).await {
             Ok(resp) if resp.status().is_success() => {
-                if let Some(len) = resp.content_length()
-                    && len > max_bytes
-                {
-                    return Err(CoreError::InvalidInput(format!(
-                        "文件超过在线预览大小上限（{} MB），请下载后查看",
-                        max_bytes / (1024 * 1024)
-                    )));
+                if let Some(total) = parse_total_from_probe(&resp) {
+                    probed_total = Some(total);
+                    preferred_idx = idx;
+                    break;
                 }
-                got_resp = Some(resp);
-                break;
+                last_err = Some(CoreError::Network("预览节点未返回有效文件大小".to_owned()));
             }
             Ok(resp) => {
                 last_err = Some(CoreError::Network(format!(
@@ -114,34 +193,85 @@ pub async fn download_preview_file(
                 )));
             }
             Err(err) => {
-                last_err = Some(sanitize_reqwest_error("下载预览文件失败", &err));
+                last_err = Some(err);
             }
         }
     }
 
-    let mut resp = got_resp.ok_or_else(|| {
+    let total_size = probed_total.ok_or_else(|| {
         last_err.unwrap_or_else(|| CoreError::Network("未能获取到可用预览节点".to_owned()))
     })?;
+    if total_size > max_bytes {
+        return Err(CoreError::InvalidInput(format!(
+            "文件超过在线预览大小上限（{} MB），请下载后查看",
+            max_bytes / (1024 * 1024)
+        )));
+    }
 
     let part_path = dest_path.with_extension("preview.part");
     let res = async {
         let mut file = File::create(&part_path)
             .map_err(|err| CoreError::Storage(format!("创建预览临时文件失败：{err}")))?;
-        let mut total = 0_u64;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|err| sanitize_reqwest_error("读取预览数据失败", &err))?
-        {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > max_bytes {
-                return Err(CoreError::InvalidInput(format!(
-                    "文件超过在线预览大小上限（{} MB），请下载后查看",
-                    max_bytes / (1024 * 1024)
-                )));
+        let mut offset = 0_u64;
+        while offset < total_size {
+            let win_end = offset
+                .saturating_add(PREVIEW_RANGE_WINDOW_BYTES - 1)
+                .min(total_size.saturating_sub(1));
+            let range_hdr = format!("bytes={offset}-{win_end}");
+            let expected = win_end.saturating_sub(offset).saturating_add(1);
+
+            let mut win_resp = None;
+            let mut win_err = None;
+            for step in 0..urls.len() {
+                let idx = (preferred_idx + step) % urls.len();
+                match send_preview_range_request(
+                    client,
+                    &urls[idx],
+                    auth_cookie,
+                    &range_hdr,
+                    https_only,
+                )
+                .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        preferred_idx = idx;
+                        win_resp = Some(resp);
+                        break;
+                    }
+                    Ok(resp) => {
+                        win_err = Some(CoreError::Network(format!(
+                            "预览节点返回 HTTP {}",
+                            resp.status().as_u16()
+                        )));
+                    }
+                    Err(err) => {
+                        win_err = Some(err);
+                    }
+                }
             }
-            file.write_all(&chunk)
-                .map_err(|err| CoreError::Storage(format!("写入预览缓存失败：{err}")))?;
+
+            let mut resp = win_resp.ok_or_else(|| {
+                win_err.unwrap_or_else(|| CoreError::Network("预览分片下载失败".to_owned()))
+            })?;
+            let mut written = 0_u64;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|err| sanitize_reqwest_error("读取预览数据失败", &err))?
+            {
+                let remaining = expected.saturating_sub(written);
+                if remaining == 0 {
+                    break;
+                }
+                let take = (chunk.len() as u64).min(remaining) as usize;
+                file.write_all(&chunk[..take])
+                    .map_err(|err| CoreError::Storage(format!("写入预览缓存失败：{err}")))?;
+                written = written.saturating_add(take as u64);
+            }
+            if written == 0 {
+                return Err(CoreError::Network("预览数据流意外中断".to_owned()));
+            }
+            offset = offset.saturating_add(written);
         }
         file.flush()
             .map_err(|err| CoreError::Storage(format!("刷新预览缓存失败：{err}")))?;

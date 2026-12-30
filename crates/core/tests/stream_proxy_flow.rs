@@ -165,3 +165,148 @@ async fn stream_proxy_supports_range_seeking_head_and_rejects_bad_token() {
         .expect("bad token");
     assert_eq!(bad_resp.status().as_u16(), 404);
 }
+
+#[tokio::test]
+async fn stream_proxy_slices_open_ended_range_when_cdn_rejects_unbounded_with_403() {
+    let payload: Vec<u8> = (0..1024_u32).map(|i| (i % 197) as u8).collect();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind strict mock");
+    let addr = listener.local_addr().expect("strict addr");
+    let base = format!("http://{addr}");
+    let base_for_srv = base.clone();
+    let data_arc = Arc::new(payload.clone());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let base_c = base_for_srv.clone();
+            let data = Arc::clone(&data_arc);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let first_line = text.lines().next().unwrap_or("");
+
+                if first_line.contains("/rest/2.0/membership/user/info") {
+                    let body = r#"{"errno":0,"user_info":{"uk":60002,"username":"strict_user","is_svip":1},"total":1073741824,"used":0}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/rest/2.0/pcs/file") {
+                    let url = format!("{base_c}/cdn/strict.mp4");
+                    let body = serde_json::json!({ "urls": [{ "url": url }] }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/cdn/strict.mp4") {
+                    let range = text.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_owned())
+                        } else {
+                            None
+                        }
+                    });
+                    // 模拟真实百度 P2SP CDN：拒绝无 Range 或开放式 Range（bytes=0-），仅放行有界 Range。
+                    let Some(r) = range else {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+                    let Some(spec) = r.strip_prefix("bytes=") else {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+                    let Some((s, e)) = spec.split_once('-') else {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+                    if e.is_empty() {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let start: usize = s.parse().unwrap_or(0);
+                    let total = data.len();
+                    let end: usize = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                    let slice = &data[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let store = Arc::new(MemoryCredentialStore::default());
+    let auth = Arc::new(AuthService::with_options(
+        store,
+        BaiduEndpoints::with_base_url(&base),
+        None,
+        false,
+        Duration::from_millis(50),
+    ));
+    let _ = auth
+        .import_cookie("BDUSS=STRICT_BDUSS; STOKEN=STRICT_STOKEN")
+        .await
+        .expect("login");
+
+    let proxy = LocalStreamProxy::new(Arc::clone(&auth));
+    let stream_url = proxy
+        .register_stream(
+            RemotePath::try_new("/视频/严格节点.mp4").expect("path"),
+            "严格节点.mp4".to_owned(),
+        )
+        .await
+        .expect("register stream");
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(&stream_url)
+        .header("Range", "bytes=0-")
+        .send()
+        .await
+        .expect("open ended range");
+    assert_eq!(resp.status().as_u16(), 206);
+    assert_eq!(
+        resp.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-1023/1024")
+    );
+    let body = resp.bytes().await.expect("body");
+    assert_eq!(body.as_ref(), payload.as_slice());
+}
