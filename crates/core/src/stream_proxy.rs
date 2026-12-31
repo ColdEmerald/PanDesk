@@ -7,6 +7,7 @@
 //! - 原生透传 HTTP `Range` / `Content-Range` / `Accept-Ranges: bytes`，支持播放器任意拖放进度条，
 //!   并在直链过期（HTTP 403/410）时自动刷新直链无感重连。
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -15,6 +16,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Duration;
+use std::time::Instant;
 
 use reqwest::Client;
 use reqwest::Url;
@@ -25,11 +28,13 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::OnceCell;
+use tokio::sync::watch;
 use tracing::debug;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::auth::AuthService;
+use crate::baidu::CdnHostTracker;
 use crate::baidu::MOBILE_USER_AGENT;
 use crate::baidu::build_sensitive_cookie_header;
 use crate::error::CoreError;
@@ -124,8 +129,105 @@ const MAX_STREAM_REDIRECTS: usize = 5;
 /// 请求头读取上限（16 KiB，防止恶意超大头耗尽内存）。
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 
-/// 单个上游 Range 子窗口上限（2 MiB，规避百度 P2SP CDN 大跨度/开放式 Range 403 拦截）。
+/// 单个上游 Range 子窗口 / 对齐预读块大小（2 MiB，规避百度 P2SP CDN 大跨度/开放式 Range 403 拦截）。
 const MAX_UPSTREAM_RANGE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 对齐缓存块大小（与上游 Range 子窗口上限一致）。
+const STREAM_CHUNK_BYTES: u64 = MAX_UPSTREAM_RANGE_BYTES;
+
+/// 每个流会话内存环缓存保留的最大 2 MiB 块数（20 MiB/会话，兼顾起播与拖动命中）。
+const MAX_CACHED_CHUNKS_PER_STREAM: usize = 10;
+
+/// 顺序播放时后台并发向前预读的块数（6 MiB Lookahead 流水线）。
+const LOOKAHEAD_CHUNKS: u64 = 3;
+
+/// 主节点未返回响应头时启动异主备用节点对冲竞速的等待阈值（毫秒）。
+const STREAM_HEDGE_DELAY_MS: u64 = 700;
+
+/// 单次上游响应头超时（秒），避免劣质节点长挂拖慢起播。
+const STREAM_HEADER_TIMEOUT_SECS: u64 = 6;
+
+type ChunkPayload = Option<Arc<[u8]>>;
+type ChunkWatchTx = watch::Sender<Option<ChunkPayload>>;
+type ChunkWatchRx = watch::Receiver<Option<ChunkPayload>>;
+
+/// 单流对齐 2 MiB 分块内存环缓存（内置 LRU 与 singleflight 去重）。
+#[derive(Default)]
+struct StreamChunkCache {
+    chunks: Mutex<VecDeque<(u64, Arc<[u8]>)>>,
+    in_flight: Mutex<HashMap<u64, ChunkWatchRx>>,
+}
+
+impl StreamChunkCache {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            chunks: Mutex::new(VecDeque::with_capacity(MAX_CACHED_CHUNKS_PER_STREAM)),
+            in_flight: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn get(&self, chunk_idx: u64) -> Option<Arc<[u8]>> {
+        let mut guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        let pos = guard.iter().position(|(idx, _)| *idx == chunk_idx)?;
+        let (idx, data) = guard.remove(pos)?;
+        let cloned = Arc::clone(&data);
+        guard.push_back((idx, data));
+        Some(cloned)
+    }
+
+    fn insert(&self, chunk_idx: u64, data: Arc<[u8]>) {
+        let mut guard = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|(idx, _)| *idx != chunk_idx);
+        if guard.len() >= MAX_CACHED_CHUNKS_PER_STREAM {
+            guard.pop_front();
+        }
+        guard.push_back((chunk_idx, data));
+    }
+
+    fn has_or_in_flight(&self, chunk_idx: u64) -> bool {
+        if self
+            .chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(idx, _)| *idx == chunk_idx)
+        {
+            return true;
+        }
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&chunk_idx)
+    }
+
+    /// 尝试注册为当前块的拉取者；若已有拉取正在进行则返回 `Err(rx)` 供调用方共享等待。
+    fn begin_or_subscribe(&self, chunk_idx: u64) -> Result<ChunkWatchTx, ChunkWatchRx> {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(rx) = guard.get(&chunk_idx) {
+            return Err(rx.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        guard.insert(chunk_idx, rx);
+        Ok(tx)
+    }
+
+    fn finish_in_flight(&self, chunk_idx: u64, tx: ChunkWatchTx, result: ChunkPayload) {
+        if let Some(ref data) = result {
+            self.insert(chunk_idx, Arc::clone(data));
+        }
+        {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.remove(&chunk_idx);
+        }
+        let _ = tx.send(Some(result));
+    }
+}
 
 /// 播放器同目录选集条目（仅含展示元数据与网盘路径，不向前端暴露 Cookie 或路径）。
 #[derive(Debug, Clone)]
@@ -148,6 +250,7 @@ struct EpisodeSlot {
     https_only: bool,
     total_size: Option<u64>,
     content_type: Option<String>,
+    chunk_cache: Arc<StreamChunkCache>,
 }
 
 #[derive(Clone)]
@@ -160,6 +263,7 @@ struct StreamSession {
     https_only: bool,
     total_size: Option<u64>,
     content_type: Option<String>,
+    chunk_cache: Arc<StreamChunkCache>,
     initial_index: usize,
     playlist: Vec<EpisodeSlot>,
 }
@@ -175,6 +279,7 @@ struct ActiveStreamTarget {
     https_only: bool,
     total_size: Option<u64>,
     content_type: Option<String>,
+    chunk_cache: Arc<StreamChunkCache>,
 }
 
 /// 跨端共享的本地回环流媒体代理服务（延迟启动，常驻后台运行）。
@@ -220,6 +325,20 @@ impl LocalStreamProxy {
         remote_path: RemotePath,
         file_name: String,
     ) -> Result<(String, String), CoreError> {
+        self.register_stream_with_size(remote_path, file_name, None)
+            .await
+    }
+
+    /// 注册带已知文件大小的音视频流会话：免去 `bytes=0-0` 探测 RTT，并立即后台并发预取首块与尾块（MP4 `moov` 原子）。
+    ///
+    /// # Errors
+    /// 账号未登录、解析云端直链失败或本地回环端口绑定失败时返回对应 `CoreError`。
+    pub async fn register_stream_with_size(
+        self: &Arc<Self>,
+        remote_path: RemotePath,
+        file_name: String,
+        known_size: Option<u64>,
+    ) -> Result<(String, String), CoreError> {
         let dl_ctx = self
             .auth_service
             .locate_active_download_context(&remote_path)
@@ -233,6 +352,9 @@ impl LocalStreamProxy {
         let port = self.ensure_started().await?;
         let token = Uuid::new_v4().simple().to_string();
         let encoded_name = percent_encode_filename(&file_name);
+        let chunk_cache = StreamChunkCache::new();
+        let valid_size = known_size.filter(|&sz| sz > 0);
+        let init_mime = valid_size.map(|_| infer_media_mime(&file_name).to_owned());
 
         let session = StreamSession {
             token: token.clone(),
@@ -241,18 +363,20 @@ impl LocalStreamProxy {
             urls: dl_ctx.urls.clone(),
             auth_cookie: dl_ctx.auth_cookie.clone(),
             https_only: dl_ctx.https_only,
-            total_size: None,
-            content_type: None,
+            total_size: valid_size,
+            content_type: init_mime.clone(),
+            chunk_cache: Arc::clone(&chunk_cache),
             initial_index: 0,
             playlist: vec![EpisodeSlot {
-                remote_path,
-                file_name,
-                size_bytes: 0,
-                urls: dl_ctx.urls,
-                auth_cookie: Some(dl_ctx.auth_cookie),
+                remote_path: remote_path.clone(),
+                file_name: file_name.clone(),
+                size_bytes: valid_size.unwrap_or(0),
+                urls: dl_ctx.urls.clone(),
+                auth_cookie: Some(dl_ctx.auth_cookie.clone()),
                 https_only: dl_ctx.https_only,
-                total_size: None,
-                content_type: None,
+                total_size: valid_size,
+                content_type: init_mime.clone(),
+                chunk_cache: Arc::clone(&chunk_cache),
             }],
         };
         {
@@ -261,6 +385,43 @@ impl LocalStreamProxy {
                 guard.pop_front();
             }
             guard.push_back(session);
+        }
+
+        // 后台并发预取 Chunk 0（文件头）与尾块（MP4 尾部 moov 索引），不阻塞 URL 返回。
+        if let Some(total_sz) = valid_size
+            && let Ok(client) = self.auth_service.http1_client()
+        {
+            let target = ActiveStreamTarget {
+                token: token.clone(),
+                episode_index: None,
+                remote_path,
+                file_name,
+                urls: dl_ctx.urls,
+                auth_cookie: dl_ctx.auth_cookie,
+                https_only: dl_ctx.https_only,
+                total_size: Some(total_sz),
+                content_type: init_mime,
+                chunk_cache,
+            };
+            spawn_prefetch_chunk(
+                client.clone(),
+                Arc::clone(&self.auth_service),
+                Arc::clone(&self.sessions),
+                target.clone(),
+                0,
+                total_sz,
+            );
+            let last_chunk_idx = (total_sz - 1) / STREAM_CHUNK_BYTES;
+            if last_chunk_idx > 0 {
+                spawn_prefetch_chunk(
+                    client,
+                    Arc::clone(&self.auth_service),
+                    Arc::clone(&self.sessions),
+                    target,
+                    last_chunk_idx,
+                    total_sz,
+                );
+            }
         }
 
         Ok((
@@ -292,8 +453,12 @@ impl LocalStreamProxy {
         file_name: String,
         playlist: Vec<StreamPlaylistItem>,
     ) -> Result<(String, String), CoreError> {
+        let known_size = playlist
+            .iter()
+            .find(|item| item.remote_path == remote_path && item.size_bytes > 0)
+            .map(|item| item.size_bytes);
         let (stream_url, token) = self
-            .register_stream_with_token(remote_path.clone(), file_name.clone())
+            .register_stream_with_size(remote_path.clone(), file_name.clone(), known_size)
             .await?;
         let port = self.ensure_started().await?;
 
@@ -307,6 +472,7 @@ impl LocalStreamProxy {
                         .into_iter()
                         .map(|item| {
                             let is_active = item.remote_path == remote_path;
+                            let slot_size = (item.size_bytes > 0).then_some(item.size_bytes);
                             EpisodeSlot {
                                 remote_path: item.remote_path,
                                 file_name: item.file_name,
@@ -322,8 +488,21 @@ impl LocalStreamProxy {
                                     None
                                 },
                                 https_only: session.https_only,
-                                total_size: None,
-                                content_type: None,
+                                total_size: if is_active {
+                                    session.total_size.or(slot_size)
+                                } else {
+                                    slot_size
+                                },
+                                content_type: if is_active {
+                                    session.content_type.clone()
+                                } else {
+                                    None
+                                },
+                                chunk_cache: if is_active {
+                                    Arc::clone(&session.chunk_cache)
+                                } else {
+                                    StreamChunkCache::new()
+                                },
                             }
                         })
                         .collect()
@@ -336,12 +515,13 @@ impl LocalStreamProxy {
                         slots.push(EpisodeSlot {
                             remote_path: remote_path.clone(),
                             file_name: file_name.clone(),
-                            size_bytes: 0,
+                            size_bytes: session.total_size.unwrap_or(0),
                             urls: session.urls.clone(),
                             auth_cookie: Some(session.auth_cookie.clone()),
                             https_only: session.https_only,
-                            total_size: None,
-                            content_type: None,
+                            total_size: session.total_size,
+                            content_type: session.content_type.clone(),
+                            chunk_cache: Arc::clone(&session.chunk_cache),
                         });
                         slots.len() - 1
                     };
@@ -381,6 +561,7 @@ impl LocalStreamProxy {
                 Some((stem, _)) if !stem.is_empty() => format!("{stem}.pdf"),
                 _ => format!("{file_name}.pdf"),
             };
+            let pdf_chunk_cache = StreamChunkCache::new();
             let session = StreamSession {
                 token: token.clone(),
                 remote_path: remote_path.clone(),
@@ -390,6 +571,7 @@ impl LocalStreamProxy {
                 https_only,
                 total_size: None,
                 content_type: Some("application/pdf".to_owned()),
+                chunk_cache: Arc::clone(&pdf_chunk_cache),
                 initial_index: 0,
                 playlist: vec![EpisodeSlot {
                     remote_path,
@@ -400,6 +582,7 @@ impl LocalStreamProxy {
                     https_only,
                     total_size: None,
                     content_type: Some("application/pdf".to_owned()),
+                    chunk_cache: pdf_chunk_cache,
                 }],
             };
             {
@@ -814,6 +997,8 @@ async fn handle_player_connection(
     sessions: Arc<Mutex<VecDeque<StreamSession>>>,
     preview_docs: Arc<Mutex<VecDeque<PreviewDocSession>>>,
 ) {
+    // 关闭 Nagle 算法，让小控制帧与视频首包立即送达播放器。
+    let _ = socket.set_nodelay(true);
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0_u8; 2048];
     let head_end = loop {
@@ -1165,6 +1350,7 @@ async fn handle_player_connection(
             https_only,
             total_size: slot.total_size,
             content_type: slot.content_type,
+            chunk_cache: slot.chunk_cache,
         }
     } else {
         ActiveStreamTarget {
@@ -1177,6 +1363,7 @@ async fn handle_player_connection(
             https_only: session.https_only,
             total_size: session.total_size,
             content_type: session.content_type,
+            chunk_cache: session.chunk_cache,
         }
     };
 
@@ -1185,17 +1372,37 @@ async fn handle_player_connection(
         return;
     };
 
-    // 1. 探测并缓存文件总长度与真实 MIME（严格使用 `bytes=0-0` 有界探测，规避百度 P2SP 403）。
+    // 1. 探测并缓存文件总长度与真实 MIME：若从 0 起读且非 HEAD，直接探测 0..2 MiB 合并首个往返。
+    let mut prefetched_first_resp: Option<reqwest::Response> = None;
+    let client_wants_zero_body = !is_head
+        && range_header
+            .as_deref()
+            .is_none_or(|r| r.trim().starts_with("bytes=0-"));
     let (total_size, content_type) = match (active.total_size, active.content_type.clone()) {
         (Some(sz), Some(ct)) => (sz, ct),
+        (Some(sz), None) => (sz, infer_media_mime(&active.file_name).to_owned()),
         _ => {
-            let Some((sz, ct)) =
-                probe_stream_meta(&client, &auth_service, &sessions, &mut active).await
+            let probe_range = if client_wants_zero_body {
+                format!("bytes=0-{}", STREAM_CHUNK_BYTES - 1)
+            } else {
+                "bytes=0-0".to_owned()
+            };
+            let Some((sz, ct, resp)) = probe_stream_meta_with_range(
+                &client,
+                &auth_service,
+                &sessions,
+                &mut active,
+                &probe_range,
+            )
+            .await
             else {
                 warn!("探测云端音视频元数据失败：所有候选节点均不可用");
                 write_simple_status(&mut socket, 502, "Bad Gateway").await;
                 return;
             };
+            if client_wants_zero_body {
+                prefetched_first_resp = Some(resp);
+            }
             (sz, ct)
         }
     };
@@ -1239,41 +1446,250 @@ async fn handle_player_connection(
         return;
     }
 
-    // 2. 按 <= 2 MiB 的有界 Range 窗口连续向上游拉流并实时透传给播放器，彻底规避开放式 Range 403。
+    // 2. 对齐 2 MiB 块流式输出 + 3 路并发预读流水线 + 冷 Seek 首字节直通。
+    let total_chunks = total_size.saturating_sub(1) / STREAM_CHUNK_BYTES + 1;
     let mut cursor = start;
     while cursor <= end {
-        let win_end = cursor.saturating_add(MAX_UPSTREAM_RANGE_BYTES - 1).min(end);
-        let win_range = format!("bytes={cursor}-{win_end}");
-        let Some(mut resp) =
-            fetch_bounded_window(&client, &auth_service, &sessions, &mut active, &win_range).await
+        let chunk_idx = cursor / STREAM_CHUNK_BYTES;
+        let chunk_start = chunk_idx * STREAM_CHUNK_BYTES;
+        let chunk_end = chunk_start
+            .saturating_add(STREAM_CHUNK_BYTES - 1)
+            .min(total_size - 1);
+        let chunk_expected_len = chunk_end.saturating_sub(chunk_start).saturating_add(1) as usize;
+        let offset_in_chunk = cursor.saturating_sub(chunk_start) as usize;
+
+        // 并发向前预读接下来 3 个块（6 MiB Lookahead）。
+        for ahead in 1..=LOOKAHEAD_CHUNKS {
+            let next_idx = chunk_idx.saturating_add(ahead);
+            if next_idx < total_chunks && !active.chunk_cache.has_or_in_flight(next_idx) {
+                spawn_prefetch_chunk(
+                    client.clone(),
+                    Arc::clone(&auth_service),
+                    Arc::clone(&sessions),
+                    active.clone(),
+                    next_idx,
+                    total_size,
+                );
+            }
+        }
+
+        // 若刚合并了首包探测响应且恰好覆盖 Chunk 0 起始，直接零等待流式透传并顺手入缓存。
+        if let Some(mut first_resp) = (chunk_idx == 0 && offset_in_chunk == 0)
+            .then(|| prefetched_first_resp.take())
+            .flatten()
+        {
+            let write_end_in_chunk = (end.min(chunk_end).saturating_sub(chunk_start) as usize) + 1;
+            let mut full_buf = Vec::with_capacity(chunk_expected_len);
+            let mut stream_err = false;
+            while let Ok(Some(part)) = first_resp.chunk().await {
+                if part.is_empty() {
+                    continue;
+                }
+                let prev_len = full_buf.len();
+                let remain_cache = chunk_expected_len.saturating_sub(prev_len);
+                let take_cache = part.len().min(remain_cache);
+                full_buf.extend_from_slice(&part[..take_cache]);
+                if prev_len < write_end_in_chunk {
+                    let send_end = full_buf.len().min(write_end_in_chunk);
+                    if socket
+                        .write_all(&full_buf[prev_len..send_end])
+                        .await
+                        .is_err()
+                    {
+                        stream_err = true;
+                        break;
+                    }
+                    cursor = cursor.saturating_add((send_end - prev_len) as u64);
+                }
+                if full_buf.len() >= chunk_expected_len {
+                    break;
+                }
+            }
+            let was_empty = full_buf.is_empty();
+            if !stream_err && full_buf.len() == chunk_expected_len {
+                active
+                    .chunk_cache
+                    .insert(chunk_idx, Arc::<[u8]>::from(full_buf));
+            }
+            if stream_err || was_empty {
+                return;
+            }
+            continue;
+        }
+
+        // 2a. 优先命中内存环缓存（< 0.05ms）。
+        if let Some(cached) = active.chunk_cache.get(chunk_idx) {
+            let take = ((end.min(chunk_end) - cursor) + 1) as usize;
+            let slice_end = offset_in_chunk.saturating_add(take).min(cached.len());
+            if slice_end <= offset_in_chunk {
+                break;
+            }
+            if socket
+                .write_all(&cached[offset_in_chunk..slice_end])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            cursor = cursor.saturating_add((slice_end - offset_in_chunk) as u64);
+            continue;
+        }
+
+        // 2b. 检查是否已有同块后台预取正在进行（singleflight 共享等待，零重复下载）。
+        let own_tx = match active.chunk_cache.begin_or_subscribe(chunk_idx) {
+            Ok(tx) => Some(tx),
+            Err(mut rx) => {
+                let _ = rx.changed().await;
+                let maybe_cached = rx.borrow().clone().flatten();
+                if let Some(cached) = maybe_cached {
+                    let take = ((end.min(chunk_end) - cursor) + 1) as usize;
+                    let slice_end = offset_in_chunk.saturating_add(take).min(cached.len());
+                    if slice_end <= offset_in_chunk {
+                        break;
+                    }
+                    if socket
+                        .write_all(&cached[offset_in_chunk..slice_end])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    cursor = cursor.saturating_add((slice_end - offset_in_chunk) as u64);
+                    continue;
+                }
+                None
+            }
+        };
+
+        // 2c. 冷未命中：逐包直通写给播放器（最小化 TTFB）；若从块首完整读完则顺手入缓存。
+        let win_start = if offset_in_chunk == 0 {
+            chunk_start
+        } else {
+            cursor
+        };
+        let win_end = chunk_end;
+        let win_range = format!("bytes={win_start}-{win_end}");
+        let req_started = Instant::now();
+        let Some((mut resp, win_host)) =
+            fetch_bounded_window_hedged(&client, &auth_service, &sessions, &mut active, &win_range)
+                .await
         else {
+            if let Some(tx) = own_tx {
+                active.chunk_cache.finish_in_flight(chunk_idx, tx, None);
+            }
             warn!(cursor, win_end, "云端视频流子窗口拉取失败，终止当前连接");
             break;
         };
 
-        let expected_window_bytes = win_end.saturating_sub(cursor).saturating_add(1);
-        let mut window_written = 0_u64;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if chunk.is_empty() {
+        let expected_window_bytes = win_end.saturating_sub(win_start).saturating_add(1) as usize;
+        let should_cache = offset_in_chunk == 0 && expected_window_bytes == chunk_expected_len;
+        let mut cache_buf = if should_cache {
+            Vec::with_capacity(expected_window_bytes)
+        } else {
+            Vec::new()
+        };
+        let mut window_written = 0_usize;
+        let mut client_closed = false;
+
+        while let Ok(Some(part)) = resp.chunk().await {
+            if part.is_empty() {
                 continue;
             }
             let remaining = expected_window_bytes.saturating_sub(window_written);
             if remaining == 0 {
                 break;
             }
-            let take = (chunk.len() as u64).min(remaining) as usize;
-            if socket.write_all(&chunk[..take]).await.is_err() {
-                // 播放器拖动进度条或关闭连接时立刻停止向上游拉流。
-                return;
+            let take = part.len().min(remaining);
+            let slice = &part[..take];
+            let write_rem = (end.saturating_sub(cursor).saturating_add(1)) as usize;
+            let send_len = take.min(write_rem);
+            if send_len > 0 {
+                if socket.write_all(&slice[..send_len]).await.is_err() {
+                    client_closed = true;
+                    break;
+                }
+                cursor = cursor.saturating_add(send_len as u64);
             }
-            window_written = window_written.saturating_add(take as u64);
-            cursor = cursor.saturating_add(take as u64);
+            if should_cache {
+                cache_buf.extend_from_slice(slice);
+            }
+            window_written = window_written.saturating_add(take);
+            if send_len == 0 && !should_cache {
+                break;
+            }
         }
-        if window_written == 0 {
-            break;
+
+        if window_written > 0 {
+            auth_service.cdn_tracker().record_success(
+                &win_host,
+                window_written,
+                req_started.elapsed(),
+            );
+        }
+        if let Some(tx) = own_tx {
+            let saved = (should_cache && cache_buf.len() == chunk_expected_len)
+                .then(|| Arc::<[u8]>::from(cache_buf));
+            active.chunk_cache.finish_in_flight(chunk_idx, tx, saved);
+        }
+        if client_closed || window_written == 0 {
+            return;
         }
     }
     let _ = socket.flush().await;
+}
+
+fn spawn_prefetch_chunk(
+    client: Client,
+    auth_service: Arc<AuthService>,
+    sessions: Arc<Mutex<VecDeque<StreamSession>>>,
+    mut target: ActiveStreamTarget,
+    chunk_idx: u64,
+    total_size: u64,
+) {
+    let chunk_start = chunk_idx * STREAM_CHUNK_BYTES;
+    if chunk_start >= total_size {
+        return;
+    }
+    let Ok(tx) = target.chunk_cache.begin_or_subscribe(chunk_idx) else {
+        return;
+    };
+    let chunk_end = chunk_start
+        .saturating_add(STREAM_CHUNK_BYTES - 1)
+        .min(total_size - 1);
+    let expected = chunk_end.saturating_sub(chunk_start).saturating_add(1) as usize;
+    let range_hdr = format!("bytes={chunk_start}-{chunk_end}");
+
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let Some((mut resp, host)) =
+            fetch_bounded_window_hedged(&client, &auth_service, &sessions, &mut target, &range_hdr)
+                .await
+        else {
+            target.chunk_cache.finish_in_flight(chunk_idx, tx, None);
+            return;
+        };
+        let mut buf = Vec::with_capacity(expected);
+        while let Ok(Some(part)) = resp.chunk().await {
+            if part.is_empty() {
+                continue;
+            }
+            let remain = expected.saturating_sub(buf.len());
+            if remain == 0 {
+                break;
+            }
+            let take = part.len().min(remain);
+            buf.extend_from_slice(&part[..take]);
+        }
+        let result = if buf.len() == expected {
+            auth_service
+                .cdn_tracker()
+                .record_success(&host, buf.len(), started.elapsed());
+            Some(Arc::<[u8]>::from(buf))
+        } else {
+            None
+        };
+        target.chunk_cache.finish_in_flight(chunk_idx, tx, result);
+    });
 }
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
@@ -1326,13 +1742,68 @@ fn parse_client_range(range_header: Option<&str>, total_size: u64) -> Result<(u6
     Ok((start, end, true))
 }
 
-async fn probe_stream_meta(
+fn extract_stream_host(raw: &str) -> String {
+    Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+async fn send_single_stream_candidate(
+    client: &Client,
+    url: &str,
+    auth_cookie: &SecretString,
+    range_header: &str,
+    https_only: bool,
+    tracker: &CdnHostTracker,
+) -> Option<(reqwest::Response, String)> {
+    let host = extract_stream_host(url);
+    match tokio::time::timeout(
+        Duration::from_secs(STREAM_HEADER_TIMEOUT_SECS),
+        send_upstream_request(
+            client,
+            url,
+            auth_cookie,
+            Some(range_header),
+            false,
+            https_only,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(resp)) if resp.status().is_success() => Some((resp, host)),
+        Ok(Ok(resp)) => {
+            tracker.record_failure(&host);
+            debug!(
+                status = resp.status().as_u16(),
+                host = %host,
+                range = range_header,
+                "视频流候选节点返回非成功状态"
+            );
+            None
+        }
+        Ok(Err(err)) => {
+            tracker.record_failure(&host);
+            debug!(error = %err, host = %host, range = range_header, "视频流候选节点请求失败");
+            None
+        }
+        Err(_) => {
+            tracker.record_failure(&host);
+            debug!(host = %host, range = range_header, "视频流候选节点响应头超时");
+            None
+        }
+    }
+}
+
+async fn probe_stream_meta_with_range(
     client: &Client,
     auth_service: &Arc<AuthService>,
     sessions: &Arc<Mutex<VecDeque<StreamSession>>>,
     active: &mut ActiveStreamTarget,
-) -> Option<(u64, String)> {
-    let resp = fetch_bounded_window(client, auth_service, sessions, active, "bytes=0-0").await?;
+    probe_range: &str,
+) -> Option<(u64, String, reqwest::Response)> {
+    let (resp, _host) =
+        fetch_bounded_window_hedged(client, auth_service, sessions, active, probe_range).await?;
     let total_size = resp
         .headers()
         .get("content-range")
@@ -1366,43 +1837,125 @@ async fn probe_stream_meta(
             slot.content_type = Some(content_type.clone());
         }
     }
-    Some((total_size, content_type))
+    Some((total_size, content_type, resp))
 }
 
-async fn fetch_bounded_window(
+/// 700ms 异主节点对冲竞速拉取有界 Range 窗口（接入 `CdnHostTracker` EWMA 优选与失败冷却）。
+async fn fetch_bounded_window_hedged(
     client: &Client,
     auth_service: &Arc<AuthService>,
     sessions: &Arc<Mutex<VecDeque<StreamSession>>>,
     active: &mut ActiveStreamTarget,
     range_header: &str,
-) -> Option<reqwest::Response> {
+) -> Option<(reqwest::Response, String)> {
+    let tracker = auth_service.cdn_tracker();
+
     for refresh_round in 0..2 {
-        for url in &active.urls {
-            match send_upstream_request(
-                client,
-                url,
-                &active.auth_cookie,
-                Some(range_header),
-                false,
-                active.https_only,
-            )
-            .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    return Some(resp);
+        let ranked = tracker.rank_urls(active.urls.clone());
+        if let Some(primary_url) = ranked.first().cloned() {
+            let primary_host = extract_stream_host(&primary_url);
+            let backup_url = ranked
+                .iter()
+                .skip(1)
+                .find(|u| extract_stream_host(u) != primary_host)
+                .cloned();
+
+            if let Some(backup_url) = backup_url {
+                let c1 = client.clone();
+                let cookie1 = active.auth_cookie.clone();
+                let https1 = active.https_only;
+                let t1 = Arc::clone(&tracker);
+                let mut primary_fut = Box::pin(async move {
+                    send_single_stream_candidate(
+                        &c1,
+                        &primary_url,
+                        &cookie1,
+                        range_header,
+                        https1,
+                        &t1,
+                    )
+                    .await
+                });
+
+                match tokio::time::timeout(
+                    Duration::from_millis(STREAM_HEDGE_DELAY_MS),
+                    &mut primary_fut,
+                )
+                .await
+                {
+                    Ok(Some(hit)) => return Some(hit),
+                    Ok(None) => {
+                        // 主节点快速失败，立即尝试异主备用节点。
+                        if let Some(hit) = send_single_stream_candidate(
+                            client,
+                            &backup_url,
+                            &active.auth_cookie,
+                            range_header,
+                            active.https_only,
+                            &tracker,
+                        )
+                        .await
+                        {
+                            return Some(hit);
+                        }
+                    }
+                    Err(_) => {
+                        // 主节点超过 700ms 仍未出响应头，并发启动异主对冲竞速。
+                        let c2 = client.clone();
+                        let cookie2 = active.auth_cookie.clone();
+                        let https2 = active.https_only;
+                        let t2 = Arc::clone(&tracker);
+                        let mut backup_fut = Box::pin(async move {
+                            send_single_stream_candidate(
+                                &c2,
+                                &backup_url,
+                                &cookie2,
+                                range_header,
+                                https2,
+                                &t2,
+                            )
+                            .await
+                        });
+
+                        let mut primary_done = false;
+                        let mut backup_done = false;
+                        while !(primary_done && backup_done) {
+                            tokio::select! {
+                                res = &mut primary_fut, if !primary_done => {
+                                    primary_done = true;
+                                    if let Some(hit) = res {
+                                        return Some(hit);
+                                    }
+                                }
+                                res = &mut backup_fut, if !backup_done => {
+                                    backup_done = true;
+                                    if let Some(hit) = res {
+                                        return Some(hit);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                Ok(resp) => {
-                    debug!(
-                        status = resp.status().as_u16(),
-                        range = range_header,
-                        "视频流候选节点返回非成功状态，尝试切换节点"
-                    );
-                }
-                Err(err) => {
-                    debug!(error = %err, range = range_header, "视频流候选节点请求失败，尝试切换节点");
+            }
+
+            // 兜底顺序轮询剩余候选节点（跳过已尝试过的前 2 个主/备）。
+            for url in ranked.iter().skip(if ranked.len() > 1 { 2 } else { 0 }) {
+                if let Some(hit) = send_single_stream_candidate(
+                    client,
+                    url,
+                    &active.auth_cookie,
+                    range_header,
+                    active.https_only,
+                    &tracker,
+                )
+                .await
+                {
+                    return Some(hit);
                 }
             }
         }
+
         if refresh_round == 1 {
             break;
         }

@@ -264,13 +264,16 @@ class _VideoPlayerPageState extends State<VideoPlayerPage>
       _autoNextCountdown = 0;
       _showControls = true;
     });
-    await _releaseCurrentStream();
     final entry = _currentEntry;
+    // 并行化：在销毁旧播放器实例的同时发起新直链注册（附带已知文件大小，跳过探测并预取首尾块）。
+    final streamFuture = rust_api.registerMediaStream(
+      remotePath: entry.path,
+      fileName: entry.name,
+      sizeBytes: entry.sizeBytes > BigInt.zero ? entry.sizeBytes : null,
+    );
+    await _releaseCurrentStream();
     try {
-      final stream = await rust_api.registerMediaStream(
-        remotePath: entry.path,
-        fileName: entry.name,
-      );
+      final stream = await streamFuture;
       if (!mounted) {
         unawaited(rust_api.revokeMediaStream(token: stream.token));
         return;

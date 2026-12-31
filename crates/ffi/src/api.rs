@@ -714,10 +714,11 @@ pub async fn lock_vault() -> Result<VaultStateDto, String> {
     Ok(VaultStateDto::from(backend.vault.state()))
 }
 
-/// 为指定网盘音视频文件注册本地回环流地址（供 `video_player` / Media3 边下边播）。
+/// 为指定网盘音视频文件注册本地回环流地址（供 `video_player` / Media3 边下边播，支持透传 `size_bytes` 免探测并预取首尾块）。
 pub async fn register_media_stream(
     remote_path: String,
     file_name: String,
+    size_bytes: Option<u64>,
 ) -> Result<MediaStreamDto, String> {
     let backend = require_backend()?;
     let remote = RemotePath::try_new(remote_path).map_err(|e| e.to_string())?;
@@ -727,7 +728,7 @@ pub async fn register_media_stream(
         .rt
         .spawn(async move {
             stream_proxy
-                .register_stream_with_token(remote, file_name)
+                .register_stream_with_size(remote, file_name, size_bytes)
                 .await
         })
         .await

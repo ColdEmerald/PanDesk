@@ -1581,13 +1581,17 @@ fn wire__crate__api__register_media_stream_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_remote_path = <String>::sse_decode(&mut deserializer);
             let api_file_name = <String>::sse_decode(&mut deserializer);
+            let api_size_bytes = <Option<u64>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, String>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::register_media_stream(api_remote_path, api_file_name)
-                                .await?;
+                        let output_ok = crate::api::register_media_stream(
+                            api_remote_path,
+                            api_file_name,
+                            api_size_bytes,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,

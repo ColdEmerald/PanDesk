@@ -151,13 +151,15 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
       _error = null;
       _completionHandled = false;
     });
-    await _release();
     final entry = _currentEntry;
+    final streamFuture = rust_api.registerMediaStream(
+      remotePath: entry.path,
+      fileName: entry.name,
+      sizeBytes: entry.sizeBytes > BigInt.zero ? entry.sizeBytes : null,
+    );
+    await _release();
     try {
-      final stream = await rust_api.registerMediaStream(
-        remotePath: entry.path,
-        fileName: entry.name,
-      );
+      final stream = await streamFuture;
       if (!mounted) {
         unawaited(rust_api.revokeMediaStream(token: stream.token));
         return;

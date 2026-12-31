@@ -217,6 +217,7 @@ abstract class RustLibApi extends BaseApi {
   Future<MediaStreamDto> crateApiRegisterMediaStream({
     required String remotePath,
     required String fileName,
+    BigInt? sizeBytes,
   });
 
   Future<AuthSnapshotDto> crateApiRemoveAccount({required String accountId});
@@ -1531,6 +1532,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Future<MediaStreamDto> crateApiRegisterMediaStream({
     required String remotePath,
     required String fileName,
+    BigInt? sizeBytes,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -1538,6 +1540,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(remotePath, serializer);
           sse_encode_String(fileName, serializer);
+          sse_encode_opt_box_autoadd_u_64(sizeBytes, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -1550,7 +1553,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRegisterMediaStreamConstMeta,
-        argValues: [remotePath, fileName],
+        argValues: [remotePath, fileName, sizeBytes],
         apiImpl: this,
       ),
     );
@@ -1559,7 +1562,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRegisterMediaStreamConstMeta =>
       const TaskConstMeta(
         debugName: "register_media_stream",
-        argNames: ["remotePath", "fileName"],
+        argNames: ["remotePath", "fileName", "sizeBytes"],
       );
 
   @override

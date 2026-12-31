@@ -255,13 +255,15 @@ Future<VaultStateDto> initOrUnlockVault({required String passphrase}) =>
 /// 锁定端侧加密主密码库并立即清零内存口令。
 Future<VaultStateDto> lockVault() => RustLib.instance.api.crateApiLockVault();
 
-/// 为指定网盘音视频文件注册本地回环流地址（供 `video_player` / Media3 边下边播）。
+/// 为指定网盘音视频文件注册本地回环流地址（供 `video_player` / Media3 边下边播，支持透传 `size_bytes` 免探测并预取首尾块）。
 Future<MediaStreamDto> registerMediaStream({
   required String remotePath,
   required String fileName,
+  BigInt? sizeBytes,
 }) => RustLib.instance.api.crateApiRegisterMediaStream(
   remotePath: remotePath,
   fileName: fileName,
+  sizeBytes: sizeBytes,
 );
 
 /// 销毁指定的本地回环音视频流会话令牌并释放上游请求。

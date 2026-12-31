@@ -377,3 +377,184 @@ async fn stream_proxy_serves_playlist_api_and_episode_switching() {
     let slice = ep2_resp.bytes().await.expect("ep2 bytes");
     assert_eq!(slice.as_ref(), &payload[64..=127]);
 }
+
+#[tokio::test]
+async fn stream_proxy_prefetches_head_and_tail_and_hedges_slow_primary() {
+    fn parse_mock_range(req: &str, total: usize) -> (usize, usize) {
+        for line in req.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("range")
+                && let Some(spec) = v.trim().strip_prefix("bytes=")
+                && let Some((s, e)) = spec.split_once('-')
+            {
+                let start = s.trim().parse::<usize>().unwrap_or(0);
+                let end = e
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(total.saturating_sub(1))
+                    .min(total.saturating_sub(1));
+                return (start, end);
+            }
+        }
+        (0, total.saturating_sub(1))
+    }
+
+    // 超过 2 MiB 以便覆盖首块 (chunk 0) 与尾块 (moov tail chunk) 预取及对冲竞速。
+    let total_len: usize = 2 * 1024 * 1024 + 4096;
+    let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+
+    // 慢主节点（127.0.0.1）：延迟 1500ms 后才返回。
+    let slow_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow primary");
+    let slow_port = slow_listener.local_addr().expect("slow addr").port();
+    let slow_data = payload.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = slow_listener.accept().await else {
+                break;
+            };
+            let data = slow_data.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (start, end) = parse_mock_range(&req, data.len());
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let total = data.len();
+                let len = end - start + 1;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&data[start..=end]).await;
+            });
+        }
+    });
+
+    // 快备用节点（localhost，异主 host）：瞬间返回。
+    let fast_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fast backup");
+    let fast_port = fast_listener.local_addr().expect("fast addr").port();
+    let fast_data = payload.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = fast_listener.accept().await else {
+                break;
+            };
+            let data = fast_data.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (start, end) = parse_mock_range(&req, data.len());
+                let total = data.len();
+                let len = end - start + 1;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&data[start..=end]).await;
+            });
+        }
+    });
+
+    // API Mock：返回主（127.0.0.1 慢）与备（localhost 快）双候选节点。
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+    let api_addr = api_listener.local_addr().expect("api addr");
+    let api_base = format!("http://{api_addr}");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = api_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("method=locatedownload") {
+                    format!(
+                        r#"{{"errno":0,"urls":[{{"url":"http://127.0.0.1:{slow_port}/file/video.mp4","encrypt":0}},{{"url":"http://localhost:{fast_port}/file/video.mp4","encrypt":0}}]}}"#
+                    )
+                } else {
+                    r#"{"errno":0,"user_info":{"uk":60001,"username":"video_user","is_svip":1},"total":1073741824,"used":0}"#.to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let store = Arc::new(MemoryCredentialStore::default());
+    let auth = Arc::new(AuthService::with_options(
+        store,
+        BaiduEndpoints::with_base_url(&api_base),
+        None,
+        false,
+        Duration::from_millis(50),
+    ));
+    let _ = auth
+        .import_cookie("BDUSS=HEDGE_BDUSS; STOKEN=HEDGE_STOKEN")
+        .await
+        .expect("login");
+
+    let proxy = LocalStreamProxy::new(Arc::clone(&auth));
+    let (stream_url, _token) = proxy
+        .register_stream_with_size(
+            RemotePath::try_new("/视频/对冲测试.mp4").expect("path"),
+            "对冲测试.mp4".to_owned(),
+            Some(total_len as u64),
+        )
+        .await
+        .expect("register stream with size");
+
+    let client = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    // 1. 首部 512 字节应在 700ms 对冲竞速内由快节点返回（< 1.3s）。
+    let head_resp = client
+        .get(&stream_url)
+        .header("Range", "bytes=0-511")
+        .send()
+        .await
+        .expect("head range");
+    assert_eq!(head_resp.status().as_u16(), 206);
+    let head_bytes = head_resp.bytes().await.expect("head bytes");
+    assert_eq!(head_bytes.as_ref(), &payload[0..512]);
+    assert!(
+        started.elapsed() < Duration::from_millis(1300),
+        "expected hedged response < 1300ms, got {:?}",
+        started.elapsed()
+    );
+
+    // 2. 尾部 moov 区域切片精确无误。
+    let tail_start = total_len - 256;
+    let tail_resp = client
+        .get(&stream_url)
+        .header("Range", format!("bytes={tail_start}-{}", total_len - 1))
+        .send()
+        .await
+        .expect("tail range");
+    assert_eq!(tail_resp.status().as_u16(), 206);
+    let tail_bytes = tail_resp.bytes().await.expect("tail bytes");
+    assert_eq!(tail_bytes.as_ref(), &payload[tail_start..total_len]);
+}
