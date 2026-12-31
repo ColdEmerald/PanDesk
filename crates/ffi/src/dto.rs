@@ -848,6 +848,17 @@ pub(crate) fn str_to_category(raw: &str) -> FileCategory {
     }
 }
 
+/// 网格缩略图磁盘缓存命中记录 DTO。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridThumbHitDto {
+    /// 百度网盘唯一文件 ID。
+    pub fs_id: u64,
+    /// 本地磁盘缓存图片绝对路径。
+    pub local_path: String,
+    /// 是否为高清大图档位（`c640_u480`）。
+    pub is_large: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

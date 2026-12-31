@@ -103,6 +103,10 @@ use crate::secret::SecretString;
 use crate::store::CredentialStore;
 use crate::store::StoredAccount;
 use crate::store::StoredAccountsState;
+use crate::thumbnail::GridThumbCache;
+use crate::thumbnail::ThumbBucket;
+use crate::thumbnail::ThumbCacheKey;
+use crate::thumbnail::classify_thumb_eligibility;
 
 /// 内部下载上下文（含已按 HTTPS 规范化与测速排序的直链，以及仅限百度域附带的会话 Cookie）。
 pub(crate) struct ActiveDownloadContext {
@@ -208,6 +212,8 @@ pub struct AuthService {
     cdn_tracker: Arc<CdnHostTracker>,
     /// 可选的本地预览磁盘缓存（缩略图与原图）。
     preview_cache: Option<Arc<PreviewDiskCache>>,
+    /// 独立网格 / 大图布局缩略图缓存（6 并发限流 + singleflight + 负缓存）。
+    grid_thumb_cache: Option<Arc<GridThumbCache>>,
     state_lock: Mutex<InnerState>,
 }
 
@@ -453,11 +459,97 @@ impl AuthService {
         .await
     }
 
-    /// 绑定跨端本地预览磁盘缓存。
+    /// 绑定跨端本地预览磁盘缓存，并自动在同级目录创建独立的 `grid_thumbs` 网格缩略图缓存。
     #[must_use]
     pub fn with_preview_cache(mut self, cache: Arc<PreviewDiskCache>) -> Self {
+        if self.grid_thumb_cache.is_none() {
+            let thumb_dir = cache.dir().parent().map_or_else(
+                || cache.dir().join("grid_thumbs"),
+                |p| p.join("grid_thumbs"),
+            );
+            let enabled = cache.is_enabled();
+            let max_bytes = 200 * 1024 * 1024_u64;
+            self.grid_thumb_cache =
+                Some(Arc::new(GridThumbCache::new(thumb_dir, enabled, max_bytes)));
+        }
         self.preview_cache = Some(cache);
         self
+    }
+
+    /// 显式绑定独立网格缩略图缓存（可自定义目录与配额）。
+    #[must_use]
+    pub fn with_grid_thumb_cache(mut self, cache: Arc<GridThumbCache>) -> Self {
+        self.grid_thumb_cache = Some(cache);
+        self
+    }
+
+    /// 极速同步查询网格缩略图本地磁盘缓存（命中时零网络、零闪烁）。
+    #[must_use]
+    pub fn peek_grid_thumbnail(
+        &self,
+        entry: &FileEntry,
+        bucket: ThumbBucket,
+    ) -> Option<(std::path::PathBuf, ThumbBucket)> {
+        classify_thumb_eligibility(entry)?;
+        let cache = self.grid_thumb_cache.as_ref()?;
+        let key = ThumbCacheKey::from_entry(entry, bucket);
+        cache.peek(&key)
+    }
+
+    /// 异步拉取或命中指定文件的网格缩略图（加密文件/不支持类型直接返回 `Ok(None)`）。
+    ///
+    /// # Errors
+    /// 无活跃账号或客户端初始化失败时返回 `CoreError`；常规缩略图网络失败优雅降级为 `Ok(None)`。
+    pub async fn fetch_grid_thumbnail(
+        &self,
+        entry: &FileEntry,
+        bucket: ThumbBucket,
+    ) -> Result<Option<std::path::PathBuf>, CoreError> {
+        if classify_thumb_eligibility(entry).is_none() {
+            return Ok(None);
+        }
+        let Some(raw_thumb_url) = entry.thumb_url.as_deref() else {
+            return Ok(None);
+        };
+        let Some(cache) = self.grid_thumb_cache.as_ref().map(Arc::clone) else {
+            return Ok(None);
+        };
+        let key = ThumbCacheKey::from_entry(entry, bucket);
+        if let Some((path, hit_bucket)) = cache.peek(&key)
+            && (hit_bucket == bucket || bucket == ThumbBucket::Grid)
+        {
+            return Ok(Some(path));
+        }
+
+        let (bduss, stoken) = {
+            let guard = self.state_lock.lock().await;
+            let Some(active_id) = guard.accounts_state.active_id.as_ref() else {
+                return Ok(None);
+            };
+            let Some(acc) = guard
+                .accounts_state
+                .accounts
+                .iter()
+                .find(|a| &a.id == active_id)
+            else {
+                return Ok(None);
+            };
+            (
+                acc.credentials.bduss.clone(),
+                acc.credentials.preferred_pan_stoken().cloned(),
+            )
+        };
+        let mut auth_cookie = format!("BDUSS={}", bduss.expose_secret());
+        if let Some(st) = stoken.as_ref()
+            && !st.is_empty()
+        {
+            auth_cookie.push_str("; STOKEN=");
+            auth_cookie.push_str(st.expose_secret());
+        }
+        let client = self.http_client()?;
+        cache
+            .fetch(&client, &auth_cookie, raw_thumb_url, key, self.https_only)
+            .await
     }
 
     /// 创建可配置端点与 TLS 模式的 `AuthService`（供集成测试对接回环 Mock Server）。
@@ -483,6 +575,7 @@ impl AuthService {
             warmed_sessions: Mutex::new(HashMap::new()),
             cdn_tracker: Arc::new(CdnHostTracker::new()),
             preview_cache: None,
+            grid_thumb_cache: None,
             state_lock: Mutex::new(InnerState {
                 accounts_state: StoredAccountsState::default(),
                 switch_epoch: 0,

@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../../../app/app_controller.dart';
 import '../../../app/theme/app_tokens.dart';
@@ -21,8 +23,44 @@ import 'file_preview_page.dart';
 import 'pdf_preview_page.dart';
 import 'recycle_bin_page.dart';
 import 'video_player_page.dart';
+import 'widgets/file_grid_card.dart';
 
-/// 移动端全部文件浏览与管理主页（支持面包屑、分类筛选、搜索、多选批量操作、上传/下载/分享/重命名/移动/删除与回收站）。
+/// 移动端「全部文件」页排列布局模式。
+enum FileLayoutMode {
+  /// 标准列表视图（64dp 行高，展示完整名称、大小与修改时间）。
+  list('list', '列表视图', Icons.view_list_rounded),
+
+  /// 紧凑列表视图（48dp 高密度行，同屏显示更多文件）。
+  compact('compact', '紧凑列表', Icons.view_headline_rounded),
+
+  /// 三列网格视图（平板/宽屏自动扩至 4~6 列）。
+  grid('grid', '三列网格', Icons.grid_view_rounded),
+
+  /// 双列大图卡片视图（平板/横屏自动扩至 3~5 列）。
+  largeGrid('large_grid', '双列大图', Icons.dashboard_rounded);
+
+  const FileLayoutMode(this.storageKey, this.label, this.icon);
+
+  /// 本地持久化存储键。
+  final String storageKey;
+
+  /// 菜单显示名称。
+  final String label;
+
+  /// 布局代表图标。
+  final IconData icon;
+
+  /// 从持久化键还原布局模式（未知值回退至默认列表视图）。
+  static FileLayoutMode fromStorageKey(String? raw) {
+    final trimmed = raw?.trim();
+    for (final mode in values) {
+      if (mode.storageKey == trimmed) return mode;
+    }
+    return FileLayoutMode.list;
+  }
+}
+
+/// 移动端全部文件浏览与管理主页（支持面包屑、分类筛选、多布局切换、搜索、多选批量操作、上传/下载/分享/重命名/移动/删除与回收站）。
 class FilesPage extends StatefulWidget {
   const FilesPage({
     super.key,
@@ -44,6 +82,7 @@ class _FilesPageState extends State<FilesPage> {
   String _sortField = 'name';
   String _sortOrder = 'asc';
   String _categoryFilter = 'all';
+  FileLayoutMode _layoutMode = FileLayoutMode.list;
 
   bool _searchMode = false;
   final TextEditingController _searchController = TextEditingController();
@@ -56,6 +95,9 @@ class _FilesPageState extends State<FilesPage> {
   final Map<String, List<FileEntryDto>> _dirCache =
       <String, List<FileEntryDto>>{};
   final Set<String> _selectedPaths = <String>{};
+  final Map<BigInt, ({String path, bool isLarge})> _thumbCache =
+      <BigInt, ({String path, bool isLarge})>{};
+  int _dirEpoch = 0;
   bool _fabExtended = true;
 
   static const int _maxCachedDirs = 24;
@@ -78,8 +120,90 @@ class _FilesPageState extends State<FilesPage> {
     widget.controller.addListener(_onControllerChanged);
     widget.registerBackHandler?.call(_handleBackPress);
     _lastEpoch = widget.controller.switchEpoch;
+    unawaited(_restoreLayoutMode());
     if (widget.controller.hasAccount) {
       unawaited(_loadDirectory('/'));
+    }
+  }
+
+  Future<void> _restoreLayoutMode() async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final file = File('${dir.path}/file_layout_mode.txt');
+      if (!await file.exists()) return;
+      final raw = await file.readAsString();
+      final restored = FileLayoutMode.fromStorageKey(raw);
+      if (mounted && restored != _layoutMode) {
+        setState(() {
+          _navDirection = 0;
+          _layoutMode = restored;
+        });
+      }
+    } catch (_) {
+      // 无平台通道或读取失败时静默保持默认列表视图
+    }
+  }
+
+  void _setLayoutMode(FileLayoutMode mode) {
+    if (_layoutMode == mode) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _navDirection = 0;
+      _layoutMode = mode;
+    });
+    if (mode == FileLayoutMode.grid || mode == FileLayoutMode.largeGrid) {
+      unawaited(_peekCurrentGridThumbs());
+    }
+    unawaited(_persistLayoutMode(mode));
+  }
+
+  Future<void> _peekCurrentGridThumbs() async {
+    if (_entries.isEmpty) return;
+    if (_layoutMode != FileLayoutMode.grid &&
+        _layoutMode != FileLayoutMode.largeGrid) {
+      return;
+    }
+    final epoch = _dirEpoch;
+    final large = _layoutMode == FileLayoutMode.largeGrid;
+    final candidates = _entries
+        .where((e) => classifyGridThumbKind(e) != null)
+        .toList(growable: false);
+    if (candidates.isEmpty) return;
+    try {
+      final hits = await rust_api.peekGridThumbnails(
+        entries: candidates,
+        largeGrid: large,
+      );
+      if (!mounted || epoch != _dirEpoch || hits.isEmpty) return;
+      setState(() {
+        for (final h in hits) {
+          final prev = _thumbCache[h.fsId];
+          if (prev == null || (h.isLarge && !prev.isLarge)) {
+            _thumbCache[h.fsId] = (path: h.localPath, isLarge: h.isLarge);
+          }
+        }
+      });
+    } catch (_) {
+      // 预查失败静默降级为后续单卡按需拉取
+    }
+  }
+
+  void _onGridThumbLoaded(BigInt fsId, String path, bool isLarge, int epoch) {
+    if (!mounted || epoch != _dirEpoch) return;
+    final prev = _thumbCache[fsId];
+    if (prev != null && prev.path == path && prev.isLarge == isLarge) return;
+    setState(() {
+      _thumbCache[fsId] = (path: path, isLarge: isLarge);
+    });
+  }
+
+  Future<void> _persistLayoutMode(FileLayoutMode mode) async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final file = File('${dir.path}/file_layout_mode.txt');
+      await file.writeAsString(mode.storageKey, flush: true);
+    } catch (_) {
+      // 持久化失败不影响当前会话切换体验
     }
   }
 
@@ -177,10 +301,13 @@ class _FilesPageState extends State<FilesPage> {
       if (!mounted || seq != _loadSeq) return;
       _storeDirCache(res.path, res.entries);
       setState(() {
+        _dirEpoch++;
+        _thumbCache.clear();
         _currentPath = res.path;
         _entries = res.entries;
         _loading = false;
       });
+      unawaited(_peekCurrentGridThumbs());
     } catch (err) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -209,9 +336,12 @@ class _FilesPageState extends State<FilesPage> {
       final res = await rust_api.searchFiles(keyword: trimmed);
       if (!mounted || seq != _loadSeq) return;
       setState(() {
+        _dirEpoch++;
+        _thumbCache.clear();
         _entries = res;
         _loading = false;
       });
+      unawaited(_peekCurrentGridThumbs());
     } catch (err) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -1000,6 +1130,15 @@ class _FilesPageState extends State<FilesPage> {
                     },
                   ),
                 if (hasAccount)
+                  PopupMenuButton<FileLayoutMode>(
+                    tooltip: '排列布局',
+                    icon: Icon(_layoutMode.icon),
+                    onSelected: _setLayoutMode,
+                    itemBuilder: (_) => FileLayoutMode.values
+                        .map((mode) => _buildLayoutMenuItem(mode, tokens))
+                        .toList(growable: false),
+                  ),
+                if (hasAccount)
                   PopupMenuButton<String>(
                     tooltip: '排序方式',
                     icon: const Icon(Icons.sort_rounded),
@@ -1090,6 +1229,36 @@ class _FilesPageState extends State<FilesPage> {
                 Expanded(child: _buildAnimatedFileArea(tokens, textTheme)),
               ],
             ),
+    );
+  }
+
+  PopupMenuItem<FileLayoutMode> _buildLayoutMenuItem(
+    FileLayoutMode mode,
+    AppTokens tokens,
+  ) {
+    final active = _layoutMode == mode;
+    return PopupMenuItem<FileLayoutMode>(
+      value: mode,
+      child: Row(
+        children: [
+          Icon(
+            mode.icon,
+            size: 18,
+            color: active ? tokens.accent : tokens.textSecondary,
+          ),
+          const SizedBox(width: AppSpacing.s),
+          Expanded(
+            child: Text(
+              mode.label,
+              style: TextStyle(
+                color: active ? tokens.accent : tokens.textPrimary,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+          ),
+          if (active) Icon(Icons.check_rounded, size: 16, color: tokens.accent),
+        ],
+      ),
     );
   }
 
@@ -1416,7 +1585,7 @@ class _FilesPageState extends State<FilesPage> {
 
   Widget _buildAnimatedFileArea(AppTokens tokens, TextTheme textTheme) {
     final currentKey = ValueKey<String>(
-      '${_searchMode ? 'search' : 'dir'}:$_currentPath',
+      '${_searchMode ? 'search' : 'dir'}:$_currentPath:${_layoutMode.storageKey}',
     );
     return ClipRect(
       child: AnimatedSwitcher(
@@ -1499,126 +1668,310 @@ class _FilesPageState extends State<FilesPage> {
         onRefresh: () => _searchMode
             ? _runSearch(_searchController.text)
             : _loadDirectory(_currentPath, direction: 0, forceRefresh: true),
-        child: ListView.separated(
-          padding: const EdgeInsets.fromLTRB(0, AppSpacing.xs, 0, 96),
-          itemCount: items.length,
-          separatorBuilder: (_, _) => Divider(
-            height: 1,
-            thickness: 0.8,
-            indent: 68,
-            color: tokens.borderHairline,
+        child: switch (_layoutMode) {
+          FileLayoutMode.list => _buildStandardList(items, tokens, textTheme),
+          FileLayoutMode.compact => _buildCompactList(items, tokens, textTheme),
+          FileLayoutMode.grid => _buildGridView(
+            items,
+            tokens,
+            textTheme,
+            large: false,
           ),
-          itemBuilder: (_, index) {
-            final entry = items[index];
-            final selected = _selectedPaths.contains(entry.path);
-            return InkWell(
-              key: ValueKey<String>(entry.path),
-              splashColor: tokens.accent.withValues(alpha: 0.08),
-              highlightColor: tokens.surfaceHover.withValues(alpha: 0.45),
-              onTap: () {
-                if (_inSelectionMode) {
-                  HapticFeedback.selectionClick();
-                  setState(() {
-                    if (selected) {
-                      _selectedPaths.remove(entry.path);
-                    } else {
-                      _selectedPaths.add(entry.path);
-                    }
-                  });
-                } else if (entry.isDir) {
-                  unawaited(_loadDirectory(entry.path, direction: 1));
-                } else {
-                  _openEntryPreview(entry);
-                }
-              },
-              onLongPress: () {
-                HapticFeedback.mediumImpact();
-                setState(() {
-                  if (selected) {
-                    _selectedPaths.remove(entry.path);
-                  } else {
-                    _selectedPaths.add(entry.path);
-                  }
-                });
-              },
-              child: AnimatedContainer(
-                duration: AppMotion.resolveDuration(context, AppMotion.fast),
-                height: 64,
-                color: selected ? tokens.accentSoftBg : Colors.transparent,
-                padding: const EdgeInsets.symmetric(horizontal: AppSpacing.l),
-                child: Row(
+          FileLayoutMode.largeGrid => _buildGridView(
+            items,
+            tokens,
+            textTheme,
+            large: true,
+          ),
+        },
+      ),
+    );
+  }
+
+  void _handleEntryTap(FileEntryDto entry, bool selected) {
+    if (_inSelectionMode) {
+      HapticFeedback.selectionClick();
+      setState(() {
+        if (selected) {
+          _selectedPaths.remove(entry.path);
+        } else {
+          _selectedPaths.add(entry.path);
+        }
+      });
+    } else if (entry.isDir) {
+      unawaited(_loadDirectory(entry.path, direction: 1));
+    } else {
+      _openEntryPreview(entry);
+    }
+  }
+
+  void _handleEntryLongPress(FileEntryDto entry, bool selected) {
+    HapticFeedback.mediumImpact();
+    setState(() {
+      if (selected) {
+        _selectedPaths.remove(entry.path);
+      } else {
+        _selectedPaths.add(entry.path);
+      }
+    });
+  }
+
+  Widget _buildStandardList(
+    List<FileEntryDto> items,
+    AppTokens tokens,
+    TextTheme textTheme,
+  ) {
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(0, AppSpacing.xs, 0, 96),
+      itemCount: items.length,
+      separatorBuilder: (_, _) => Divider(
+        height: 1,
+        thickness: 0.8,
+        indent: 68,
+        color: tokens.borderHairline,
+      ),
+      itemBuilder: (_, index) {
+        final entry = items[index];
+        final selected = _selectedPaths.contains(entry.path);
+        return InkWell(
+          key: ValueKey<String>(entry.path),
+          splashColor: tokens.accent.withValues(alpha: 0.08),
+          highlightColor: tokens.surfaceHover.withValues(alpha: 0.45),
+          onTap: () => _handleEntryTap(entry, selected),
+          onLongPress: () => _handleEntryLongPress(entry, selected),
+          child: AnimatedContainer(
+            duration: AppMotion.resolveDuration(context, AppMotion.fast),
+            height: 64,
+            color: selected ? tokens.accentSoftBg : Colors.transparent,
+            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.l),
+            child: Row(
+              children: [
+                Stack(
+                  alignment: Alignment.center,
                   children: [
-                    Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        FileTypeBadge(
-                          category: entry.category,
-                          isDir: entry.isDir,
-                          isEncrypted: entry.isEncrypted,
-                          size: 40,
-                        ),
-                        if (selected)
-                          Container(
-                            width: 40,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: tokens.accent,
-                              borderRadius: AppRadius.borderM,
-                            ),
-                            child: Icon(
-                              Icons.check_rounded,
-                              color: tokens.onAccent,
-                              size: 22,
-                            ),
-                          ),
-                      ],
+                    FileTypeBadge(
+                      category: entry.category,
+                      isDir: entry.isDir,
+                      isEncrypted: entry.isEncrypted,
+                      size: 40,
                     ),
-                    const SizedBox(width: AppSpacing.m),
-                    Expanded(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            entry.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: textTheme.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            entry.isDir
-                                ? AppFormatters.formatUnixSeconds(
-                                    entry.modifiedAt,
-                                  )
-                                : '${AppFormatters.formatBigBytes(entry.sizeBytes)} · ${AppFormatters.formatUnixSeconds(entry.modifiedAt)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: textTheme.labelSmall
-                                ?.copyWith(color: tokens.textDim)
-                                .tabular,
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (!_inSelectionMode)
-                      IconButton(
-                        tooltip: '更多操作',
-                        icon: Icon(
-                          Icons.more_vert_rounded,
-                          color: tokens.textSecondary,
+                    if (selected)
+                      Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: tokens.accent,
+                          borderRadius: AppRadius.borderM,
                         ),
-                        onPressed: () => unawaited(_showEntryActions(entry)),
+                        child: Icon(
+                          Icons.check_rounded,
+                          color: tokens.onAccent,
+                          size: 22,
+                        ),
                       ),
                   ],
                 ),
-              ),
+                const SizedBox(width: AppSpacing.m),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        entry.isDir
+                            ? AppFormatters.formatUnixSeconds(entry.modifiedAt)
+                            : '${AppFormatters.formatBigBytes(entry.sizeBytes)} · ${AppFormatters.formatUnixSeconds(entry.modifiedAt)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.labelSmall
+                            ?.copyWith(color: tokens.textDim)
+                            .tabular,
+                      ),
+                    ],
+                  ),
+                ),
+                if (!_inSelectionMode)
+                  IconButton(
+                    tooltip: '更多操作',
+                    icon: Icon(
+                      Icons.more_vert_rounded,
+                      color: tokens.textSecondary,
+                    ),
+                    onPressed: () => unawaited(_showEntryActions(entry)),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildCompactList(
+    List<FileEntryDto> items,
+    AppTokens tokens,
+    TextTheme textTheme,
+  ) {
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(0, AppSpacing.xs, 0, 96),
+      itemCount: items.length,
+      separatorBuilder: (_, _) => Divider(
+        height: 1,
+        thickness: 0.6,
+        indent: 56,
+        color: tokens.borderHairline,
+      ),
+      itemBuilder: (_, index) {
+        final entry = items[index];
+        final selected = _selectedPaths.contains(entry.path);
+        final trailingMeta = entry.isDir
+            ? AppFormatters.formatUnixSeconds(entry.modifiedAt).split(' ').first
+            : AppFormatters.formatBigBytes(entry.sizeBytes);
+        return InkWell(
+          key: ValueKey<String>(entry.path),
+          splashColor: tokens.accent.withValues(alpha: 0.08),
+          highlightColor: tokens.surfaceHover.withValues(alpha: 0.45),
+          onTap: () => _handleEntryTap(entry, selected),
+          onLongPress: () => _handleEntryLongPress(entry, selected),
+          child: AnimatedContainer(
+            duration: AppMotion.resolveDuration(context, AppMotion.fast),
+            height: 48,
+            color: selected ? tokens.accentSoftBg : Colors.transparent,
+            padding: const EdgeInsets.only(left: AppSpacing.l, right: 6),
+            child: Row(
+              children: [
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    FileTypeBadge(
+                      category: entry.category,
+                      isDir: entry.isDir,
+                      isEncrypted: entry.isEncrypted,
+                      size: 28,
+                    ),
+                    if (selected)
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: tokens.accent,
+                          borderRadius: AppRadius.borderS,
+                        ),
+                        child: Icon(
+                          Icons.check_rounded,
+                          color: tokens.onAccent,
+                          size: 16,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(width: AppSpacing.s),
+                Expanded(
+                  child: Text(
+                    entry.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: tokens.textPrimary,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: AppSpacing.s),
+                Text(
+                  trailingMeta,
+                  style: textTheme.labelSmall
+                      ?.copyWith(color: tokens.textDim, fontSize: 11)
+                      .tabular,
+                ),
+                if (!_inSelectionMode)
+                  SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      tooltip: '更多操作',
+                      icon: Icon(
+                        Icons.more_vert_rounded,
+                        size: 18,
+                        color: tokens.textSecondary,
+                      ),
+                      onPressed: () => unawaited(_showEntryActions(entry)),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildGridView(
+    List<FileEntryDto> items,
+    AppTokens tokens,
+    TextTheme textTheme, {
+    required bool large,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double width = constraints.maxWidth;
+        final int crossAxisCount = large
+            ? (width >= 600 ? (width / 210).floor().clamp(3, 5) : 2)
+            : (width < 340
+                  ? 2
+                  : width < 600
+                  ? 3
+                  : (width / 140).floor().clamp(4, 6));
+        final double aspectRatio = large ? 0.88 : 0.76;
+        final double spacing = large ? AppSpacing.m : AppSpacing.s;
+
+        return GridView.builder(
+          addAutomaticKeepAlives: false,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(300),
+          padding: const EdgeInsets.fromLTRB(
+            AppSpacing.l,
+            AppSpacing.s,
+            AppSpacing.l,
+            96,
+          ),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: crossAxisCount,
+            mainAxisSpacing: spacing,
+            crossAxisSpacing: spacing,
+            childAspectRatio: aspectRatio,
+          ),
+          itemCount: items.length,
+          itemBuilder: (_, index) {
+            final entry = items[index];
+            final selected = _selectedPaths.contains(entry.path);
+            final cached = _thumbCache[entry.fsId];
+            return FileGridCard(
+              key: ValueKey<String>(entry.path),
+              entry: entry,
+              large: large,
+              selected: selected,
+              inSelectionMode: _inSelectionMode,
+              dirEpoch: _dirEpoch,
+              cachedPath: cached?.path,
+              cachedIsLarge: cached?.isLarge ?? false,
+              onThumbLoaded: _onGridThumbLoaded,
+              onTap: () => _handleEntryTap(entry, selected),
+              onLongPress: () => _handleEntryLongPress(entry, selected),
+              onMoreTap: () => unawaited(_showEntryActions(entry)),
             );
           },
-        ),
-      ),
+        );
+      },
     );
   }
 }

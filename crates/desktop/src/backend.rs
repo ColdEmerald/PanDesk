@@ -58,6 +58,7 @@ use pandesk_core::SharedFileEntry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::TaskId;
+use pandesk_core::ThumbCacheKey;
 use pandesk_core::TransferSummary;
 use pandesk_core::TransferTask;
 use pandesk_core::UploadConfig;
@@ -66,6 +67,7 @@ use pandesk_core::VaultState;
 use pandesk_core::ZipPreviewEntry;
 use pandesk_core::decrypt_directory;
 use pandesk_core::decrypt_file;
+use pandesk_core::detect_image_format;
 use pandesk_core::encrypt_directory;
 use pandesk_core::encrypt_file;
 use pandesk_core::read_encrypted_original_name;
@@ -155,6 +157,13 @@ pub enum BackendCmd {
         mode: PreviewMode,
         /// 是否绕过本地磁盘缓存强制重新拉取。
         bypass_cache: bool,
+    },
+    /// 异步拉取并解码网格/大图布局缩略图。
+    LoadGridThumbnail {
+        /// 稳定缓存键。
+        key: ThumbCacheKey,
+        /// 文件条目快照。
+        entry: FileEntry,
     },
     /// 异步刷新本地预览磁盘缓存占用统计。
     RefreshCacheStats,
@@ -714,6 +723,13 @@ pub enum BackendEvent {
         is_original_request: bool,
         /// 脱敏错误消息。
         message: String,
+    },
+    /// 网格/大图缩略图解码完成。
+    GridThumbnailReady {
+        /// 稳定缓存键。
+        key: ThumbCacheKey,
+        /// 解码完成的渲染图像（`None` 表示跳过或降级为图标）。
+        image: Option<Arc<RenderImage>>,
     },
     /// Cookie 导入流程结束（无论成败均用于解除提交锁）。
     CookieImportFinished {
@@ -1795,6 +1811,33 @@ impl BackendRuntime {
                                                 .await;
                                         }
                                     }
+                                });
+                            }
+                            BackendCmd::LoadGridThumbnail { key, entry } => {
+                                let svc = Arc::clone(&service);
+                                let tx = event_tx.clone();
+                                tokio::spawn(async move {
+                                    let fetched =
+                                        svc.fetch_grid_thumbnail(&entry, key.bucket).await;
+                                    let image = match fetched {
+                                        Ok(Some(path)) => {
+                                            let max_edge = key.bucket.max_decode_edge();
+                                            tokio::task::spawn_blocking(move || {
+                                                let bytes = std::fs::read(&path).ok()?;
+                                                let format = detect_image_format(&bytes)?;
+                                                crate::image_decode::decode_preview_image(
+                                                    bytes, format, max_edge,
+                                                )
+                                                .ok()
+                                                .map(|d| d.image)
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        }
+                                        _ => None,
+                                    };
+                                    let _ = tx.send(BackendEvent::GridThumbnailReady { key, image }).await;
                                 });
                             }
                             BackendCmd::LoadPreview {

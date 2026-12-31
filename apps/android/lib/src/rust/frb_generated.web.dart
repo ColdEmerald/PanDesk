@@ -84,6 +84,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FilePreviewDto dco_decode_file_preview_dto(dynamic raw);
 
   @protected
+  GridThumbHitDto dco_decode_grid_thumb_hit_dto(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -100,6 +103,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FileEntryDto> dco_decode_list_file_entry_dto(dynamic raw);
+
+  @protected
+  List<GridThumbHitDto> dco_decode_list_grid_thumb_hit_dto(dynamic raw);
 
   @protected
   Uint64List dco_decode_list_prim_u_64_strict(dynamic raw);
@@ -260,6 +266,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FilePreviewDto sse_decode_file_preview_dto(SseDeserializer deserializer);
 
   @protected
+  GridThumbHitDto sse_decode_grid_thumb_hit_dto(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -280,6 +289,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FileEntryDto> sse_decode_list_file_entry_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<GridThumbHitDto> sse_decode_list_grid_thumb_hit_dto(
     SseDeserializer deserializer,
   );
 
@@ -473,6 +487,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_grid_thumb_hit_dto(
+    GridThumbHitDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -496,6 +516,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_file_entry_dto(
     List<FileEntryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_grid_thumb_hit_dto(
+    List<GridThumbHitDto> self,
     SseSerializer serializer,
   );
 

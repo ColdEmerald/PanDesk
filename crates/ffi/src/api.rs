@@ -18,6 +18,7 @@ use pandesk_core::ShareExpiry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::TaskId;
+use pandesk_core::ThumbBucket;
 use pandesk_core::VaultState;
 use uuid::Uuid;
 
@@ -31,6 +32,7 @@ use crate::dto::DocumentPreviewDto;
 use crate::dto::DocumentPreviewSessionDto;
 use crate::dto::FileEntryDto;
 use crate::dto::FilePreviewDto;
+use crate::dto::GridThumbHitDto;
 use crate::dto::MediaStreamDto;
 use crate::dto::MobileBootstrapDto;
 use crate::dto::MobileConfigDto;
@@ -889,6 +891,60 @@ pub async fn close_document_preview_session(token: String) -> Result<(), String>
     let backend = require_backend()?;
     backend.stream_proxy.close_preview_session(&token);
     Ok(())
+}
+
+/// 批量快速探测网格缩略图本地磁盘缓存（零网络请求，命中时 UI 首帧零闪烁直出）。
+pub async fn peek_grid_thumbnails(
+    entries: Vec<FileEntryDto>,
+    large_grid: bool,
+) -> Result<Vec<GridThumbHitDto>, String> {
+    let backend = require_backend()?;
+    let bucket = if large_grid {
+        ThumbBucket::LargeGrid
+    } else {
+        ThumbBucket::Grid
+    };
+    let auth = std::sync::Arc::clone(&backend.auth_service);
+    let hits = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for dto in &entries {
+            if let Ok(entry) = dto_to_file_entry(dto)
+                && let Some((path, hit_bucket)) = auth.peek_grid_thumbnail(&entry, bucket)
+            {
+                out.push(GridThumbHitDto {
+                    fs_id: entry.fs_id.get(),
+                    local_path: path.to_string_lossy().into_owned(),
+                    is_large: hit_bucket == ThumbBucket::LargeGrid,
+                });
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|_| "探测缩略图缓存任务异常中断".to_owned())?;
+    Ok(hits)
+}
+
+/// 异步拉取或命中单个文件的网格缩略图（内置 6 并发限流、singleflight 与负缓存）。
+pub async fn fetch_grid_thumbnail(
+    entry: FileEntryDto,
+    large_grid: bool,
+) -> Result<Option<String>, String> {
+    let backend = require_backend()?;
+    let bucket = if large_grid {
+        ThumbBucket::LargeGrid
+    } else {
+        ThumbBucket::Grid
+    };
+    let core_entry = dto_to_file_entry(&entry)?;
+    let auth = std::sync::Arc::clone(&backend.auth_service);
+    let res = backend
+        .rt
+        .spawn(async move { auth.fetch_grid_thumbnail(&core_entry, bucket).await })
+        .await
+        .map_err(|_| "拉取网格缩略图任务异常中断".to_owned())?
+        .map_err(|e| e.to_string())?;
+    Ok(res.map(|p| p.to_string_lossy().into_owned()))
 }
 
 fn parse_task_id(raw: &str) -> Result<TaskId, String> {

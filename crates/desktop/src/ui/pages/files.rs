@@ -10,10 +10,12 @@ use gpui_kit::IntoElement;
 use gpui_kit::MouseButton;
 use gpui_kit::MouseDownEvent;
 use gpui_kit::MouseMoveEvent;
+use gpui_kit::ObjectFit;
 use gpui_kit::ParentElement;
 use gpui_kit::SharedString;
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::Styled;
+use gpui_kit::StyledImage;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Disableable;
 use gpui_kit::component::Icon;
@@ -34,6 +36,9 @@ use pandesk_core::NavSection;
 use pandesk_core::ShareExpiry;
 use pandesk_core::SortField;
 use pandesk_core::SortOrder;
+use pandesk_core::ThumbBucket;
+use pandesk_core::ThumbStyle;
+use pandesk_core::classify_thumb_eligibility;
 use pandesk_core::format_share_copy_text;
 use pandesk_core::is_video_filename;
 
@@ -640,11 +645,29 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                         cx,
                     ),
                     segmented_item(
+                        "files-view-compact",
+                        "紧凑",
+                        view_mode == FileViewMode::Compact,
+                        |this: &mut PanDeskShell, _, cx| {
+                            this.set_file_view_mode(FileViewMode::Compact, cx);
+                        },
+                        cx,
+                    ),
+                    segmented_item(
                         "files-view-grid",
                         "网格",
                         view_mode == FileViewMode::Grid,
                         |this: &mut PanDeskShell, _, cx| {
                             this.set_file_view_mode(FileViewMode::Grid, cx);
+                        },
+                        cx,
+                    ),
+                    segmented_item(
+                        "files-view-large-grid",
+                        "大图",
+                        view_mode == FileViewMode::LargeGrid,
+                        |this: &mut PanDeskShell, _, cx| {
+                            this.set_file_view_mode(FileViewMode::LargeGrid, cx);
                         },
                         cx,
                     ),
@@ -992,7 +1015,16 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
             ),
             cx,
         )
-    } else if view_mode == FileViewMode::Grid {
+    } else if matches!(view_mode, FileViewMode::Grid | FileViewMode::LargeGrid) {
+        let is_large_grid = view_mode == FileViewMode::LargeGrid;
+        let thumb_bucket = if is_large_grid {
+            ThumbBucket::LargeGrid
+        } else {
+            ThumbBucket::Grid
+        };
+        let card_w = if is_large_grid { px(220.0) } else { px(164.0) };
+        let thumb_h = if is_large_grid { px(136.0) } else { px(102.0) };
+        let thumb_icon_size = if is_large_grid { px(52.0) } else { px(38.0) };
         let grid_cards: Vec<AnyElement> = filtered_indices
             .iter()
             .filter_map(|&orig_idx| {
@@ -1022,13 +1054,66 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                 } else {
                     cx.theme().border
                 };
+                let thumb_style = classify_thumb_eligibility(entry);
+                let thumb_img =
+                    thumb_style.and_then(|_| shell.lookup_grid_thumbnail(entry, thumb_bucket));
+                let media_stage: AnyElement = match (thumb_style, thumb_img) {
+                    (Some(ThumbStyle::MediaCover { is_video: vid }), Some(render_img)) => div()
+                        .relative()
+                        .w_full()
+                        .h(thumb_h)
+                        .rounded(radius::M)
+                        .overflow_hidden()
+                        .bg(cx.theme().muted)
+                        .child(img(render_img).size_full().object_fit(ObjectFit::Cover))
+                        .when(vid, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(6.0))
+                                    .bottom(px(6.0))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(radius::M)
+                                    .bg(gpui_kit::rgba(0x000000a8))
+                                    .text_size(font_size::MICRO)
+                                    .text_color(gpui_kit::white())
+                                    .child("▶"),
+                            )
+                        })
+                        .into_any_element(),
+                    (Some(ThumbStyle::DocumentPaper), Some(render_img)) => div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(thumb_h)
+                        .p(px(6.0))
+                        .rounded(radius::M)
+                        .overflow_hidden()
+                        .bg(cx.theme().muted)
+                        .child(img(render_img).size_full().object_fit(ObjectFit::Contain))
+                        .into_any_element(),
+                    _ => div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(thumb_h)
+                        .rounded(radius::M)
+                        .bg(cx.theme().muted)
+                        .child(img(icon_path).size(thumb_icon_size))
+                        .into_any_element(),
+                };
                 Some(
                     div()
                         .id(("files-grid-card", fs_id.get()))
                         .flex()
                         .flex_col()
-                        .w(px(164.0))
-                        .p(spacing::M)
+                        .w(card_w)
+                        .p(spacing::S)
                         .gap(spacing::S)
                         .rounded(radius::L)
                         .bg(card_bg)
@@ -1055,18 +1140,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                 );
                             }
                         }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .w_full()
-                                .h(px(64.0))
-                                .rounded(radius::M)
-                                .bg(cx.theme().muted)
-                                .child(img(icon_path).size(px(40.0))),
-                        )
+                        .child(media_stage)
                         .child(
                             div()
                                 .flex()
@@ -1176,6 +1250,16 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
             )
             .child(div().w(COL_ACTION_WIDTH).flex_shrink_0());
 
+        let is_compact = view_mode == FileViewMode::Compact;
+        let row_height = if is_compact {
+            px(30.0)
+        } else {
+            layout::FILE_ROW_HEIGHT
+        };
+        let row_icon_size = if is_compact { px(16.0) } else { px(20.0) };
+        let row_drag_py = if is_compact { px(2.0) } else { px(4.0) };
+        let sel_bar_top = if is_compact { px(6.0) } else { px(8.0) };
+        let sel_bar_h = if is_compact { px(14.0) } else { px(20.0) };
         let indices_for_list = filtered_indices;
         let list = uniform_list(
             "files-virtual-list",
@@ -1265,7 +1349,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .child(img(icon_path).size(px(20.0)).flex_shrink_0())
+                            .child(img(icon_path).size(row_icon_size).flex_shrink_0())
                             .child(
                                 div()
                                     .flex_1()
@@ -1320,7 +1404,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                     .max_w_full()
                                     .min_w_0()
                                     .gap(px(10.0))
-                                    .py(px(4.0))
+                                    .py(row_drag_py)
                                     .on_drag(
                                         DraggedFileEntry {
                                             entries: drag_entries,
@@ -1336,7 +1420,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                             })
                                         },
                                     )
-                                    .child(img(icon_path).size(px(20.0)).flex_shrink_0())
+                                    .child(img(icon_path).size(row_icon_size).flex_shrink_0())
                                     .child(
                                         div()
                                             .truncate()
@@ -1365,9 +1449,9 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                                 div()
                                     .absolute()
                                     .left_0()
-                                    .top(px(8.0))
+                                    .top(sel_bar_top)
                                     .w(px(2.5))
-                                    .h(px(20.0))
+                                    .h(sel_bar_h)
                                     .rounded(px(2.0))
                                     .bg(row_tokens.nav_indicator),
                             )
@@ -1466,7 +1550,7 @@ pub fn render_files_page(shell: &PanDeskShell, cx: &mut Context<PanDeskShell>) -
                     let row_outer = div()
                         .id(idx)
                         .w_full()
-                        .h(layout::FILE_ROW_HEIGHT)
+                        .h(row_height)
                         .px(px(ROW_OUTER_PX))
                         .py(px(1.0))
                         .cursor_pointer()

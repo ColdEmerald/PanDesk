@@ -552,6 +552,36 @@ class FilePreviewDto {
           message == other.message;
 }
 
+/// 网格缩略图磁盘缓存命中记录 DTO。
+class GridThumbHitDto {
+  /// 百度网盘唯一文件 ID。
+  final BigInt fsId;
+
+  /// 本地磁盘缓存图片绝对路径。
+  final String localPath;
+
+  /// 是否为高清大图档位（`c640_u480`）。
+  final bool isLarge;
+
+  const GridThumbHitDto({
+    required this.fsId,
+    required this.localPath,
+    required this.isLarge,
+  });
+
+  @override
+  int get hashCode => fsId.hashCode ^ localPath.hashCode ^ isLarge.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GridThumbHitDto &&
+          runtimeType == other.runtimeType &&
+          fsId == other.fsId &&
+          localPath == other.localPath &&
+          isLarge == other.isLarge;
+}
+
 /// 本地回环音视频流会话 DTO（直连 `LocalStreamProxy`，绝不含 Cookie）。
 class MediaStreamDto {
   /// 本地回环流地址（形如 `http://127.0.0.1:<port>/stream/<token>/<name>`）。

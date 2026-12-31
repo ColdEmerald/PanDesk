@@ -94,11 +94,14 @@ use pandesk_core::SortField;
 use pandesk_core::SortOrder;
 use pandesk_core::TaskId;
 use pandesk_core::ThemePreference;
+use pandesk_core::ThumbBucket;
+use pandesk_core::ThumbCacheKey;
 use pandesk_core::UndoStack;
 use pandesk_core::UndoableFileOp;
 use pandesk_core::VaultState;
 use pandesk_core::VipLevel;
 use pandesk_core::ZipPreviewEntry;
+use pandesk_core::classify_thumb_eligibility;
 use pandesk_core::default_exclude_patterns;
 use pandesk_core::fit_preview_box;
 use pandesk_core::is_video_filename;
@@ -245,8 +248,12 @@ pub enum FileViewMode {
     /// 紧凑 4 列虚拟化表格列表（默认）。
     #[default]
     List,
-    /// 多列大图标网格卡片视图。
+    /// 高密度单行紧凑列表。
+    Compact,
+    /// 多列图标网格卡片视图。
     Grid,
+    /// 宽幅大图卡片视图。
+    LargeGrid,
 }
 
 /// 文件列表空白区域拖拽框选（Marquee）状态。
@@ -360,6 +367,10 @@ pub struct PanDeskShell {
     preview_state: PreviewUiState,
     /// 近期预览结果的内存 LRU 缓存（按访问顺序，队尾最新）。
     preview_cache: VecDeque<CachedPreview>,
+    /// 网格/大图缩略图内存 LRU 缓存（上限 128 张）。
+    grid_thumb_cache: VecDeque<(ThumbCacheKey, Arc<RenderImage>)>,
+    grid_thumb_in_flight: HashSet<ThumbCacheKey>,
+    grid_thumb_failed: HashSet<ThumbCacheKey>,
     /// 是否打开大图灯箱预览覆盖层。
     lightbox_open: bool,
     /// 传输队列当前 Tab。
@@ -744,6 +755,9 @@ impl PanDeskShell {
             preview_generation: 0,
             preview_state: PreviewUiState::Idle,
             preview_cache: VecDeque::with_capacity(PREVIEW_CACHE_CAPACITY),
+            grid_thumb_cache: VecDeque::with_capacity(128),
+            grid_thumb_in_flight: HashSet::new(),
+            grid_thumb_failed: HashSet::new(),
             lightbox_open: false,
             transfer_tab: TransferTab::default(),
             download_speed_history: VecDeque::from(vec![0_u64; 36]),
@@ -1100,6 +1114,14 @@ impl PanDeskShell {
                 }
                 let count = listing.entries.len();
                 self.snapshot.files = listing.entries;
+                self.grid_thumb_in_flight.clear();
+                self.grid_thumb_failed.clear();
+                if matches!(
+                    self.file_view_mode,
+                    FileViewMode::Grid | FileViewMode::LargeGrid
+                ) {
+                    self.schedule_grid_thumbnails();
+                }
                 if silent {
                     let ordered: Vec<FsId> = self.snapshot.files.iter().map(|e| e.fs_id).collect();
                     self.selection.retain_existing(&ordered);
@@ -1476,6 +1498,18 @@ impl PanDeskShell {
                     self.inline_edit_error = Some(message);
                 } else {
                     self.notice = Some(message);
+                }
+            }
+            BackendEvent::GridThumbnailReady { key, image } => {
+                self.grid_thumb_in_flight.remove(&key);
+                if let Some(img) = image {
+                    self.grid_thumb_cache.retain(|(k, _)| k != &key);
+                    if self.grid_thumb_cache.len() >= 128 {
+                        let _ = self.grid_thumb_cache.pop_front();
+                    }
+                    self.grid_thumb_cache.push_back((key, img));
+                } else {
+                    self.grid_thumb_failed.insert(key);
                 }
             }
             BackendEvent::PreviewLoaded {
@@ -2792,15 +2826,84 @@ impl PanDeskShell {
     pub fn set_file_category_filter(&mut self, filter: FileCategoryFilter, cx: &mut Context<Self>) {
         if self.file_category_filter != filter {
             self.file_category_filter = filter;
+            if matches!(
+                self.file_view_mode,
+                FileViewMode::Grid | FileViewMode::LargeGrid
+            ) {
+                self.schedule_grid_thumbnails();
+            }
             cx.notify();
         }
     }
 
-    /// 切换「全部文件」页列表 / 网格视图模式。
+    /// 切换「全部文件」页列表 / 紧凑 / 网格 / 大图视图模式。
     pub fn set_file_view_mode(&mut self, mode: FileViewMode, cx: &mut Context<Self>) {
         if self.file_view_mode != mode {
             self.file_view_mode = mode;
+            if matches!(mode, FileViewMode::Grid | FileViewMode::LargeGrid) {
+                self.schedule_grid_thumbnails();
+            }
             cx.notify();
+        }
+    }
+
+    /// 查询网格/大图缩略图内存缓存（大图未命中时允许临时返回同文件网格缓存避免闪烁）。
+    #[must_use]
+    pub fn lookup_grid_thumbnail(
+        &self,
+        entry: &FileEntry,
+        bucket: ThumbBucket,
+    ) -> Option<Arc<RenderImage>> {
+        classify_thumb_eligibility(entry)?;
+        let key = ThumbCacheKey::from_entry(entry, bucket);
+        if let Some((_, img)) = self.grid_thumb_cache.iter().find(|(k, _)| k == &key) {
+            return Some(Arc::clone(img));
+        }
+        let alt_bucket = match bucket {
+            ThumbBucket::Grid => ThumbBucket::LargeGrid,
+            ThumbBucket::LargeGrid => ThumbBucket::Grid,
+        };
+        let alt_key = ThumbCacheKey {
+            bucket: alt_bucket,
+            ..key
+        };
+        self.grid_thumb_cache
+            .iter()
+            .find(|(k, _)| k == &alt_key)
+            .map(|(_, img)| Arc::clone(img))
+    }
+
+    /// 批量预调度当前可见分类下的网格/大图缩略图加载（最多 80 张，后端 6 并发限流）。
+    fn schedule_grid_thumbnails(&mut self) {
+        let bucket = match self.file_view_mode {
+            FileViewMode::LargeGrid => ThumbBucket::LargeGrid,
+            FileViewMode::Grid => ThumbBucket::Grid,
+            FileViewMode::List | FileViewMode::Compact => return,
+        };
+        let indices = self.filtered_file_indices();
+        let mut scheduled = 0_usize;
+        for orig_idx in indices {
+            if scheduled >= 80 {
+                break;
+            }
+            let Some(entry) = self.snapshot.files.get(orig_idx).cloned() else {
+                continue;
+            };
+            if classify_thumb_eligibility(&entry).is_none() {
+                continue;
+            }
+            let key = ThumbCacheKey::from_entry(&entry, bucket);
+            if self.grid_thumb_cache.iter().any(|(k, _)| k == &key)
+                || self.grid_thumb_in_flight.contains(&key)
+                || self.grid_thumb_failed.contains(&key)
+            {
+                continue;
+            }
+            self.grid_thumb_in_flight.insert(key);
+            let _ = self
+                .backend
+                .send(BackendCmd::LoadGridThumbnail { key, entry });
+            scheduled += 1;
         }
     }
 

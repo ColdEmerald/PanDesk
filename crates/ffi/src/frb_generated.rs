@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1601112660;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -798955675;
 
 // Section: executor
 
@@ -626,6 +626,44 @@ fn wire__crate__api__enqueue_upload_files_impl(
                         let output_ok =
                             crate::api::enqueue_upload_files(api_local_paths, api_remote_dir)
                                 .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__fetch_grid_thumbnail_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "fetch_grid_thumbnail",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_entry = <crate::dto::FileEntryDto>::sse_decode(&mut deserializer);
+            let api_large_grid = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::fetch_grid_thumbnail(api_entry, api_large_grid).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1233,6 +1271,44 @@ fn wire__crate__api__pause_transfer_impl(
                 transform_result_sse::<_, String>(
                     (move || async move {
                         let output_ok = crate::api::pause_transfer(api_task_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__peek_grid_thumbnails_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "peek_grid_thumbnails",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_entries = <Vec<crate::dto::FileEntryDto>>::sse_decode(&mut deserializer);
+            let api_large_grid = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::peek_grid_thumbnails(api_entries, api_large_grid).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2279,6 +2355,20 @@ impl SseDecode for crate::dto::FilePreviewDto {
     }
 }
 
+impl SseDecode for crate::dto::GridThumbHitDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_fsId = <u64>::sse_decode(deserializer);
+        let mut var_localPath = <String>::sse_decode(deserializer);
+        let mut var_isLarge = <bool>::sse_decode(deserializer);
+        return crate::dto::GridThumbHitDto {
+            fs_id: var_fsId,
+            local_path: var_localPath,
+            is_large: var_isLarge,
+        };
+    }
+}
+
 impl SseDecode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2336,6 +2426,18 @@ impl SseDecode for Vec<crate::dto::FileEntryDto> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::dto::FileEntryDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::dto::GridThumbHitDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::dto::GridThumbHitDto>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -2800,48 +2902,50 @@ fn pde_ffi_dispatcher_primary_impl(
         14 => wire__crate__api__delete_recycle_entries_impl(port, ptr, rust_vec_len, data_len),
         15 => wire__crate__api__enqueue_download_impl(port, ptr, rust_vec_len, data_len),
         16 => wire__crate__api__enqueue_upload_files_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__get_accounts_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__get_app_config_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__get_vault_state_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__init_backend_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__init_or_unlock_vault_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__list_cloud_dl_tasks_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__list_directory_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__list_my_shares_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__list_recycle_bin_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__list_share_subdir_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__list_transfers_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__lock_vault_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__login_with_cookie_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__move_entries_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__pause_all_transfers_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__pause_transfer_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__poll_qr_status_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__prepare_cloud_pdf_preview_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__prepare_preview_file_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__preview_file_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__refresh_active_quota_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__register_document_preview_session_impl(
+        17 => wire__crate__api__fetch_grid_thumbnail_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__get_accounts_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__get_app_config_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__get_vault_state_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__init_backend_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__init_or_unlock_vault_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__list_cloud_dl_tasks_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__list_directory_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__list_my_shares_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__list_recycle_bin_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__list_share_subdir_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__list_transfers_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__lock_vault_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__login_with_cookie_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__move_entries_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__pause_all_transfers_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__pause_transfer_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__peek_grid_thumbnails_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__poll_qr_status_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__prepare_cloud_pdf_preview_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__prepare_preview_file_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__preview_file_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__refresh_active_quota_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__register_document_preview_session_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        40 => wire__crate__api__register_media_stream_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__rename_entry_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__render_document_preview_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__resolve_share_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__restore_recycle_entries_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__resume_all_transfers_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__resume_transfer_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__revoke_media_stream_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__run_daily_tasks_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__save_share_files_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__search_files_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__start_qr_login_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__switch_account_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__update_app_config_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__register_media_stream_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__rename_entry_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__render_document_preview_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__resolve_share_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__restore_recycle_entries_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__resume_all_transfers_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__resume_transfer_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__revoke_media_stream_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__run_daily_tasks_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__save_share_files_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__search_files_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__start_qr_login_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__switch_account_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__update_app_config_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2854,7 +2958,7 @@ fn pde_ffi_dispatcher_sync_impl(
 ) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        19 => wire__crate__api__get_core_info_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__get_core_info_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3098,6 +3202,25 @@ impl flutter_rust_bridge::IntoDart for crate::dto::FilePreviewDto {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::FilePreviewDto {}
 impl flutter_rust_bridge::IntoIntoDart<crate::dto::FilePreviewDto> for crate::dto::FilePreviewDto {
     fn into_into_dart(self) -> crate::dto::FilePreviewDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::dto::GridThumbHitDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.fs_id.into_into_dart().into_dart(),
+            self.local_path.into_into_dart().into_dart(),
+            self.is_large.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::dto::GridThumbHitDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::dto::GridThumbHitDto>
+    for crate::dto::GridThumbHitDto
+{
+    fn into_into_dart(self) -> crate::dto::GridThumbHitDto {
         self
     }
 }
@@ -3568,6 +3691,15 @@ impl SseEncode for crate::dto::FilePreviewDto {
     }
 }
 
+impl SseEncode for crate::dto::GridThumbHitDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.fs_id, serializer);
+        <String>::sse_encode(self.local_path, serializer);
+        <bool>::sse_encode(self.is_large, serializer);
+    }
+}
+
 impl SseEncode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3618,6 +3750,16 @@ impl SseEncode for Vec<crate::dto::FileEntryDto> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::dto::FileEntryDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::dto::GridThumbHitDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::dto::GridThumbHitDto>::sse_encode(item, serializer);
         }
     }
 }

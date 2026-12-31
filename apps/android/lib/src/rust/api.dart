@@ -319,3 +319,21 @@ Future<DocumentPreviewSessionDto> registerDocumentPreviewSession({
 /// 销毁指定的文档预览会话并清理临时解出的图片目录。
 Future<void> closeDocumentPreviewSession({required String token}) =>
     RustLib.instance.api.crateApiCloseDocumentPreviewSession(token: token);
+
+/// 批量快速探测网格缩略图本地磁盘缓存（零网络请求，命中时 UI 首帧零闪烁直出）。
+Future<List<GridThumbHitDto>> peekGridThumbnails({
+  required List<FileEntryDto> entries,
+  required bool largeGrid,
+}) => RustLib.instance.api.crateApiPeekGridThumbnails(
+  entries: entries,
+  largeGrid: largeGrid,
+);
+
+/// 异步拉取或命中单个文件的网格缩略图（内置 6 并发限流、singleflight 与负缓存）。
+Future<String?> fetchGridThumbnail({
+  required FileEntryDto entry,
+  required bool largeGrid,
+}) => RustLib.instance.api.crateApiFetchGridThumbnail(
+  entry: entry,
+  largeGrid: largeGrid,
+);

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pandesk_android/app/theme/app_theme.dart';
 import 'package:pandesk_android/app/theme/app_tokens.dart';
 import 'package:pandesk_android/core/formatters.dart';
+import 'package:pandesk_android/features/files/presentation/files_page.dart';
 
 void main() {
   group('AppFormatters', () {
@@ -36,6 +37,17 @@ void main() {
       expect(darkTokens.accent, const Color(0xFF4F8EF7));
       expect(lightTokens!.canvas, const Color(0xFFF1F3F6));
       expect(lightTokens.accent, const Color(0xFF3B7DF0));
+    });
+  });
+
+  group('FileLayoutMode', () {
+    test('roundtrips all layout storage keys and falls back to list', () {
+      for (final mode in FileLayoutMode.values) {
+        expect(FileLayoutMode.fromStorageKey(mode.storageKey), mode);
+      }
+      expect(FileLayoutMode.fromStorageKey(null), FileLayoutMode.list);
+      expect(FileLayoutMode.fromStorageKey('unknown'), FileLayoutMode.list);
+      expect(FileLayoutMode.fromStorageKey('  grid  '), FileLayoutMode.grid);
     });
   });
 }
