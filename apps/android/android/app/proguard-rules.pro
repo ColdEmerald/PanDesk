@@ -2,3 +2,9 @@
 -keep class com.pandesk.** { *; }
 -keep class net.java.dev.jna.** { *; }
 -dontwarn net.java.dev.jna.**
+
+# 保留 media_kit / libmpv Android JNI 与反射桥接类
+-keep class com.alexmercerind.** { *; }
+-keepclassmembers class io.flutter.embedding.engine.FlutterEngine {
+  private io.flutter.embedding.engine.FlutterJNI flutterJNI;
+}

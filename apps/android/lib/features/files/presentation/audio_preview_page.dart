@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:video_player/video_player.dart';
+import 'package:media_kit/media_kit.dart';
 
 import '../../../app/app_controller.dart';
 import '../../../app/theme/app_tokens.dart';
@@ -11,7 +11,7 @@ import '../../../core/formatters.dart';
 import '../../../src/rust/api.dart' as rust_api;
 import '../../../src/rust/dto.dart';
 import 'video_player/episode_sorter.dart';
-import 'video_player/player_center_controls.dart';
+import 'video_player/player_icons.dart';
 
 enum _AudioPlayMode {
   sequential,
@@ -52,7 +52,7 @@ enum _AudioPlayMode {
   }
 }
 
-/// 增强版音频在线流播页（8 档倍速、±15s、自然排序选集、顺序/单曲/随机、定时关闭）。
+/// 增强版音频在线流播页（基于 `media_kit` / `libmpv`，支持全格式无损解码、8 档倍速、±15s 精致矢量按钮、定时关闭）。
 class AudioPreviewPage extends StatefulWidget {
   const AudioPreviewPage({
     super.key,
@@ -86,14 +86,23 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
   late String _currentPath;
   final math.Random _rng = math.Random();
 
-  VideoPlayerController? _audioCtrl;
+  late final Player _player;
+  final List<StreamSubscription<dynamic>> _subs =
+      <StreamSubscription<dynamic>>[];
+  final ValueNotifier<({Duration position, Duration duration})> _progress =
+      ValueNotifier<({Duration position, Duration duration})>((
+        position: Duration.zero,
+        duration: Duration.zero,
+      ));
+
   String? _streamToken;
+  int _openSeq = 0;
   bool _loading = true;
+  bool _isPlaying = false;
   String? _error;
   double _speed = 1.0;
   _AudioPlayMode _playMode = _AudioPlayMode.sequential;
   bool _completionHandled = false;
-  bool _lastIsPlaying = false;
 
   Timer? _sleepTimer;
   Timer? _sleepTick;
@@ -118,38 +127,91 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
     final safeInit = widget.initialIndex.clamp(0, widget.playlist.length - 1);
     _currentPath = widget.playlist[safeInit].path;
     _tracks = sortEpisodesNaturally(widget.playlist);
+    _player = Player(
+      configuration: const PlayerConfiguration(
+        logLevel: MPVLogLevel.warn,
+        bufferSize: 16 * 1024 * 1024,
+      ),
+    );
+    _bindStreams();
     unawaited(_openByPath(_currentPath));
+  }
+
+  void _bindStreams() {
+    _subs.add(
+      _player.stream.position.listen((pos) {
+        if (!mounted) return;
+        _progress.value = (position: pos, duration: _progress.value.duration);
+      }),
+    );
+    _subs.add(
+      _player.stream.duration.listen((dur) {
+        if (!mounted) return;
+        _progress.value = (position: _progress.value.position, duration: dur);
+      }),
+    );
+    _subs.add(
+      _player.stream.playing.listen((playing) {
+        if (!mounted || playing == _isPlaying) return;
+        setState(() {
+          _isPlaying = playing;
+          if (playing) _completionHandled = false;
+        });
+      }),
+    );
+    _subs.add(
+      _player.stream.completed.listen((completed) {
+        if (!mounted || !completed || _completionHandled) return;
+        _completionHandled = true;
+        if (_playMode != _AudioPlayMode.singleLoop && _tracks.length > 1) {
+          _playNext();
+        }
+      }),
+    );
+    _subs.add(
+      _player.stream.error.listen((errMsg) {
+        if (!mounted || errMsg.trim().isEmpty) return;
+        final lower = errMsg.toLowerCase();
+        if (lower.contains('failed to open') ||
+            lower.contains('unsupported') ||
+            lower.contains('http error')) {
+          setState(() {
+            _loading = false;
+            _error = '加载音频失败：$errMsg';
+          });
+        }
+      }),
+    );
   }
 
   @override
   void dispose() {
     _sleepTimer?.cancel();
     _sleepTick?.cancel();
-    unawaited(_release());
-    super.dispose();
-  }
-
-  Future<void> _release() async {
-    final ctrl = _audioCtrl;
-    _audioCtrl = null;
-    if (ctrl != null) {
-      ctrl.removeListener(_onTick);
-      await ctrl.pause();
-      await ctrl.dispose();
+    for (final s in _subs) {
+      unawaited(s.cancel());
     }
+    _subs.clear();
+    _progress.dispose();
     final tok = _streamToken;
     _streamToken = null;
     if (tok != null) {
       unawaited(rust_api.revokeMediaStream(token: tok).catchError((_) {}));
     }
+    unawaited(_player.dispose());
+    super.dispose();
   }
 
   Future<void> _openByPath(String path) async {
+    final seq = ++_openSeq;
+    final prevToken = _streamToken;
+    _streamToken = null;
     setState(() {
       _currentPath = path;
       _loading = true;
       _error = null;
       _completionHandled = false;
+      _progress.value = (position: Duration.zero, duration: Duration.zero);
     });
     final entry = _currentEntry;
     final streamFuture = rust_api.registerMediaStream(
@@ -157,59 +219,35 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
       fileName: entry.name,
       sizeBytes: entry.sizeBytes > BigInt.zero ? entry.sizeBytes : null,
     );
-    await _release();
+    if (prevToken != null) {
+      unawaited(
+        rust_api.revokeMediaStream(token: prevToken).catchError((_) {}),
+      );
+    }
     try {
       final stream = await streamFuture;
-      if (!mounted) {
-        unawaited(rust_api.revokeMediaStream(token: stream.token));
+      if (!mounted || seq != _openSeq) {
+        unawaited(
+          rust_api.revokeMediaStream(token: stream.token).catchError((_) {}),
+        );
         return;
       }
       _streamToken = stream.token;
-      final ctrl = VideoPlayerController.networkUrl(
-        Uri.parse(stream.streamUrl),
-        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+      await _player.setPlaylistMode(
+        _playMode == _AudioPlayMode.singleLoop
+            ? PlaylistMode.single
+            : PlaylistMode.none,
       );
-      _audioCtrl = ctrl;
-      await ctrl.initialize();
-      if (!mounted || _audioCtrl != ctrl) {
-        await ctrl.dispose();
-        return;
-      }
-      await ctrl.setLooping(_playMode == _AudioPlayMode.singleLoop);
-      await ctrl.setPlaybackSpeed(_speed);
-      await ctrl.play();
-      _lastIsPlaying = ctrl.value.isPlaying;
-      ctrl.addListener(_onTick);
+      await _player.setRate(_speed);
+      await _player.open(Media(stream.streamUrl), play: true);
+      if (!mounted || seq != _openSeq) return;
       setState(() => _loading = false);
     } catch (err) {
-      if (!mounted) return;
+      if (!mounted || seq != _openSeq) return;
       setState(() {
         _loading = false;
         _error = '加载音频失败：$err';
       });
-    }
-  }
-
-  void _onTick() {
-    if (!mounted) return;
-    final ctrl = _audioCtrl;
-    if (ctrl == null) return;
-    final val = ctrl.value;
-    if (val.isPlaying != _lastIsPlaying) {
-      _lastIsPlaying = val.isPlaying;
-      if (val.isPlaying) _completionHandled = false;
-      setState(() {});
-    }
-    final dur = val.duration;
-    final pos = val.position;
-    if (dur > Duration.zero &&
-        pos >= dur - const Duration(milliseconds: 350) &&
-        !val.isPlaying &&
-        !_completionHandled) {
-      _completionHandled = true;
-      if (_playMode != _AudioPlayMode.singleLoop && _tracks.length > 1) {
-        _playNext();
-      }
     }
   }
 
@@ -234,14 +272,15 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
   }
 
   void _seekBy(int deltaSeconds) {
-    final ctrl = _audioCtrl;
-    if (ctrl == null || !ctrl.value.isInitialized) return;
-    final dur = ctrl.value.duration;
+    final dur = _progress.value.duration;
     if (dur <= Duration.zero) return;
-    final nextMs = (ctrl.value.position.inMilliseconds + deltaSeconds * 1000)
-        .clamp(0, dur.inMilliseconds);
+    final nextMs =
+        (_progress.value.position.inMilliseconds + deltaSeconds * 1000).clamp(
+          0,
+          dur.inMilliseconds,
+        );
     HapticFeedback.selectionClick();
-    unawaited(ctrl.seekTo(Duration(milliseconds: nextMs)));
+    unawaited(_player.seek(Duration(milliseconds: nextMs)));
   }
 
   void _setSleepMinutes(int minutes) {
@@ -274,7 +313,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
     });
     _sleepTimer = Timer(Duration(minutes: minutes), () {
       _sleepTick?.cancel();
-      unawaited(_audioCtrl?.pause());
+      unawaited(_player.pause());
       if (mounted) {
         setState(() {
           _sleepEndAt = null;
@@ -326,7 +365,7 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
                       onTap: () {
                         Navigator.of(ctx).pop();
                         setState(() => _speed = s);
-                        unawaited(_audioCtrl?.setPlaybackSpeed(s));
+                        unawaited(_player.setRate(s));
                       },
                       child: Center(
                         child: Text(
@@ -436,7 +475,6 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     final textTheme = Theme.of(context).textTheme;
-    final ctrl = _audioCtrl;
 
     return Scaffold(
       appBar: AppBar(
@@ -538,93 +576,90 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
                 ),
               ],
               const Spacer(),
-              if (ctrl != null)
-                ValueListenableBuilder<VideoPlayerValue>(
-                  valueListenable: ctrl,
-                  builder: (_, val, _) {
-                    final dur = val.duration;
-                    final pos = val.position;
-                    final playing = val.isPlaying;
-                    return Column(
-                      children: [
-                        if (dur > Duration.zero)
-                          Slider(
-                            value: pos.inMilliseconds
-                                .clamp(0, dur.inMilliseconds)
-                                .toDouble(),
-                            max: dur.inMilliseconds.toDouble(),
-                            onChanged: (v) => unawaited(
-                              ctrl.seekTo(Duration(milliseconds: v.round())),
+              ValueListenableBuilder<({Duration position, Duration duration})>(
+                valueListenable: _progress,
+                builder: (_, prog, _) {
+                  final dur = prog.duration;
+                  final pos = prog.position;
+                  final ready = !_loading && dur > Duration.zero;
+                  return Column(
+                    children: [
+                      if (dur > Duration.zero)
+                        Slider(
+                          value: pos.inMilliseconds
+                              .clamp(0, dur.inMilliseconds)
+                              .toDouble(),
+                          max: dur.inMilliseconds.toDouble(),
+                          onChanged: (v) => unawaited(
+                            _player.seek(Duration(milliseconds: v.round())),
+                          ),
+                        ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(_fmt(pos), style: textTheme.labelSmall?.tabular),
+                          Text(_fmt(dur), style: textTheme.labelSmall?.tabular),
+                        ],
+                      ),
+                      const SizedBox(height: AppSpacing.l),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: [
+                          IconButton(
+                            tooltip: '上一首',
+                            iconSize: 30,
+                            onPressed: _tracks.length > 1 ? _playPrev : null,
+                            icon: const Icon(Icons.skip_previous_rounded),
+                          ),
+                          SeekSecondsButton(
+                            isForward: false,
+                            size: 32,
+                            hitSize: 48,
+                            enabled: ready,
+                            color: tokens.textPrimary,
+                            withShadow: false,
+                            onTap: () => _seekBy(-15),
+                          ),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              shape: const CircleBorder(),
+                              minimumSize: const Size(64, 64),
+                            ),
+                            onPressed: () {
+                              if (_isPlaying) {
+                                unawaited(_player.pause());
+                              } else {
+                                unawaited(_player.play());
+                              }
+                            },
+                            child: MorphingPlayPauseIcon(
+                              isPlaying: _isPlaying,
+                              size: 28,
+                              color: tokens.onAccent,
+                              withShadow: false,
                             ),
                           ),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              _fmt(pos),
-                              style: textTheme.labelSmall?.tabular,
-                            ),
-                            Text(
-                              _fmt(dur),
-                              style: textTheme.labelSmall?.tabular,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: AppSpacing.l),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                          children: [
-                            IconButton(
-                              tooltip: '上一首',
-                              iconSize: 30,
-                              onPressed: _tracks.length > 1 ? _playPrev : null,
-                              icon: const Icon(Icons.skip_previous_rounded),
-                            ),
-                            Skip15Button(
-                              isForward: false,
-                              size: 44,
-                              iconSize: 24,
-                              enabled: val.isInitialized,
-                              onTap: () => _seekBy(-15),
-                            ),
-                            FilledButton(
-                              style: FilledButton.styleFrom(
-                                shape: const CircleBorder(),
-                                minimumSize: const Size(64, 64),
-                              ),
-                              onPressed: () {
-                                if (playing) {
-                                  unawaited(ctrl.pause());
-                                } else {
-                                  unawaited(ctrl.play());
-                                }
-                              },
-                              child: Icon(
-                                playing
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                size: 32,
-                              ),
-                            ),
-                            Skip15Button(
-                              isForward: true,
-                              size: 44,
-                              iconSize: 24,
-                              enabled: val.isInitialized,
-                              onTap: () => _seekBy(15),
-                            ),
-                            IconButton(
-                              tooltip: '下一首',
-                              iconSize: 30,
-                              onPressed: _tracks.length > 1 ? _playNext : null,
-                              icon: const Icon(Icons.skip_next_rounded),
-                            ),
-                          ],
-                        ),
-                      ],
-                    );
-                  },
-                ),
+                          SeekSecondsButton(
+                            isForward: true,
+                            size: 32,
+                            hitSize: 48,
+                            enabled: ready,
+                            color: tokens.textPrimary,
+                            withShadow: false,
+                            onTap: () => _seekBy(15),
+                          ),
+                          IconButton(
+                            tooltip: '下一首',
+                            iconSize: 30,
+                            onPressed: _tracks.length > 1 ? _playNext : null,
+                            icon: const Icon(Icons.skip_next_rounded),
+                          ),
+                        ],
+                      ),
+                    ],
+                  );
+                },
+              ),
               const SizedBox(height: AppSpacing.l),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -634,8 +669,10 @@ class _AudioPreviewPageState extends State<AudioPreviewPage> {
                       final next = _playMode.next;
                       setState(() => _playMode = next);
                       unawaited(
-                        _audioCtrl?.setLooping(
-                          next == _AudioPlayMode.singleLoop,
+                        _player.setPlaylistMode(
+                          next == _AudioPlayMode.singleLoop
+                              ? PlaylistMode.single
+                              : PlaylistMode.none,
                         ),
                       );
                     },

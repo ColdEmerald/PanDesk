@@ -39,14 +39,15 @@
 
   .hidden { opacity: 0 !important; pointer-events: none !important; }
 
-  /* 顶栏 */
+  /* 顶栏（三段式自然透明渐变暗幕） */
   .topbar {
     position: absolute; top: 0; left: 0; right: 0; z-index: 4;
-    padding: 14px 18px 28px;
-    background: linear-gradient(180deg, rgba(8, 14, 23, 0.88) 0%, transparent 100%);
+    padding: 14px 18px 34px;
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.28) 55%, transparent 100%);
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    transition: opacity .2s ease;
+    transition: opacity .2s cubic-bezier(0.22, 1, 0.36, 1), transform .2s cubic-bezier(0.22, 1, 0.36, 1);
   }
+  .topbar.hidden { transform: translateY(-6px); }
   .topbar .title {
     font-size: 14px; font-weight: 600;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -60,77 +61,91 @@
     white-space: nowrap;
   }
 
-  /* 中心三键播控组（左 -15s — 中 播放/暂停 — 右 +15s） */
+  /* 中心三键播控组（无框悬浮 -15s — 克制毛玻璃播放/暂停 — 无框悬浮 +15s） */
   #center-controls {
     position: absolute; top: 50%; left: 50%; z-index: 3;
     transform: translate(-50%, -50%);
-    display: flex; align-items: center; gap: 72px;
-    transition: opacity .18s ease;
+    display: flex; align-items: center; gap: 76px;
+    transition: opacity .18s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .circle-btn {
-    border-radius: 50%;
-    background: rgba(9, 17, 28, 0.60);
-    border: 1px solid rgba(255, 255, 255, 0.18);
+  .center-play-btn {
+    width: 60px; height: 60px; border-radius: 50%;
+    background: rgba(0, 0, 0, 0.28);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     color: #fff;
     display: inline-flex; align-items: center; justify-content: center;
     cursor: pointer; padding: 0; position: relative;
-    transition: transform .12s ease, background .15s ease, border-color .15s ease;
+    transition: transform .12s cubic-bezier(0.22, 1, 0.36, 1), background .15s ease;
   }
-  .circle-btn:hover {
-    background: rgba(15, 28, 46, 0.78);
-    border-color: rgba(255, 255, 255, 0.34);
+  .center-play-btn:hover { background: rgba(0, 0, 0, 0.40); }
+  .center-play-btn:active { transform: scale(0.90); }
+  .skip-float-btn {
+    width: 52px; height: 52px; border-radius: 50%;
+    background: transparent !important; border: none !important;
+    color: rgba(255, 255, 255, 0.95);
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; padding: 0; position: relative;
+    filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.55));
+    transition: transform .16s cubic-bezier(0.22, 1, 0.36, 1), opacity .15s ease;
   }
-  .circle-btn:active { transform: scale(0.90); }
-  .circle-play { width: 64px; height: 64px; border-width: 1.2px; }
-  .circle-skip { width: 48px; height: 48px; }
+  .skip-float-btn:hover { background: transparent !important; border: none !important; opacity: 1; transform: scale(1.06); }
+  .skip-float-btn:active { transform: scale(0.88); }
+  .skip-float-btn svg { transition: transform .26s cubic-bezier(0.22, 1, 0.36, 1); }
+  .skip-float-btn.spin-back svg { animation: skipBackTurn .28s cubic-bezier(0.22, 1, 0.36, 1); }
+  .skip-float-btn.spin-fwd svg { animation: skipFwdTurn .28s cubic-bezier(0.22, 1, 0.36, 1); }
+  @keyframes skipBackTurn { 0% { transform: rotate(0deg); } 45% { transform: rotate(-24deg); } 100% { transform: rotate(0deg); } }
+  @keyframes skipFwdTurn { 0% { transform: rotate(0deg); } 45% { transform: rotate(24deg); } 100% { transform: rotate(0deg); } }
   .skip-num {
     position: absolute; top: 53%; left: 50%; transform: translate(-50%, -50%);
-    font-size: 10px; font-weight: 800; line-height: 1;
+    font-size: 11px; font-weight: 600; line-height: 1; letter-spacing: -0.3px;
     font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
     pointer-events: none;
   }
   .spinner {
-    width: 26px; height: 26px;
-    border: 2.5px solid rgba(56, 189, 248, 0.25);
-    border-top-color: var(--accent);
+    width: 24px; height: 24px;
+    border: 2.2px solid rgba(255, 255, 255, 0.24);
+    border-top-color: #fff;
     border-radius: 50%;
     animation: spin .8s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* 顶部居中 ±15s 累加胶囊 */
+  /* 顶部居中轻盈磨砂胶囊 HUD（统一收口 ±15s 与状态提示，绝不遮挡画面中央） */
   #skip-hud {
-    position: absolute; top: 58px; left: 50%; z-index: 5;
+    position: absolute; top: 56px; left: 50%; z-index: 5;
     transform: translateX(-50%);
-    height: 32px; padding: 0 12px;
+    height: 34px; padding: 0 14px;
     display: inline-flex; align-items: center; gap: 6px;
     border-radius: 999px;
-    background: rgba(9, 17, 28, 0.86);
-    border: 1px solid var(--accent-border);
+    background: rgba(11, 17, 26, 0.68);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     font-size: 12.5px; font-weight: 600;
     font-variant-numeric: tabular-nums;
     opacity: 0; pointer-events: none;
-    transition: opacity .15s ease;
+    transition: opacity .16s ease;
   }
   #skip-hud.show { opacity: 1; }
-  #skip-hud svg { color: var(--accent); }
+  #skip-hud svg { color: #fff; }
 
-  /* 居中图标 + 文案 OSD 脉冲卡片 */
   #osd {
-    position: absolute; top: 50%; left: 50%; z-index: 5;
-    transform: translate(-50%, -50%) scale(0.92);
-    min-width: 112px; padding: 12px 18px;
-    border-radius: 16px;
-    background: rgba(9, 17, 28, 0.82);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    display: flex; flex-direction: column; align-items: center; gap: 6px;
-    font-size: 13.5px; font-weight: 600;
+    position: absolute; top: 56px; left: 50%; z-index: 5;
+    transform: translateX(-50%) scale(0.96);
+    height: 34px; padding: 0 14px;
+    border-radius: 999px;
+    background: rgba(11, 17, 26, 0.68);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 12.5px; font-weight: 600;
     font-variant-numeric: tabular-nums;
     opacity: 0; pointer-events: none;
     transition: opacity .16s ease, transform .16s ease;
   }
-  #osd.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
-  #osd svg { width: 30px; height: 30px; color: #fff; }
+  #osd.show { opacity: 1; transform: translateX(-50%) scale(1); }
+  #osd svg { width: 16px; height: 16px; color: #fff; flex-shrink: 0; }
 
   /* 3 秒自动连播提示条 */
   #auto-next {
@@ -148,41 +163,47 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
-  /* 底部控制栏 */
+  /* 底部控制栏（三段式自然透明渐变 + 影院级细滑轨） */
   .controls {
     position: absolute; bottom: 0; left: 0; right: 0; z-index: 4;
-    padding: 28px 16px 14px;
-    background: linear-gradient(0deg, rgba(8, 14, 23, 0.92) 0%, transparent 100%);
-    transition: opacity .2s ease;
+    padding: 36px 16px 14px;
+    background: linear-gradient(0deg, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.36) 50%, transparent 100%);
+    transition: opacity .2s cubic-bezier(0.22, 1, 0.36, 1), transform .2s cubic-bezier(0.22, 1, 0.36, 1);
   }
+  .controls.hidden { transform: translateY(6px); }
   .progress-wrap {
-    position: relative; height: 18px;
+    position: relative; height: 20px;
     display: flex; align-items: center; cursor: pointer;
     margin-bottom: 6px;
   }
   .track {
-    position: relative; width: 100%; height: 4px;
-    background: rgba(255,255,255,0.18); border-radius: 99px;
-    transition: height .12s ease;
+    position: relative; width: 100%; height: 2.5px;
+    background: rgba(255,255,255,0.22); border-radius: 99px;
+    transition: height .14s ease-out;
   }
-  .progress-wrap:hover .track { height: 6px; }
+  .progress-wrap:hover .track { height: 5.5px; }
   .buffered, .played {
     position: absolute; top: 0; left: 0; height: 100%; border-radius: 99px;
   }
-  .buffered { background: rgba(255,255,255,0.32); width: 0%; }
-  .played { background: var(--accent); width: 0%; }
+  .buffered { background: rgba(255,255,255,0.38); width: 0%; }
+  .played { background: #fff; width: 0%; }
   .thumb {
     position: absolute; top: 50%; width: 12px; height: 12px;
-    margin-left: -6px; transform: translateY(-50%) scale(0);
+    margin-left: -6px; transform: translateY(-50%) scale(0.55);
     border-radius: 50%; background: #fff;
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.35);
-    transition: transform .12s ease;
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.38);
+    transition: transform .14s ease-out, box-shadow .14s ease-out;
   }
-  .progress-wrap:hover .thumb { transform: translateY(-50%) scale(1); }
+  .progress-wrap:hover .thumb {
+    transform: translateY(-50%) scale(1.08);
+    box-shadow: 0 0 0 6px rgba(255, 255, 255, 0.22);
+  }
   .hover-tip {
-    position: absolute; bottom: 20px; transform: translateX(-50%);
-    background: var(--surface); border: 1px solid var(--border);
-    padding: 2px 6px; border-radius: 5px; font-size: 11px;
+    position: absolute; bottom: 26px; transform: translateX(-50%);
+    background: rgba(11, 17, 26, 0.78);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 3px 8px; border-radius: 7px; font-size: 11px; font-weight: 600;
     font-variant-numeric: tabular-nums; display: none; pointer-events: none;
   }
   .row {
@@ -223,8 +244,9 @@
   #drawer {
     position: absolute; top: 0; right: 0; bottom: 0; z-index: 7;
     width: 340px; max-width: 85vw;
-    background: linear-gradient(90deg, rgba(9, 17, 28, 0.90) 0%, rgba(8, 14, 23, 0.97) 100%);
-    border-left: 1px solid var(--border);
+    background: rgba(9, 16, 26, 0.78);
+    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
     display: flex; flex-direction: column;
     transform: translateX(102%);
     transition: transform .24s cubic-bezier(0.22, 1, 0.36, 1);
@@ -370,18 +392,20 @@
   </div>
 
   <div id="center-controls">
-    <button class="circle-btn circle-skip" id="btn-c-back" title="后退 15 秒 (J)">
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
+    <button class="skip-float-btn" id="btn-c-back" title="后退 15 秒 (J)">
+      <svg width="38" height="38" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 4.4A13.6 13.6 0 1 1 5.2 13.4"/>
+        <path d="M14.2 1.8L18.6 4.4L14.2 7.2"/>
       </svg>
       <span class="skip-num">15</span>
     </button>
-    <button class="circle-btn circle-play" id="btn-c-play" title="播放 / 暂停 (Space)">
+    <button class="center-play-btn" id="btn-c-play" title="播放 / 暂停 (Space)">
       <span id="c-play-inner"></span>
     </button>
-    <button class="circle-btn circle-skip" id="btn-c-fwd" title="前进 15 秒 (L)">
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform:scaleX(-1);">
-        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
+    <button class="skip-float-btn" id="btn-c-fwd" title="前进 15 秒 (L)">
+      <svg width="38" height="38" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="transform:scaleX(-1);">
+        <path d="M18 4.4A13.6 13.6 0 1 1 5.2 13.4"/>
+        <path d="M14.2 1.8L18.6 4.4L14.2 7.2"/>
       </svg>
       <span class="skip-num">15</span>
     </button>
@@ -627,8 +651,8 @@
       cPlayInner.innerHTML = '<span class="spinner"></span>';
     } else {
       cPlayInner.innerHTML = v.paused
-        ? '<svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor" style="margin-left:3px;"><path d="M8 5v14l11-7z"/></svg>'
-        : '<svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>';
+        ? '<svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor" style="margin-left:2px;filter:drop-shadow(0 1px 6px rgba(0,0,0,0.45));"><path d="M7.5 5.4c0-1.1 1.2-1.8 2.1-1.2l10.2 6.6c.8.5.8 1.8 0 2.4L9.6 19.8c-.9.6-2.1-.1-2.1-1.2V5.4z"/></svg>'
+        : '<svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor" style="filter:drop-shadow(0 1px 6px rgba(0,0,0,0.45));"><rect x="6" y="4.5" width="4.2" height="15" rx="2"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="2"/></svg>';
     }
   };
 
@@ -948,9 +972,14 @@
     showOsd(`音量 ${Math.round(v.volume * 100)}%`, v.volume === 0 ? 'mute' : 'volume');
   }, { passive: false });
 
+  const playSkipAnim = (btn, cls) => {
+    btn.classList.remove(cls);
+    void btn.offsetWidth;
+    btn.classList.add(cls);
+  };
   btnCPlay.addEventListener('click', () => togglePlay(true));
-  btnCBack.addEventListener('click', () => skipBy(-15, true));
-  btnCFwd.addEventListener('click', () => skipBy(15, true));
+  btnCBack.addEventListener('click', () => { playSkipAnim(btnCBack, 'spin-back'); skipBy(-15, true); });
+  btnCFwd.addEventListener('click', () => { playSkipAnim(btnCFwd, 'spin-fwd'); skipBy(15, true); });
   btnPlay.addEventListener('click', () => togglePlay(false));
   btnNext.addEventListener('click', () => { const n = findNextEpisode(); if (n) playEpisode(n); });
   btnBack.addEventListener('click', () => skipBy(-15, true));

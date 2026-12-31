@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
@@ -22,6 +23,7 @@ import 'document_preview_page.dart';
 import 'file_preview_page.dart';
 import 'pdf_preview_page.dart';
 import 'recycle_bin_page.dart';
+import 'video_player/pandesk_player_pool.dart';
 import 'video_player_page.dart';
 import 'widgets/file_grid_card.dart';
 
@@ -99,6 +101,7 @@ class _FilesPageState extends State<FilesPage> {
       <BigInt, ({String path, bool isLarge})>{};
   int _dirEpoch = 0;
   bool _fabExtended = true;
+  bool _playerPrewarmed = false;
 
   static const int _maxCachedDirs = 24;
 
@@ -308,6 +311,7 @@ class _FilesPageState extends State<FilesPage> {
         _loading = false;
       });
       unawaited(_peekCurrentGridThumbs());
+      _schedulePlayerPrewarmIfNeeded(res.entries);
     } catch (err) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -657,6 +661,21 @@ class _FilesPageState extends State<FilesPage> {
     return name.substring(idx + 1).toLowerCase();
   }
 
+  void _schedulePlayerPrewarmIfNeeded(List<FileEntryDto> entries) {
+    if (_playerPrewarmed) return;
+    final hasVideo = entries.any(
+      (e) =>
+          !e.isDir &&
+          (_videoExts.contains(_extOf(e.name)) || e.category == 'video'),
+    );
+    if (!hasVideo) return;
+    _playerPrewarmed = true;
+    SchedulerBinding.instance.scheduleTask(
+      () => unawaited(PanDeskPlayerPool.instance.prewarm()),
+      Priority.idle,
+    );
+  }
+
   void _openEntryPreview(FileEntryDto entry) {
     final ext = _extOf(entry.name);
     if (_videoExts.contains(ext) || entry.category == 'video') {
@@ -671,13 +690,37 @@ class _FilesPageState extends State<FilesPage> {
       final idx = list
           .indexWhere((e) => e.path == entry.path)
           .clamp(0, list.length - 1);
+      // 零阻塞前置：点击瞬间即刻在 Rust 侧发起直链注册与首尾 2MiB moov 预取
+      final preflightStream = rust_api.registerMediaStream(
+        remotePath: entry.path,
+        fileName: entry.name,
+        sizeBytes: entry.sizeBytes > BigInt.zero ? entry.sizeBytes : null,
+      );
+      final posterPath = _thumbCache[entry.fsId]?.path;
       Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => VideoPlayerPage(
+        PageRouteBuilder<void>(
+          transitionDuration: const Duration(milliseconds: 220),
+          reverseTransitionDuration: const Duration(milliseconds: 180),
+          pageBuilder: (_, _, _) => VideoPlayerPage(
             playlist: list,
             initialIndex: idx,
             controller: widget.controller,
+            initialPosterPath: posterPath,
+            preflightStreamFuture: preflightStream,
           ),
+          transitionsBuilder: (_, animation, _, child) {
+            final curved = CurvedAnimation(
+              parent: animation,
+              curve: Curves.easeOutCubic,
+            );
+            return FadeTransition(
+              opacity: curved,
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.97, end: 1.0).animate(curved),
+                child: child,
+              ),
+            );
+          },
         ),
       );
       return;

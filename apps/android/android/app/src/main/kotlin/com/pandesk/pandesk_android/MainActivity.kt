@@ -2,6 +2,7 @@ package com.pandesk.pandesk_android
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,6 +13,7 @@ import android.graphics.pdf.PdfRenderer
 import android.graphics.pdf.RenderParams
 import android.media.AudioManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -320,6 +322,21 @@ class MainActivity : FlutterActivity() {
                     // flag=0 隐藏系统原生 HUD，仅展示 PanDesk 自定义居中 OSD
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
                     result.success(null)
+                }
+
+                "getBatteryStatus" -> {
+                    val info = runCatching {
+                        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                        val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+                        val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                            status == BatteryManager.BATTERY_STATUS_FULL
+                        mapOf("level" to level, "charging" to charging)
+                    }.getOrElse {
+                        mapOf("level" to -1, "charging" to false)
+                    }
+                    result.success(info)
                 }
 
                 "openExternalMedia" -> {
