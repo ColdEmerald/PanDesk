@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -123,17 +123,24 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
     with TickerProviderStateMixin {
   static const double _kScaleEpsilon = 0.015;
   static const double _kHiResThreshold = 1.6;
+  static const double _kPreloadMarginLogical = 640.0;
 
   // 相机状态：screen = doc * _scale + (_tx, _ty)
   double _scale = 1.0;
   double _tx = 0.0;
   double _ty = 0.0;
+  // 纯平移通知器：滚动/惯性帧仅驱动 Transform.translate，零 setState 重建页面树
+  final ValueNotifier<Offset> _cameraOffset = ValueNotifier<Offset>(
+    Offset.zero,
+  );
 
   Size _viewportSize = Size.zero;
   List<double> _pageTops = const <double>[];
   List<double> _pageHeights = const <double>[];
   double _totalDocHeight = 0.0;
   int _currentPage = 0;
+  int _visibleFirst = 0;
+  int _visibleLast = -1;
 
   // 手势状态
   Offset _lastFocalPoint = Offset.zero;
@@ -150,10 +157,10 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
   double _animStartTy = 0.0;
   double _animEndTy = 0.0;
 
-  // 2D 惯性 Fling
-  late final AnimationController _flingCtrl;
-  FrictionSimulation? _flingSimX;
-  FrictionSimulation? _flingSimY;
+  // 2D 原生 Android 惯性 Fling（ClampingScrollSimulation + Ticker）
+  late final Ticker _flingTicker;
+  ClampingScrollSimulation? _flingSimX;
+  ClampingScrollSimulation? _flingSimY;
 
   // 瓦片节流
   Timer? _tileDebounce;
@@ -171,8 +178,7 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
       vsync: this,
       duration: const Duration(milliseconds: 240),
     )..addListener(_onZoomAnimTick);
-    _flingCtrl = AnimationController.unbounded(vsync: this)
-      ..addListener(_onFlingTick);
+    _flingTicker = createTicker(_onFlingTick);
   }
 
   @override
@@ -193,13 +199,14 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
     _tileDebounce?.cancel();
     _hudHideTimer?.cancel();
     _zoomAnimCtrl.dispose();
-    _flingCtrl.dispose();
+    _flingTicker.dispose();
+    _cameraOffset.dispose();
     super.dispose();
   }
 
   void _stopAllAnimations() {
     if (_zoomAnimCtrl.isAnimating) _zoomAnimCtrl.stop();
-    if (_flingCtrl.isAnimating) _flingCtrl.stop();
+    if (_flingTicker.isActive) _flingTicker.stop();
   }
 
   void _touchHud() {
@@ -263,13 +270,59 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
     _updateCurrentPage();
   }
 
-  void _updateCurrentPage() {
-    if (_pageTops.isEmpty || _viewportSize == Size.zero) return;
+  /// 返回当前缩放与平移下的虚拟化可见页区间 `[first, last]`。
+  (int, int) _computeVisibleRange() {
+    if (_pageTops.isEmpty || _viewportSize == Size.zero) {
+      return (0, -1);
+    }
+    final double docTop = (-_ty / _scale) - _kPreloadMarginLogical;
+    final double docBottom =
+        ((_viewportSize.height - _ty) / _scale) + _kPreloadMarginLogical;
+    final int first = (_findPageAtDocY(docTop) - 1).clamp(
+      0,
+      _pageTops.length - 1,
+    );
+    final int last = (_findPageAtDocY(docBottom) + 1).clamp(
+      0,
+      _pageTops.length - 1,
+    );
+    return (first, last);
+  }
+
+  bool _updateCurrentPage() {
+    if (_pageTops.isEmpty || _viewportSize == Size.zero) return false;
     final double centerDocY = (_viewportSize.height * 0.5 - _ty) / _scale;
     final int idx = _findPageAtDocY(centerDocY);
     if (idx != _currentPage) {
       _currentPage = idx;
       widget.onCurrentPageChanged?.call(idx);
+      return true;
+    }
+    return false;
+  }
+
+  /// 应用相机变换：纯滚动/惯性帧仅通知 `_cameraOffset` 驱动 GPU Transform，不重建整棵树。
+  void _applyCameraTransform({
+    required double tx,
+    required double ty,
+    required double scale,
+    required bool scaleChanged,
+  }) {
+    final Offset clamped = _clamped(tx, ty, scale);
+    _scale = scale;
+    _tx = clamped.dx;
+    _ty = clamped.dy;
+
+    final bool pageChanged = _updateCurrentPage();
+    final (int first, int last) = _computeVisibleRange();
+    final bool rangeChanged = first != _visibleFirst || last != _visibleLast;
+
+    if (scaleChanged || pageChanged || rangeChanged) {
+      _visibleFirst = first;
+      _visibleLast = last;
+      setState(() {});
+    } else {
+      _cameraOffset.value = Offset(_tx, _ty);
     }
   }
 
@@ -338,22 +391,22 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
       widget.maxScale,
     );
     final double scaleFactor = newScale / _scale;
+    final bool scaleChanged = (newScale - _scale).abs() > 1e-5;
 
     final double rawTx =
         details.localFocalPoint.dx - (_lastFocalPoint.dx - _tx) * scaleFactor;
     final double rawTy =
         details.localFocalPoint.dy - (_lastFocalPoint.dy - _ty) * scaleFactor;
-    final Offset clamped = _clamped(rawTx, rawTy, newScale);
 
     _lastFocalPoint = details.localFocalPoint;
     _lastGestureScale = details.scale;
 
-    setState(() {
-      _scale = newScale;
-      _tx = clamped.dx;
-      _ty = clamped.dy;
-      _updateCurrentPage();
-    });
+    _applyCameraTransform(
+      tx: rawTx,
+      ty: rawTy,
+      scale: newScale,
+      scaleChanged: scaleChanged,
+    );
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
@@ -365,50 +418,47 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
       return;
     }
 
-    final Offset v = details.velocity.pixelsPerSecond;
-    if (v.distance > 60.0) {
-      const double drag = 0.045;
-      _flingSimX = _scale > widget.minScale + _kScaleEpsilon && v.dx.abs() > 40
-          ? FrictionSimulation(drag, _tx, v.dx)
+    final Offset rawV = details.velocity.pixelsPerSecond;
+    final double vx = rawV.dx.clamp(-kMaxFlingVelocity, kMaxFlingVelocity);
+    final double vy = rawV.dy.clamp(-kMaxFlingVelocity, kMaxFlingVelocity);
+    if (Offset(vx, vy).distance > kMinFlingVelocity) {
+      _flingSimX = _scale > widget.minScale + _kScaleEpsilon && vx.abs() > 30.0
+          ? ClampingScrollSimulation(position: _tx, velocity: vx)
           : null;
-      _flingSimY = v.dy.abs() > 40 ? FrictionSimulation(drag, _ty, v.dy) : null;
+      _flingSimY = vy.abs() > 30.0
+          ? ClampingScrollSimulation(position: _ty, velocity: vy)
+          : null;
       if (_flingSimX != null || _flingSimY != null) {
-        _flingCtrl.value = 0.0;
-        _flingCtrl
-            .animateTo(
-              1.5,
-              duration: const Duration(milliseconds: 1500),
-              curve: Curves.linear,
-            )
-            .whenCompleteOrCancel(_scheduleHiResTileUpdate);
+        _flingTicker.start();
         return;
       }
     }
     _scheduleHiResTileUpdate();
   }
 
-  void _onFlingTick() {
-    final double t = _flingCtrl.value;
-    final double nextTx = _flingSimX?.x(t) ?? _tx;
-    final double nextTy = _flingSimY?.x(t) ?? _ty;
-    final Offset clamped = _clamped(nextTx, nextTy, _scale);
+  void _onFlingTick(Duration elapsed) {
+    final double t = elapsed.inMicroseconds / Duration.microsecondsPerSecond;
+    final double rawTx = _flingSimX?.x(t) ?? _tx;
+    final double rawTy = _flingSimY?.x(t) ?? _ty;
+    final Offset clamped = _clamped(rawTx, rawTy, _scale);
 
     final bool vxDone =
         _flingSimX == null ||
-        _flingSimX!.dx(t).abs() < 15 ||
-        (clamped.dx - _tx).abs() < 0.05;
+        _flingSimX!.isDone(t) ||
+        (rawTx - clamped.dx).abs() > 0.01;
     final bool vyDone =
         _flingSimY == null ||
-        _flingSimY!.dx(t).abs() < 15 ||
-        (clamped.dy - _ty).abs() < 0.05;
+        _flingSimY!.isDone(t) ||
+        (rawTy - clamped.dy).abs() > 0.01;
 
-    setState(() {
-      _tx = clamped.dx;
-      _ty = clamped.dy;
-      _updateCurrentPage();
-    });
+    _applyCameraTransform(
+      tx: clamped.dx,
+      ty: clamped.dy,
+      scale: _scale,
+      scaleChanged: false,
+    );
     if (vxDone && vyDone) {
-      _flingCtrl.stop();
+      _flingTicker.stop();
       _scheduleHiResTileUpdate();
     }
   }
@@ -440,28 +490,19 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
       );
       final double ratio = newScale / _scale;
       final Offset p = event.localPosition;
-      final Offset clamped = _clamped(
-        p.dx - (p.dx - _tx) * ratio,
-        p.dy - (p.dy - _ty) * ratio,
-        newScale,
+      _applyCameraTransform(
+        tx: p.dx - (p.dx - _tx) * ratio,
+        ty: p.dy - (p.dy - _ty) * ratio,
+        scale: newScale,
+        scaleChanged: (newScale - _scale).abs() > 1e-5,
       );
-      setState(() {
-        _scale = newScale;
-        _tx = clamped.dx;
-        _ty = clamped.dy;
-        _updateCurrentPage();
-      });
     } else {
-      final Offset clamped = _clamped(
-        _tx - event.scrollDelta.dx,
-        _ty - event.scrollDelta.dy,
-        _scale,
+      _applyCameraTransform(
+        tx: _tx - event.scrollDelta.dx,
+        ty: _ty - event.scrollDelta.dy,
+        scale: _scale,
+        scaleChanged: false,
       );
-      setState(() {
-        _tx = clamped.dx;
-        _ty = clamped.dy;
-        _updateCurrentPage();
-      });
     }
     _scheduleHiResTileUpdate();
   }
@@ -583,39 +624,40 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
           1.0,
           size.width - widget.horizontalPadding * 2,
         );
-        final double docTop = (-_ty / _scale) - 320.0;
-        final double docBottom = ((size.height - _ty) / _scale) + 320.0;
-        final int firstVisible = _pageTops.isEmpty
-            ? 0
-            : (_findPageAtDocY(docTop) - 1).clamp(0, _pageTops.length - 1);
-        final int lastVisible = _pageTops.isEmpty
-            ? -1
-            : (_findPageAtDocY(docBottom) + 1).clamp(0, _pageTops.length - 1);
+        final (int firstVisible, int lastVisible) = _computeVisibleRange();
+        _visibleFirst = firstVisible;
+        _visibleLast = lastVisible;
 
+        // Positioned 仅使用纯文档坐标，纯滚动/惯性时子页不重建、不重布局
+        final double scaledPadX = widget.horizontalPadding * _scale;
+        final double scaledWidth = pageLogicalW * _scale;
         final List<Widget> children = <Widget>[];
         for (int i = firstVisible; i <= lastVisible; i++) {
-          final double left = widget.horizontalPadding * _scale + _tx;
-          final double top = _pageTops[i] * _scale + _ty;
-          final double width = pageLogicalW * _scale;
+          final double top = _pageTops[i] * _scale;
           final double height = _pageHeights[i] * _scale;
           children.add(
             Positioned(
               key: ValueKey<String>('doc_page_$i'),
-              left: left,
+              left: scaledPadX,
               top: top,
-              width: width,
+              width: scaledWidth,
               height: height,
               child: RepaintBoundary(
                 child: widget.pageBuilder(
                   context,
                   i,
-                  Size(width, height),
+                  Size(scaledWidth, height),
                   _activeTiles[i],
                 ),
               ),
             ),
           );
         }
+
+        final Widget pageLayer = Stack(
+          clipBehavior: Clip.none,
+          children: children,
+        );
 
         final int zoomPercent = (_scale * 100).round();
 
@@ -624,6 +666,7 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
           onPointerSignal: _onPointerSignal,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
+            dragStartBehavior: DragStartBehavior.down,
             onTap: () {
               _touchHud();
               widget.onSingleTap?.call();
@@ -636,7 +679,16 @@ class _ZoomablePagedDocumentViewState extends State<ZoomablePagedDocumentView>
             child: ClipRect(
               child: Stack(
                 children: [
-                  ...children,
+                  Positioned.fill(
+                    child: ListenableBuilder(
+                      listenable: _cameraOffset,
+                      builder: (_, child) => Transform.translate(
+                        offset: Offset(_tx, _ty),
+                        child: child,
+                      ),
+                      child: pageLayer,
+                    ),
+                  ),
                   if (widget.pages.isNotEmpty)
                     Positioned(
                       left: 0,

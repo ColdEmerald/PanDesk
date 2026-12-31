@@ -72,4 +72,37 @@ void main() {
     expect(find.text('1 / 2'), findsOneWidget);
     expect(find.text('100%'), findsOneWidget);
   });
+
+  testWidgets('ZoomablePagedDocumentView flings smoothly past page 1', (
+    tester,
+  ) async {
+    int latestPage = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark(),
+        home: Scaffold(
+          body: ZoomablePagedDocumentView(
+            pages: List<DocumentPageMeta>.generate(
+              10,
+              (i) => DocumentPageMeta(index: i, aspectRatio: 0.707),
+            ),
+            onCurrentPageChanged: (idx) => latestPage = idx,
+            pageBuilder: (_, idx, _, _) => Container(color: Colors.white),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 10'), findsOneWidget);
+
+    await tester.fling(
+      find.byType(ZoomablePagedDocumentView),
+      const Offset(0, -1800),
+      2500,
+    );
+    await tester.pumpAndSettle();
+
+    expect(latestPage, greaterThanOrEqualTo(2));
+    expect(find.text('${latestPage + 1} / 10'), findsOneWidget);
+  });
 }
