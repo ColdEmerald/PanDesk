@@ -187,11 +187,17 @@ fn extract_url_host(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-/// ZIP 末尾 EOCD 探测读取字节数（64 KiB）。
-pub const ZIP_TAIL_READ_BYTES: usize = 64 * 1024;
+/// ZIP 末尾 EOCD 探测读取字节数（72 KiB，覆盖 64 KiB 注释 + EOCD + ZIP64 Locator + ZIP64 EOCD）。
+pub const ZIP_TAIL_READ_BYTES: usize = 72 * 1024;
 
-/// ZIP Central Directory 最大读取字节数（512 KiB）。
-pub const ZIP_MAX_CD_BYTES: usize = 512 * 1024;
+/// ZIP Central Directory 全量读取上限（8 MiB，支持数万条目开发板资料包）。
+pub const ZIP_MAX_CD_BYTES: usize = 8 * 1024 * 1024;
+
+/// ZIP Central Directory 超大时的前缀截断快读字节数（2 MiB）。
+const ZIP_TRUNCATED_CD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 百度 P2SP 单次 Range 请求上限（严格 `<= 2 MiB` 双闭区间）。
+const ZIP_CDN_MAX_RANGE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// ZIP 在线目录预览最多展示的条目数。
 pub const ZIP_MAX_PREVIEW_ENTRIES: usize = 200;
@@ -201,6 +207,12 @@ const ZIP_EOCD_MIN_LEN: usize = 22;
 
 /// ZIP EOCD 签名（`PK\x05\x06`）。
 const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+
+/// ZIP64 EOCD Locator 签名（`PK\x06\x07`）。
+const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+
+/// ZIP64 EOCD Record 签名（`PK\x06\x06`）。
+const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
 
 /// ZIP Central Directory 记录签名（`PK\x01\x02`）。
 const ZIP_CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
@@ -577,9 +589,12 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// 从 ZIP 文件尾部切片中倒序查找 EOCD（End of Central Directory）记录。
-#[must_use]
-pub fn find_zip_eocd(tail: &[u8]) -> Option<ZipEocd> {
+fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
+    let slice: [u8; 8] = buf.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn find_zip_eocd_pos(tail: &[u8]) -> Option<(usize, ZipEocd)> {
     if tail.len() < ZIP_EOCD_MIN_LEN {
         return None;
     }
@@ -595,22 +610,70 @@ pub fn find_zip_eocd(tail: &[u8]) -> Option<ZipEocd> {
         if expected_end != tail.len() {
             continue;
         }
+        let disk_no = read_u16_le(tail, pos + 4)?;
+        let cd_disk = read_u16_le(tail, pos + 6)?;
+        let entries_disk = read_u16_le(tail, pos + 8)?;
         let total_entries = read_u16_le(tail, pos + 10)?;
         let cd_size = read_u32_le(tail, pos + 12)?;
         let cd_offset = read_u32_le(tail, pos + 16)?;
-        if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
-            return Some(ZipEocd::Zip64);
+        if disk_no == u16::MAX
+            || cd_disk == u16::MAX
+            || entries_disk == u16::MAX
+            || total_entries == u16::MAX
+            || cd_size == u32::MAX
+            || cd_offset == u32::MAX
+        {
+            return Some((pos, ZipEocd::Zip64));
         }
-        return Some(ZipEocd::Standard {
-            total_entries: usize::from(total_entries),
-            cd_size: u64::from(cd_size),
-            cd_offset: u64::from(cd_offset),
-        });
+        return Some((
+            pos,
+            ZipEocd::Standard {
+                total_entries: usize::from(total_entries),
+                cd_size: u64::from(cd_size),
+                cd_offset: u64::from(cd_offset),
+            },
+        ));
     }
     None
 }
 
-/// 安全解析 ZIP Central Directory 字节切片为目录条目列表（目录优先、按名称排序）。
+/// 从 ZIP 文件尾部切片中倒序查找 EOCD（End of Central Directory）记录。
+#[cfg(test)]
+#[must_use]
+pub fn find_zip_eocd(tail: &[u8]) -> Option<ZipEocd> {
+    find_zip_eocd_pos(tail).map(|(_, eocd)| eocd)
+}
+
+/// 从 CD Entry 的 Extra Field 中应用 ZIP64 扩展信息（`0x0001`）以还原 > 4 GiB 单文件大小。
+fn apply_zip64_extra_uncompressed(extra: &[u8], uncompressed: &mut u64) {
+    if *uncompressed != u64::from(u32::MAX) {
+        return;
+    }
+    let mut pos = 0_usize;
+    while let (Some(header_id), Some(data_size)) =
+        (read_u16_le(extra, pos), read_u16_le(extra, pos + 2))
+    {
+        let Some(data_start) = pos.checked_add(4) else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(usize::from(data_size)) else {
+            break;
+        };
+        if data_end > extra.len() {
+            break;
+        }
+        // APPNOTE 4.5.3：0x0001 字段中当 uncompressed == 0xFFFFFFFF 时，首 8 字节即为真实 uncompressed_size。
+        if header_id == 0x0001 {
+            if let Some(real_size) = read_u64_le(&extra[data_start..data_end], 0) {
+                *uncompressed = real_size;
+            }
+            return;
+        }
+        pos = data_end;
+    }
+}
+
+/// 安全解析 ZIP Central Directory 字节切片为目录条目列表（目录优先、按名称排序，支持 ZIP64 `0x0001` 大小）。
 #[must_use]
 pub fn parse_zip_central_directory(cd_bytes: &[u8], max_entries: usize) -> Vec<ZipPreviewEntry> {
     let mut entries = Vec::new();
@@ -624,7 +687,7 @@ pub fn parse_zip_central_directory(cd_bytes: &[u8], max_entries: usize) -> Vec<Z
             break;
         }
         let flags = read_u16_le(cd_bytes, offset + 8).unwrap_or(0);
-        let Some(uncompressed_size) = read_u32_le(cd_bytes, offset + 24) else {
+        let Some(uncompressed_u32) = read_u32_le(cd_bytes, offset + 24) else {
             break;
         };
         let Some(file_name_len) = read_u16_le(cd_bytes, offset + 28).map(usize::from) else {
@@ -642,9 +705,24 @@ pub fn parse_zip_central_directory(cd_bytes: &[u8], max_entries: usize) -> Vec<Z
         let Some(name_end) = name_start.checked_add(file_name_len) else {
             break;
         };
+        let Some(extra_end) = name_end.checked_add(extra_len) else {
+            break;
+        };
+        let Some(next_offset) = extra_end.checked_add(comment_len) else {
+            break;
+        };
+        if next_offset > cd_bytes.len() {
+            break;
+        }
         let Some(name_slice) = cd_bytes.get(name_start..name_end) else {
             break;
         };
+        let mut uncompressed_size = u64::from(uncompressed_u32);
+        if uncompressed_size == u64::from(u32::MAX)
+            && let Some(extra_slice) = cd_bytes.get(name_end..extra_end)
+        {
+            apply_zip64_extra_uncompressed(extra_slice, &mut uncompressed_size);
+        }
         let name = if (flags & 0x0800) != 0 {
             String::from_utf8_lossy(name_slice).into_owned()
         } else {
@@ -659,20 +737,10 @@ pub fn parse_zip_central_directory(cd_bytes: &[u8], max_entries: usize) -> Vec<Z
         let is_dir = name.ends_with('/');
         entries.push(ZipPreviewEntry {
             name,
-            size_bytes: if is_dir {
-                0
-            } else {
-                u64::from(uncompressed_size)
-            },
+            size_bytes: if is_dir { 0 } else { uncompressed_size },
             is_dir,
         });
 
-        let Some(next_offset) = name_end
-            .checked_add(extra_len)
-            .and_then(|v| v.checked_add(comment_len))
-        else {
-            break;
-        };
         offset = next_offset;
     }
 
@@ -683,6 +751,134 @@ pub fn parse_zip_central_directory(cd_bytes: &[u8], max_entries: usize) -> Vec<Z
     });
     entries.truncate(max_entries);
     entries
+}
+
+fn extract_host_from_url(raw: &str) -> String {
+    Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// 在多候选 CDN 节点间带健康度排序与故障转移地读取指定 Range。
+#[allow(clippy::too_many_arguments)]
+async fn fetch_range_across_nodes(
+    client: &Client,
+    urls: &[String],
+    preferred_idx: &mut usize,
+    cdn_tracker: Option<&Arc<CdnHostTracker>>,
+    auth_cookie: &str,
+    range: Option<PreviewRange>,
+    max_bytes: usize,
+    truncate_on_limit: bool,
+    https_only: bool,
+) -> Result<Vec<u8>, CoreError> {
+    if urls.is_empty() {
+        return Err(CoreError::Network("未能获取到可用预览节点".to_owned()));
+    }
+    let start_idx = (*preferred_idx).min(urls.len() - 1);
+    let mut last_err = CoreError::Network("未能获取到可用预览节点".to_owned());
+
+    for step in 0..urls.len() {
+        let idx = (start_idx + step) % urls.len();
+        let url = &urls[idx];
+        let host = extract_host_from_url(url);
+        let t0 = Instant::now();
+        match fetch_bytes_with_safe_redirects(
+            client,
+            FetchBytesOptions {
+                initial_url: url,
+                auth_cookie,
+                user_agent: MOBILE_USER_AGENT,
+                referer: None,
+                range,
+                max_bytes,
+                truncate_on_limit,
+                https_only,
+            },
+        )
+        .await
+        {
+            Ok(bytes) => {
+                if let Some(tracker) = cdn_tracker {
+                    tracker.record_success(&host, bytes.len(), t0.elapsed());
+                }
+                *preferred_idx = idx;
+                return Ok(bytes);
+            }
+            Err(err) => {
+                if let Some(tracker) = cdn_tracker {
+                    tracker.record_failure(&host);
+                }
+                // 仅记录脱敏后的主机名、尝试序号与错误摘要，避免泄露签名直链或 Cookie。
+                let display_host = if host.is_empty() {
+                    "unknown"
+                } else {
+                    host.as_str()
+                };
+                tracing::debug!(
+                    "预览 Range 节点 {}/{} 失败（host={display_host}）：{err}",
+                    step + 1,
+                    urls.len()
+                );
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// 按 `<= 2 MiB` 双闭区间有界分片读取 `[offset, offset + len)`（多节点故障转移）。
+#[allow(clippy::too_many_arguments)]
+async fn fetch_exact_range_chunked(
+    client: &Client,
+    urls: &[String],
+    preferred_idx: &mut usize,
+    cdn_tracker: Option<&Arc<CdnHostTracker>>,
+    auth_cookie: &str,
+    offset: u64,
+    len: usize,
+    file_size: u64,
+    https_only: bool,
+) -> Result<Vec<u8>, CoreError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let len_u64 =
+        u64::try_from(len).map_err(|_| CoreError::Network("ZIP Range 长度溢出".to_owned()))?;
+    if offset
+        .checked_add(len_u64)
+        .is_none_or(|end| end > file_size)
+    {
+        return Err(CoreError::Network("ZIP Range 请求越界".to_owned()));
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut cur = offset;
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk_len = remaining.min(ZIP_CDN_MAX_RANGE_BYTES as usize);
+        let chunk_end = cur.saturating_add(chunk_len as u64 - 1);
+        let part = fetch_range_across_nodes(
+            client,
+            urls,
+            preferred_idx,
+            cdn_tracker,
+            auth_cookie,
+            Some(PreviewRange::Exact {
+                start: cur,
+                end: chunk_end,
+                total: file_size,
+            }),
+            chunk_len,
+            false,
+            https_only,
+        )
+        .await?;
+        out.extend_from_slice(&part);
+        cur = cur.saturating_add(chunk_len as u64);
+        remaining = remaining.saturating_sub(chunk_len);
+    }
+    Ok(out)
 }
 
 /// 通过文件头魔数识别受支持的图片格式。
@@ -733,6 +929,7 @@ fn normalize_locate_url_scheme(raw: &str, https_only: bool) -> String {
     raw.to_owned()
 }
 
+#[derive(Clone, Copy)]
 enum PreviewRange {
     BestEffort(u64, u64),
     Exact { start: u64, end: u64, total: u64 },
@@ -1585,7 +1782,7 @@ pub async fn fetch_file_preview_with_tracker(
     }
 
     if is_text_previewable(&entry.name) {
-        let raw_url = fetch_locate_download_url(
+        let raw_urls = fetch_locate_download_urls(
             client,
             endpoints,
             auth.uid,
@@ -1594,22 +1791,29 @@ pub async fn fetch_file_preview_with_tracker(
             &entry.path,
         )
         .await?;
-        let download_url = normalize_locate_url_scheme(&raw_url, https_only);
-        let bytes = fetch_bytes_with_safe_redirects(
+        let normalized: Vec<String> = raw_urls
+            .into_iter()
+            .map(|u| normalize_locate_url_scheme(&u, https_only))
+            .collect();
+        let urls = if let Some(tracker) = cdn_tracker {
+            tracker.rank_urls(normalized)
+        } else {
+            normalized
+        };
+        let mut preferred_idx = 0_usize;
+        let bytes = fetch_range_across_nodes(
             client,
-            FetchBytesOptions {
-                initial_url: &download_url,
-                auth_cookie: &auth_cookie,
-                user_agent: MOBILE_USER_AGENT,
-                referer: None,
-                range: Some(PreviewRange::BestEffort(
-                    0,
-                    MAX_TEXT_PREVIEW_BYTES.saturating_sub(1) as u64,
-                )),
-                max_bytes: MAX_TEXT_PREVIEW_BYTES,
-                truncate_on_limit: true,
-                https_only,
-            },
+            &urls,
+            &mut preferred_idx,
+            cdn_tracker,
+            &auth_cookie,
+            Some(PreviewRange::BestEffort(
+                0,
+                MAX_TEXT_PREVIEW_BYTES.saturating_sub(1) as u64,
+            )),
+            MAX_TEXT_PREVIEW_BYTES,
+            true,
+            https_only,
         )
         .await?;
         let truncated = entry.size_bytes > bytes.len() as u64;
@@ -1626,7 +1830,7 @@ pub async fn fetch_file_preview_with_tracker(
     }
 
     if is_zip_previewable(&entry.name) && entry.size_bytes >= ZIP_EOCD_MIN_LEN as u64 {
-        let raw_url = fetch_locate_download_url(
+        let raw_urls = fetch_locate_download_urls(
             client,
             endpoints,
             auth.uid,
@@ -1635,57 +1839,170 @@ pub async fn fetch_file_preview_with_tracker(
             &entry.path,
         )
         .await?;
-        let download_url = normalize_locate_url_scheme(&raw_url, https_only);
+        let normalized: Vec<String> = raw_urls
+            .into_iter()
+            .map(|u| normalize_locate_url_scheme(&u, https_only))
+            .collect();
+        let urls = if let Some(tracker) = cdn_tracker {
+            tracker.rank_urls(normalized)
+        } else {
+            normalized
+        };
+        let mut preferred_idx = 0_usize;
         let tail_start = entry.size_bytes.saturating_sub(ZIP_TAIL_READ_BYTES as u64);
         let tail_end = entry.size_bytes.saturating_sub(1);
-        let tail_bytes = fetch_bytes_with_safe_redirects(
+        let tail_len = usize::try_from(tail_end.saturating_sub(tail_start).saturating_add(1))
+            .unwrap_or(ZIP_TAIL_READ_BYTES);
+        let tail_bytes = fetch_exact_range_chunked(
             client,
-            FetchBytesOptions {
-                initial_url: &download_url,
-                auth_cookie: &auth_cookie,
-                user_agent: MOBILE_USER_AGENT,
-                referer: None,
-                range: Some(PreviewRange::Exact {
-                    start: tail_start,
-                    end: tail_end,
-                    total: entry.size_bytes,
-                }),
-                max_bytes: ZIP_TAIL_READ_BYTES,
-                truncate_on_limit: false,
-                https_only,
-            },
+            &urls,
+            &mut preferred_idx,
+            cdn_tracker,
+            &auth_cookie,
+            tail_start,
+            tail_len,
+            entry.size_bytes,
+            https_only,
         )
         .await?;
 
-        let Some(eocd) = find_zip_eocd(&tail_bytes) else {
+        let Some((eocd_rel, eocd)) = find_zip_eocd_pos(&tail_bytes) else {
             return Ok(FilePreview::Unsupported {
                 reason: "未能解析 ZIP 目录索引（文件可能损坏或非标准格式）".to_owned(),
             });
         };
 
         let (total_entries, cd_size, cd_offset) = match eocd {
-            ZipEocd::Zip64 => {
-                return Ok(FilePreview::Unsupported {
-                    reason: "该 ZIP 为 ZIP64 格式，暂不支持在线目录预览".to_owned(),
-                });
-            }
             ZipEocd::Standard {
                 total_entries,
                 cd_size,
                 cd_offset,
             } => (total_entries, cd_size, cd_offset),
+            ZipEocd::Zip64 => {
+                let eocd_abs = tail_start.saturating_add(eocd_rel as u64);
+                let Some(locator_abs) = eocd_abs.checked_sub(20) else {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 目录定位记录缺失".to_owned(),
+                    });
+                };
+                let locator_buf = if locator_abs >= tail_start {
+                    let rel = usize::try_from(locator_abs - tail_start).unwrap_or(0);
+                    let Some(slice) = tail_bytes.get(rel..rel.saturating_add(20)) else {
+                        return Ok(FilePreview::Unsupported {
+                            reason: "ZIP64 目录定位切片越界".to_owned(),
+                        });
+                    };
+                    slice.to_vec()
+                } else {
+                    fetch_exact_range_chunked(
+                        client,
+                        &urls,
+                        &mut preferred_idx,
+                        cdn_tracker,
+                        &auth_cookie,
+                        locator_abs,
+                        20,
+                        entry.size_bytes,
+                        https_only,
+                    )
+                    .await?
+                };
+                if locator_buf.get(0..4) != Some(&ZIP64_LOCATOR_SIG) {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 Locator 签名无效".to_owned(),
+                    });
+                }
+                let z64_disk = read_u32_le(&locator_buf, 4).unwrap_or(0);
+                let Some(z64_eocd_offset) = read_u64_le(&locator_buf, 8) else {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 Locator 字段截断".to_owned(),
+                    });
+                };
+                let total_disks = read_u32_le(&locator_buf, 16).unwrap_or(1);
+                if z64_disk > 0 || total_disks > 1 {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "暂不支持分卷 ZIP64 压缩包在线预览".to_owned(),
+                    });
+                }
+                if z64_eocd_offset
+                    .checked_add(56)
+                    .is_none_or(|end| end > locator_abs)
+                {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 EOCD 偏移越界".to_owned(),
+                    });
+                }
+                let z64_buf = if z64_eocd_offset >= tail_start {
+                    let rel = usize::try_from(z64_eocd_offset - tail_start).unwrap_or(0);
+                    let Some(slice) = tail_bytes.get(rel..rel.saturating_add(56)) else {
+                        return Ok(FilePreview::Unsupported {
+                            reason: "ZIP64 EOCD 切片越界".to_owned(),
+                        });
+                    };
+                    slice.to_vec()
+                } else {
+                    fetch_exact_range_chunked(
+                        client,
+                        &urls,
+                        &mut preferred_idx,
+                        cdn_tracker,
+                        &auth_cookie,
+                        z64_eocd_offset,
+                        56,
+                        entry.size_bytes,
+                        https_only,
+                    )
+                    .await?
+                };
+                if z64_buf.get(0..4) != Some(&ZIP64_EOCD_SIG) {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 EOCD 签名无效".to_owned(),
+                    });
+                }
+                let record_size = read_u64_le(&z64_buf, 4).unwrap_or(0);
+                if record_size < 44 {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 EOCD 记录长度异常".to_owned(),
+                    });
+                }
+                let Some(total_entries_64) = read_u64_le(&z64_buf, 32) else {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 EOCD 条目数截断".to_owned(),
+                    });
+                };
+                let Some(cd_size_64) = read_u64_le(&z64_buf, 40) else {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 EOCD 目录长度截断".to_owned(),
+                    });
+                };
+                let Some(cd_offset_64) = read_u64_le(&z64_buf, 48) else {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 EOCD 目录偏移截断".to_owned(),
+                    });
+                };
+                if cd_offset_64
+                    .checked_add(cd_size_64)
+                    .is_none_or(|end| end > z64_eocd_offset)
+                {
+                    return Ok(FilePreview::Unsupported {
+                        reason: "ZIP64 Central Directory 范围越界".to_owned(),
+                    });
+                }
+                let total_entries = usize::try_from(total_entries_64).unwrap_or(usize::MAX);
+                (total_entries, cd_size_64, cd_offset_64)
+            }
         };
 
-        if cd_size > ZIP_MAX_CD_BYTES as u64 {
-            return Ok(FilePreview::Unsupported {
-                reason: "压缩包目录索引超过 512 KB，请下载后查看".to_owned(),
-            });
-        }
-
-        let cd_end = cd_offset.saturating_add(cd_size);
+        // 超大 CD（> 8 MiB）优雅降级为前缀 2 MiB 快读，不直接拒绝用户查看。
+        let fetch_cd_size = if cd_size > ZIP_MAX_CD_BYTES as u64 {
+            ZIP_TRUNCATED_CD_BYTES.min(cd_size)
+        } else {
+            cd_size
+        };
+        let cd_end = cd_offset.saturating_add(fetch_cd_size);
         let cd_bytes = if cd_offset >= tail_start && cd_end <= entry.size_bytes {
             let local_start = usize::try_from(cd_offset - tail_start).unwrap_or(0);
-            let local_len = usize::try_from(cd_size).unwrap_or(0);
+            let local_len = usize::try_from(fetch_cd_size).unwrap_or(0);
             let Some(local_end) = local_start.checked_add(local_len) else {
                 return Ok(FilePreview::Unsupported {
                     reason: "ZIP 目录索引范围异常".to_owned(),
@@ -1697,25 +2014,20 @@ pub async fn fetch_file_preview_with_tracker(
                 });
             };
             slice.to_vec()
-        } else if cd_size == 0 {
+        } else if fetch_cd_size == 0 {
             Vec::new()
         } else {
-            fetch_bytes_with_safe_redirects(
+            let read_len = usize::try_from(fetch_cd_size).unwrap_or(ZIP_MAX_CD_BYTES);
+            fetch_exact_range_chunked(
                 client,
-                FetchBytesOptions {
-                    initial_url: &download_url,
-                    auth_cookie: &auth_cookie,
-                    user_agent: MOBILE_USER_AGENT,
-                    referer: None,
-                    range: Some(PreviewRange::Exact {
-                        start: cd_offset,
-                        end: cd_end.saturating_sub(1),
-                        total: entry.size_bytes,
-                    }),
-                    max_bytes: ZIP_MAX_CD_BYTES,
-                    truncate_on_limit: false,
-                    https_only,
-                },
+                &urls,
+                &mut preferred_idx,
+                cdn_tracker,
+                &auth_cookie,
+                cd_offset,
+                read_len,
+                entry.size_bytes,
+                https_only,
             )
             .await?
         };
@@ -1949,6 +2261,41 @@ mod tests {
         assert_eq!(entries[1].name, "docs/a.md");
         assert_eq!(entries[1].size_bytes, 512);
         assert_eq!(entries[2].name, "notes.txt");
+    }
+
+    #[test]
+    fn parses_zip64_extra_field_for_large_entry_size() {
+        let name = b"big_firmware.bin";
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&ZIP_CD_SIG);
+        cd.extend_from_slice(&45_u16.to_le_bytes()); // version made by
+        cd.extend_from_slice(&45_u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8 flag
+        cd.extend_from_slice(&0_u16.to_le_bytes()); // method
+        cd.extend_from_slice(&0_u16.to_le_bytes()); // time
+        cd.extend_from_slice(&0_u16.to_le_bytes()); // date
+        cd.extend_from_slice(&0_u32.to_le_bytes()); // crc
+        cd.extend_from_slice(&u32::MAX.to_le_bytes()); // compressed sentinel
+        cd.extend_from_slice(&u32::MAX.to_le_bytes()); // uncompressed sentinel
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001_u16.to_le_bytes()); // ZIP64 tag
+        extra.extend_from_slice(&16_u16.to_le_bytes()); // 2 * u64
+        extra.extend_from_slice(&5_500_000_000_u64.to_le_bytes()); // real uncompressed
+        extra.extend_from_slice(&4_200_000_000_u64.to_le_bytes()); // real compressed
+        cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes()); // comment len
+        cd.extend_from_slice(&0_u16.to_le_bytes()); // disk start
+        cd.extend_from_slice(&0_u16.to_le_bytes()); // internal attr
+        cd.extend_from_slice(&0_u32.to_le_bytes()); // external attr
+        cd.extend_from_slice(&0_u32.to_le_bytes()); // local header offset
+        cd.extend_from_slice(name);
+        cd.extend_from_slice(&extra);
+
+        let entries = parse_zip_central_directory(&cd, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "big_firmware.bin");
+        assert_eq!(entries[0].size_bytes, 5_500_000_000);
     }
 
     #[test]

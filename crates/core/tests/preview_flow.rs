@@ -404,14 +404,16 @@ async fn zip_preview_rejects_full_or_misaligned_range_responses() {
 
 #[tokio::test]
 async fn zip_preview_validates_separate_central_directory_range() {
-    let large_name = "a".repeat(35 * 1024);
+    // ZIP_TAIL_READ_BYTES 已提升至 72 KiB（覆盖 64 KiB 注释 + EOCD + ZIP64 记录），
+    // 这里使用两条约 40 KiB 文件名使 Central Directory 总长 > 72 KiB，确保触发独立 CD Range 请求。
+    let large_name = "a".repeat(40 * 1024);
     let prefix_len = 1024;
     let (zip_data, zip_len) = build_mock_zip_with_prefix(
         prefix_len,
         &[(&large_name, 32), (&large_name.replace('a', "b"), 64)],
     );
     let cd_end = zip_data.len() - 22;
-    let tail_start = zip_data.len() - 64 * 1024;
+    let tail_start = zip_data.len() - 72 * 1024;
     let cd = zip_data[prefix_len..cd_end].to_vec();
     let tail = zip_data[tail_start..].to_vec();
 
@@ -950,4 +952,133 @@ async fn real_ole_doc_falls_back_to_thumbnail_preview() {
         }
         other => panic!("expected thumbnail image preview for real ole doc, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn zip64_preview_fails_over_across_cdn_nodes() {
+    let name = "开发板/readme.txt";
+    let name_bytes = name.as_bytes();
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+    cd.extend_from_slice(&45_u16.to_le_bytes());
+    cd.extend_from_slice(&45_u16.to_le_bytes());
+    cd.extend_from_slice(&0x0800_u16.to_le_bytes()); // UTF-8
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(&128_u32.to_le_bytes());
+    cd.extend_from_slice(&256_u32.to_le_bytes());
+    cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(name_bytes);
+
+    let cd_size = cd.len() as u64;
+    let cd_offset = 0_u64;
+    let z64_eocd_offset = cd_size;
+
+    let mut archive = cd;
+    // ZIP64 EOCD Record (56 bytes)
+    archive.extend_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
+    archive.extend_from_slice(&44_u64.to_le_bytes());
+    archive.extend_from_slice(&45_u16.to_le_bytes());
+    archive.extend_from_slice(&45_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u32.to_le_bytes());
+    archive.extend_from_slice(&0_u32.to_le_bytes());
+    archive.extend_from_slice(&1_u64.to_le_bytes());
+    archive.extend_from_slice(&1_u64.to_le_bytes());
+    archive.extend_from_slice(&cd_size.to_le_bytes());
+    archive.extend_from_slice(&cd_offset.to_le_bytes());
+    // ZIP64 EOCD Locator (20 bytes)
+    archive.extend_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+    archive.extend_from_slice(&0_u32.to_le_bytes());
+    archive.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+    archive.extend_from_slice(&1_u32.to_le_bytes());
+    // Standard EOCD with ZIP64 sentinels (22 bytes)
+    archive.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+    archive.extend_from_slice(&u16::MAX.to_le_bytes());
+    archive.extend_from_slice(&u16::MAX.to_le_bytes());
+    archive.extend_from_slice(&u32::MAX.to_le_bytes());
+    archive.extend_from_slice(&u32::MAX.to_le_bytes());
+    archive.extend_from_slice(&0_u16.to_le_bytes());
+
+    let total_len = archive.len() as u64;
+    let archive_clone = archive.clone();
+
+    let base = spawn_preview_mock(move |req, base_url| {
+        let first_line = req.lines().next().unwrap_or("");
+        if first_line.starts_with("POST /rest/2.0/pcs/file?") {
+            let body = format!(
+                r#"{{"errno":0,"urls":[{{"url":"{base_url}/bad/big.zip","encrypt":0}},{{"url":"{base_url}/good/big.zip","encrypt":0}}]}}"#
+            );
+            return (
+                "200 OK".to_owned(),
+                "Content-Type: application/json\r\n".to_owned(),
+                body.into_bytes(),
+            );
+        }
+        if first_line.starts_with("GET /bad/big.zip ") {
+            return (
+                "502 Bad Gateway".to_owned(),
+                "Content-Type: text/plain\r\n".to_owned(),
+                b"node down".to_vec(),
+            );
+        }
+        if first_line.starts_with("GET /good/big.zip ") {
+            let last = total_len - 1;
+            return (
+                "206 Partial Content".to_owned(),
+                format!("Content-Range: bytes 0-{last}/{total_len}\r\n"),
+                archive_clone.clone(),
+            );
+        }
+        (
+            "404 Not Found".to_owned(),
+            "Content-Type: text/plain\r\n".to_owned(),
+            b"not found".to_vec(),
+        )
+    })
+    .await;
+
+    let client = build_http_client(None, false, None).expect("build client");
+    let endpoints = BaiduEndpoints::with_base_url(&base);
+    let bduss = SecretString::new("MOCK_BDUSS");
+    let auth = PreviewAuth {
+        uid: 20001,
+        bduss: &bduss,
+        stoken: None,
+    };
+    let entry = FileEntry {
+        fs_id: FsId::new(909),
+        name: "开发板资料.zip".to_owned(),
+        path: RemotePath::try_new("/开发板资料.zip").expect("valid path"),
+        is_dir: false,
+        category: FileCategory::Archive,
+        size_bytes: total_len,
+        modified_at: 0,
+        md5: None,
+        thumb_url: None,
+        is_encrypted: false,
+    };
+
+    let preview = fetch_file_preview(&client, &endpoints, &auth, &entry, PreviewMode::Auto, false)
+        .await
+        .expect("zip64 failover should succeed");
+    let FilePreview::Archive {
+        entries,
+        total_entries,
+    } = preview
+    else {
+        panic!("expected archive preview, got {preview:?}");
+    };
+    assert_eq!(total_entries, 1);
+    assert_eq!(entries[0].name, "开发板/readme.txt");
+    assert_eq!(entries[0].size_bytes, 256);
 }
