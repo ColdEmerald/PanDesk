@@ -5,10 +5,7 @@
   <p>No Electron / No WebView · Native GPU Rendering · Fast Preview &amp; Multi-threaded Chunked Transfers</p>
   <p>
     <a href="./README.md">简体中文</a> ·
-    <strong>English</strong> ·
-    <a href="./README.zh-TW.md">繁體中文</a> ·
-    <a href="./README.ja.md">日本語</a> ·
-    <a href="./README.ko.md">한국어</a>
+    <strong>English</strong>
   </p>
 </div>
 

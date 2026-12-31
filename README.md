@@ -5,10 +5,7 @@
   <p>零 Electron / 零 WebView · 原生 GPU 渲染 · 高速预览与多线程分片传输</p>
   <p>
     <strong>简体中文</strong> ·
-    <a href="./README.en.md">English</a> ·
-    <a href="./README.zh-TW.md">繁體中文</a> ·
-    <a href="./README.ja.md">日本語</a> ·
-    <a href="./README.ko.md">한국어</a>
+    <a href="./README.en.md">English</a>
   </p>
 </div>
 
