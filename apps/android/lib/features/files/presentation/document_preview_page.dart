@@ -12,14 +12,27 @@ import '../../../core/formatters.dart';
 import '../../../core/widgets/empty_state_view.dart';
 import '../../../src/rust/api.dart' as rust_api;
 import '../../../src/rust/dto.dart';
+import 'widgets/zoomable_paged_document_view.dart';
 
 enum _DocPdfTheme { white, sepia, darkInvert }
+
+class _DocRegionTile {
+  const _DocRegionTile({
+    required this.path,
+    required this.rect,
+    required this.cacheKey,
+  });
+
+  final String path;
+  final Rect rect;
+  final String cacheKey;
+}
 
 /// Office（DOC / DOCX / XLSX / XLS / ODS / PPT / PPTX）与 Markdown / 代码实时预览页。
 ///
 /// 对 Word / PPT 默认优先接入百度云端原版 PDF 渲染（100% 还原公式、表格与分页），
-/// 并支持一键切换至本地安全 HTML「重排阅读」（小屏调字号、页内搜索、复制文字）；
-/// 云端不可用时自动无感降级至本地重排引擎。
+/// 并接入 `ZoomablePagedDocumentView`（单相机无冲突缩放 + 高清局部瓦片）；
+/// 支持一键切换至本地安全 HTML「重排阅读」（恒定工具栏 + 双指字号/缩放重排）。
 class DocumentPreviewPage extends StatefulWidget {
   const DocumentPreviewPage({
     super.key,
@@ -44,7 +57,7 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   };
   static const int _autoMaxBytes = 20 * 1024 * 1024;
   static const int _hardMaxBytes = 60 * 1024 * 1024;
-  static const int _maxCachedPages = 5;
+  static const int _maxCachedPages = 6;
 
   static const ColorFilter _sepiaFilter = ColorFilter.matrix(<double>[
     0.96,
@@ -92,9 +105,11 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   ]);
 
   late final WebViewController _webCtrl;
-  final ScrollController _pdfScrollCtrl = ScrollController();
+  final ZoomableDocumentController _docCtrl = ZoomableDocumentController();
   final LinkedHashMap<int, String> _pageCache = LinkedHashMap<int, String>();
   final Set<int> _renderingPages = <int>{};
+  final Map<int, _DocRegionTile> _tileCache = <int, _DocRegionTile>{};
+  final Set<String> _renderingTileKeys = <String>{};
 
   bool _loading = true;
   bool _needsConfirm = false;
@@ -112,9 +127,11 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   bool _cloudPdfUnavailable = false;
   String? _cloudPdfPath;
   int? _pdfSessionId;
-  int _pageCount = 0;
+  List<DocumentPageMeta> _pages = const <DocumentPageMeta>[];
   int _currentPage = 1;
   _DocPdfTheme _pdfTheme = _DocPdfTheme.white;
+
+  int get _pageCount => _pages.length;
 
   String get _ext {
     final name = widget.entry.name;
@@ -131,6 +148,7 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
     _useCloudPdf = _supportsCloudPdf;
     _webCtrl = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..enableZoom(false)
       ..setNavigationDelegate(
         NavigationDelegate(
           onNavigationRequest: (req) {
@@ -162,7 +180,6 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   void dispose() {
     _releaseHtmlSession();
     _releasePdfSession();
-    _pdfScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -185,7 +202,9 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
       );
     }
     _pageCache.clear();
+    _tileCache.clear();
     _renderingPages.clear();
+    _renderingTileKeys.clear();
   }
 
   Future<void> _loadEntry() async {
@@ -213,7 +232,6 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
           );
       if (!mounted) return;
       if (pdfPath == null || pdfPath.isEmpty) {
-        // 云端原版转码不可用时自动无感降级到本地重排引擎。
         _cloudPdfUnavailable = true;
         _useCloudPdf = false;
         await _loadDocument(sheetIndex: 0);
@@ -234,8 +252,19 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
           await _loadDocument(sheetIndex: 0);
           return;
         }
+        final rawPages = meta?['pages'] as List<dynamic>?;
+        final parsedPages = List<DocumentPageMeta>.generate(count, (i) {
+          double ratio = 1 / 1.414;
+          if (rawPages != null && i < rawPages.length) {
+            final entry = rawPages[i] as Map<dynamic, dynamic>?;
+            final w = (entry?['width'] as num?)?.toDouble() ?? 0;
+            final h = (entry?['height'] as num?)?.toDouble() ?? 0;
+            if (w > 0 && h > 0) ratio = w / h;
+          }
+          return DocumentPageMeta(index: i, aspectRatio: ratio);
+        });
         _pdfSessionId = sid;
-        _pageCount = count;
+        _pages = parsedPages;
         _currentPage = 1;
       }
       setState(() {
@@ -306,15 +335,17 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
     try {
       final widthPx =
           (MediaQuery.sizeOf(context).width *
-                  MediaQuery.devicePixelRatioOf(context))
+                  MediaQuery.devicePixelRatioOf(context) *
+                  1.25)
               .round()
-              .clamp(640, 1440);
+              .clamp(1080, 1800);
       final meta = await _pdfChannel.invokeMapMethod<String, dynamic>(
         'renderPage',
         <String, dynamic>{
           'sessionId': sid,
           'pageIndex': pageIndex,
           'maxWidth': widthPx,
+          'renderMode': 'print',
         },
       );
       final filePath = meta?['path'] as String?;
@@ -325,6 +356,7 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
         while (_pageCache.length > _maxCachedPages) {
           final oldestKey = _pageCache.keys.first;
           final oldestPath = _pageCache.remove(oldestKey);
+          _tileCache.remove(oldestKey);
           if (oldestPath != null) {
             unawaited(FileImage(File(oldestPath)).evict());
           }
@@ -334,6 +366,54 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
       // 忽略快速滚动时的已关闭会话渲染异常
     } finally {
       _renderingPages.remove(pageIndex);
+    }
+  }
+
+  Future<void> _ensureTileRendered(HighResTileRequest req) async {
+    final sid = _pdfSessionId;
+    if (sid == null) return;
+    final key = req.cacheKey;
+    if (_tileCache[req.pageIndex]?.cacheKey == key ||
+        _renderingTileKeys.contains(key)) {
+      return;
+    }
+    _renderingTileKeys.add(key);
+    try {
+      final meta = await _pdfChannel.invokeMapMethod<String, dynamic>(
+        'renderRegion',
+        <String, dynamic>{
+          'sessionId': sid,
+          'pageIndex': req.pageIndex,
+          'u0': req.normalizedRect.left,
+          'v0': req.normalizedRect.top,
+          'u1': req.normalizedRect.right,
+          'v1': req.normalizedRect.bottom,
+          'targetTileWidth': req.targetPixelWidth,
+          'renderMode': 'print',
+        },
+      );
+      final path = meta?['path'] as String?;
+      if (!mounted || path == null || path.isEmpty) return;
+      final old = _tileCache[req.pageIndex];
+      if (old != null && old.path != path) {
+        unawaited(FileImage(File(old.path)).evict());
+      }
+      setState(() {
+        _tileCache[req.pageIndex] = _DocRegionTile(
+          path: path,
+          rect: Rect.fromLTRB(
+            (meta?['u0'] as num?)?.toDouble() ?? req.normalizedRect.left,
+            (meta?['v0'] as num?)?.toDouble() ?? req.normalizedRect.top,
+            (meta?['u1'] as num?)?.toDouble() ?? req.normalizedRect.right,
+            (meta?['v1'] as num?)?.toDouble() ?? req.normalizedRect.bottom,
+          ),
+          cacheKey: key,
+        );
+      });
+    } catch (_) {
+      // 忽略快速缩放时的瞬态瓦片错误
+    } finally {
+      _renderingTileKeys.remove(key);
     }
   }
 
@@ -366,14 +446,7 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
     ctrl.dispose();
     if (target == null || !mounted || _pageCount <= 0) return;
     final clamped = target.clamp(1, _pageCount);
-    final estPageHeight = MediaQuery.sizeOf(context).width * 1.414 + 12;
-    unawaited(
-      _pdfScrollCtrl.animateTo(
-        (clamped - 1) * estPageHeight,
-        duration: AppMotion.fast,
-        curve: AppMotion.standard,
-      ),
-    );
+    _docCtrl.jumpToPage(clamped - 1);
     setState(() => _currentPage = clamped);
   }
 
@@ -402,13 +475,23 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
     }
   }
 
+  Widget _applyThemeFilter(Widget child) {
+    if (_pdfTheme == _DocPdfTheme.sepia) {
+      return ColorFiltered(colorFilter: _sepiaFilter, child: child);
+    }
+    if (_pdfTheme == _DocPdfTheme.darkInvert) {
+      return ColorFiltered(colorFilter: _darkInvertFilter, child: child);
+    }
+    return child;
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = context.tokens;
     final textTheme = Theme.of(context).textTheme;
     final subtitle = _useCloudPdf && _pageCount > 0
-        ? '原版排版 · 共 $_pageCount 页 · ${AppFormatters.formatBigBytes(widget.entry.sizeBytes)}'
-        : '${_ext.toUpperCase()} · ${_useCloudPdf ? '原版排版' : '重排阅读'} · ${AppFormatters.formatBigBytes(widget.entry.sizeBytes)}';
+        ? '共 $_pageCount 页 · ${AppFormatters.formatBigBytes(widget.entry.sizeBytes)}'
+        : '${_ext.toUpperCase()} · ${AppFormatters.formatBigBytes(widget.entry.sizeBytes)}';
 
     return Scaffold(
       appBar: AppBar(
@@ -513,58 +596,22 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
               ),
             )
           : null,
-      body: Stack(
+      body: Column(
         children: [
-          Column(
-            children: [
-              if (!_useCloudPdf && _notice != null)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.l,
-                    vertical: AppSpacing.s,
-                  ),
-                  color: tokens.warning.withValues(alpha: 0.14),
-                  child: Text(
-                    _notice!,
-                    style: textTheme.labelSmall?.copyWith(
-                      color: tokens.warning,
-                    ),
-                  ),
-                ),
-              Expanded(child: _buildBody(tokens, textTheme)),
-            ],
-          ),
-          if (_useCloudPdf && _pageCount > 0 && !_loading && _error == null)
-            Positioned(
-              right: AppSpacing.l,
-              bottom: AppSpacing.l,
-              child: SafeArea(
-                child: Material(
-                  color: tokens.overlay.withValues(alpha: 0.92),
-                  shape: StadiumBorder(side: BorderSide(color: tokens.border)),
-                  child: InkWell(
-                    customBorder: const StadiumBorder(),
-                    onTap: _promptJumpPage,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppSpacing.m,
-                        vertical: AppSpacing.s,
-                      ),
-                      child: Text(
-                        '$_currentPage / $_pageCount',
-                        style: textTheme.labelSmall
-                            ?.copyWith(
-                              color: tokens.textPrimary,
-                              fontWeight: FontWeight.w600,
-                            )
-                            .tabular,
-                      ),
-                    ),
-                  ),
-                ),
+          if (!_useCloudPdf && _notice != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.l,
+                vertical: AppSpacing.s,
+              ),
+              color: tokens.warning.withValues(alpha: 0.14),
+              child: Text(
+                _notice!,
+                style: textTheme.labelSmall?.copyWith(color: tokens.warning),
               ),
             ),
+          Expanded(child: _buildBody(tokens, textTheme)),
         ],
       ),
     );
@@ -612,79 +659,69 @@ class _DocumentPreviewPageState extends State<DocumentPreviewPage> {
   }
 
   Widget _buildCloudPdfBody(TextTheme textTheme) {
-    final estHeight = MediaQuery.sizeOf(context).width * 1.414;
-    return InteractiveViewer(
-      minScale: 1.0,
-      maxScale: 4.0,
-      child: NotificationListener<ScrollNotification>(
-        onNotification: (n) {
-          if (n is ScrollUpdateNotification && _pageCount > 0) {
-            final est = estHeight + 12;
-            final idx =
-                ((_pdfScrollCtrl.offset + est * 0.35) / est).floor() + 1;
-            final clamped = idx.clamp(1, _pageCount);
-            if (clamped != _currentPage) {
-              setState(() => _currentPage = clamped);
-            }
-          }
-          return false;
-        },
-        child: ListView.builder(
-          controller: _pdfScrollCtrl,
-          padding: const EdgeInsets.fromLTRB(
-            AppSpacing.s,
-            AppSpacing.s,
-            AppSpacing.s,
-            AppSpacing.xxxl,
-          ),
-          itemCount: _pageCount,
-          itemBuilder: (_, idx) {
-            final pagePath = _pageCache[idx];
-            if (pagePath == null) {
-              unawaited(_ensurePageRendered(idx));
-            }
-            Widget? img;
-            if (pagePath != null) {
-              img = Image.file(
-                File(pagePath),
-                fit: BoxFit.fitWidth,
-                gaplessPlayback: true,
-              );
-              if (_pdfTheme == _DocPdfTheme.sepia) {
-                img = ColorFiltered(colorFilter: _sepiaFilter, child: img);
-              } else if (_pdfTheme == _DocPdfTheme.darkInvert) {
-                img = ColorFiltered(colorFilter: _darkInvertFilter, child: img);
-              }
-            }
-            return Padding(
-              padding: const EdgeInsets.only(bottom: AppSpacing.m),
-              child: ClipRRect(
-                borderRadius: AppRadius.borderS,
-                child: Container(
-                  constraints: BoxConstraints(minHeight: estHeight * 0.9),
-                  color: _pdfTheme == _DocPdfTheme.darkInvert
-                      ? const Color(0xFF121A24)
-                      : _pdfTheme == _DocPdfTheme.sepia
-                      ? const Color(0xFFF3E9D2)
-                      : Colors.white,
-                  child:
-                      img ??
-                      Center(
-                        child: Text(
-                          '正在渲染第 ${idx + 1} 页...',
-                          style: textTheme.bodySmall?.copyWith(
-                            color: _pdfTheme == _DocPdfTheme.darkInvert
-                                ? Colors.white60
-                                : Colors.black54,
-                          ),
-                        ),
+    return ZoomablePagedDocumentView(
+      controller: _docCtrl,
+      pages: _pages,
+      onCurrentPageChanged: (idx) {
+        if (mounted) setState(() => _currentPage = idx + 1);
+      },
+      onTapPageIndicator: _promptJumpPage,
+      pageBuilder: (_, idx, logicalSize, tileReq) {
+        final pagePath = _pageCache[idx];
+        if (pagePath == null) {
+          unawaited(_ensurePageRendered(idx));
+        }
+        if (tileReq != null) {
+          unawaited(_ensureTileRendered(tileReq));
+        }
+        final tile = tileReq != null ? _tileCache[idx] : null;
+        final bg = _pdfTheme == _DocPdfTheme.darkInvert
+            ? const Color(0xFF121A24)
+            : _pdfTheme == _DocPdfTheme.sepia
+            ? const Color(0xFFF3E9D2)
+            : Colors.white;
+        return ClipRRect(
+          borderRadius: AppRadius.borderS,
+          child: Container(
+            color: bg,
+            child: pagePath == null
+                ? Center(
+                    child: Text(
+                      '正在渲染第 ${idx + 1} 页...',
+                      style: textTheme.bodySmall?.copyWith(
+                        color: _pdfTheme == _DocPdfTheme.darkInvert
+                            ? Colors.white60
+                            : Colors.black54,
                       ),
-                ),
-              ),
-            );
-          },
-        ),
-      ),
+                    ),
+                  )
+                : _applyThemeFilter(
+                    Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.file(
+                          File(pagePath),
+                          fit: BoxFit.fill,
+                          gaplessPlayback: true,
+                        ),
+                        if (tile != null)
+                          Positioned(
+                            left: tile.rect.left * logicalSize.width,
+                            top: tile.rect.top * logicalSize.height,
+                            width: tile.rect.width * logicalSize.width,
+                            height: tile.rect.height * logicalSize.height,
+                            child: Image.file(
+                              File(tile.path),
+                              fit: BoxFit.fill,
+                              gaplessPlayback: true,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+          ),
+        );
+      },
     );
   }
 }

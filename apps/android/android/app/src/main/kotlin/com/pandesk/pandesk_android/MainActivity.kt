@@ -3,8 +3,13 @@ package com.pandesk.pandesk_android
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.RenderParams
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -16,14 +21,14 @@ import android.webkit.CookieManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** PanDesk Android 主 Activity：提供官方登录 Cookie、原生 PdfRenderer 与播放器设备控制通道。 */
+/** PanDesk Android 主 Activity：提供官方登录 Cookie、原生 PdfRenderer（含等比/去脏 Alpha/局部高清瓦片）与播放器设备控制通道。 */
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pdfExecutor = Executors.newSingleThreadExecutor()
@@ -96,11 +101,28 @@ class MainActivity : FlutterActivity() {
                             }
                             val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                             val renderer = PdfRenderer(pfd)
+                            val count = renderer.pageCount
+                            val pages = ArrayList<Map<String, Int>>(count)
+                            for (i in 0 until count) {
+                                renderer.openPage(i).use { page ->
+                                    pages.add(
+                                        mapOf(
+                                            "width" to max(1, page.width),
+                                            "height" to max(1, page.height),
+                                        )
+                                    )
+                                }
+                            }
                             val sessionId = nextPdfSessionId++
                             pdfSessions[sessionId] = PdfSession(pfd, renderer)
-                            val count = renderer.pageCount
                             mainHandler.post {
-                                result.success(mapOf("sessionId" to sessionId, "pageCount" to count))
+                                result.success(
+                                    mapOf(
+                                        "sessionId" to sessionId,
+                                        "pageCount" to count,
+                                        "pages" to pages,
+                                    )
+                                )
                             }
                         } catch (e: SecurityException) {
                             mainHandler.post { result.error("ENCRYPTED", "该 PDF 已加密，暂不支持直接预览", null) }
@@ -113,7 +135,9 @@ class MainActivity : FlutterActivity() {
                 "renderPage" -> {
                     val sessionId = call.argument<Int>("sessionId") ?: -1
                     val pageIndex = call.argument<Int>("pageIndex") ?: 0
-                    val maxWidth = (call.argument<Int>("maxWidth") ?: 1080).coerceIn(320, 1440)
+                    val maxWidth = (call.argument<Int>("maxWidth") ?: 1440).coerceIn(320, 2400)
+                    val maxHeight = (call.argument<Int>("maxHeight") ?: 3600).coerceIn(320, 4096)
+                    val renderMode = call.argument<String>("renderMode") ?: "print"
                     pdfExecutor.execute {
                         val session = pdfSessions[sessionId]
                         if (session == null) {
@@ -125,34 +149,41 @@ class MainActivity : FlutterActivity() {
                             return@execute
                         }
                         var page: PdfRenderer.Page? = null
-                        var bitmap: Bitmap? = null
                         try {
                             page = session.renderer.openPage(pageIndex)
-                            val ratio = maxWidth.toFloat() / max(1, page.width)
-                            val outW = min(maxWidth, max(1, (page.width * ratio).roundToInt()))
-                            val outH = min(2048, max(1, (page.height * ratio).roundToInt()))
-                            bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                            // 强制填充白底，防止深色主题下透明底 PDF 文字不可见
-                            bitmap.eraseColor(Color.WHITE)
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            val out = ByteArrayOutputStream()
-                            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                Bitmap.CompressFormat.WEBP_LOSSY
-                            } else {
-                                @Suppress("DEPRECATION")
-                                Bitmap.CompressFormat.WEBP
+                            val pageW = max(1, page.width)
+                            val pageH = max(1, page.height)
+                            // 严格统一缩放比，避免单独截断高度造成纵向压扁与 SMask 错位
+                            val scale = min(
+                                maxWidth.toFloat() / pageW.toFloat(),
+                                maxHeight.toFloat() / pageH.toFloat(),
+                            ).coerceAtLeast(0.1f)
+                            val outW = max(1, (pageW * scale).roundToInt())
+                            val outH = max(1, (pageH * scale).roundToInt())
+                            val matrix = Matrix().apply {
+                                setScale(outW.toFloat() / pageW.toFloat(), outH.toFloat() / pageH.toFloat())
                             }
-                            bitmap.compress(format, 90, out)
-                            val pageDir = File(cacheDir, "pdf_pages")
-                            if (!pageDir.exists()) pageDir.mkdirs()
-                            val outFile = File(pageDir, "s${sessionId}_p${pageIndex}_w${maxWidth}.webp")
-                            outFile.writeBytes(out.toByteArray())
+                            val clip = Rect(0, 0, outW, outH)
+                            val pageDir = File(cacheDir, "pdf_pages").apply { mkdirs() }
+                            val outFile = File(pageDir, "s${sessionId}_p${pageIndex}_w${outW}_${renderMode}.webp")
+                            renderAndWriteFlattened(
+                                page = page,
+                                outW = outW,
+                                outH = outH,
+                                destClip = clip,
+                                transform = matrix,
+                                renderMode = renderMode,
+                                outFile = outFile,
+                                quality = 90,
+                            )
                             mainHandler.post {
                                 result.success(
                                     mapOf(
                                         "path" to outFile.absolutePath,
                                         "width" to outW,
                                         "height" to outH,
+                                        "pageWidth" to pageW,
+                                        "pageHeight" to pageH,
                                     )
                                 )
                             }
@@ -160,7 +191,81 @@ class MainActivity : FlutterActivity() {
                             mainHandler.post { result.error("RENDER_FAILED", e.message ?: "渲染 PDF 页面失败", null) }
                         } finally {
                             runCatching { page?.close() }
-                            runCatching { bitmap?.recycle() }
+                        }
+                    }
+                }
+
+                "renderRegion" -> {
+                    val sessionId = call.argument<Int>("sessionId") ?: -1
+                    val pageIndex = call.argument<Int>("pageIndex") ?: 0
+                    val u0 = (call.argument<Double>("u0") ?: 0.0).toFloat().coerceIn(0f, 0.99f)
+                    val v0 = (call.argument<Double>("v0") ?: 0.0).toFloat().coerceIn(0f, 0.99f)
+                    val u1 = (call.argument<Double>("u1") ?: 1.0).toFloat().coerceIn(u0 + 0.01f, 1f)
+                    val v1 = (call.argument<Double>("v1") ?: 1.0).toFloat().coerceIn(v0 + 0.01f, 1f)
+                    val targetTileWidth = (call.argument<Int>("targetTileWidth") ?: 1440).coerceIn(320, 2048)
+                    val renderMode = call.argument<String>("renderMode") ?: "print"
+                    val maxTileDim = 2048
+                    pdfExecutor.execute {
+                        val session = pdfSessions[sessionId]
+                        if (session == null) {
+                            mainHandler.post { result.error("NO_SESSION", "PDF 会话已关闭", null) }
+                            return@execute
+                        }
+                        if (pageIndex < 0 || pageIndex >= session.renderer.pageCount) {
+                            mainHandler.post { result.error("OUT_OF_RANGE", "页码越界", null) }
+                            return@execute
+                        }
+                        var page: PdfRenderer.Page? = null
+                        try {
+                            page = session.renderer.openPage(pageIndex)
+                            val pageW = max(1, page.width).toFloat()
+                            val pageH = max(1, page.height).toFloat()
+                            val regionW = pageW * (u1 - u0)
+                            val regionH = pageH * (v1 - v0)
+                            val rawScale = targetTileWidth.toFloat() / regionW
+                            val maxScale = min(maxTileDim.toFloat() / regionW, maxTileDim.toFloat() / regionH)
+                            val scale = min(rawScale, maxScale).coerceAtLeast(0.5f)
+                            val tileW = max(1, (regionW * scale).roundToInt())
+                            val tileH = max(1, (regionH * scale).roundToInt())
+                            val matrix = Matrix().apply {
+                                setScale(scale, scale)
+                                postTranslate(-u0 * pageW * scale, -v0 * pageH * scale)
+                            }
+                            val clip = Rect(0, 0, tileW, tileH)
+                            val pageDir = File(cacheDir, "pdf_pages").apply { mkdirs() }
+                            val tag = "${(u0 * 1000).roundToInt()}_${(v0 * 1000).roundToInt()}_${(u1 * 1000).roundToInt()}_${(v1 * 1000).roundToInt()}"
+                            // 删除同一会话同一页的旧瓦片，控制缓存占用
+                            pageDir.listFiles { f ->
+                                f.name.startsWith("s${sessionId}_t${pageIndex}_")
+                            }?.forEach { runCatching { it.delete() } }
+                            val outFile = File(pageDir, "s${sessionId}_t${pageIndex}_${tag}_${tileW}_${renderMode}.webp")
+                            renderAndWriteFlattened(
+                                page = page,
+                                outW = tileW,
+                                outH = tileH,
+                                destClip = clip,
+                                transform = matrix,
+                                renderMode = renderMode,
+                                outFile = outFile,
+                                quality = 92,
+                            )
+                            mainHandler.post {
+                                result.success(
+                                    mapOf(
+                                        "path" to outFile.absolutePath,
+                                        "width" to tileW,
+                                        "height" to tileH,
+                                        "u0" to u0.toDouble(),
+                                        "v0" to v0.toDouble(),
+                                        "u1" to u1.toDouble(),
+                                        "v1" to v1.toDouble(),
+                                    )
+                                )
+                            }
+                        } catch (e: Exception) {
+                            mainHandler.post { result.error("TILE_FAILED", e.message ?: "渲染高清区域失败", null) }
+                        } finally {
+                            runCatching { page?.close() }
                         }
                     }
                 }
@@ -238,6 +343,72 @@ class MainActivity : FlutterActivity() {
 
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun renderAndWriteFlattened(
+        page: PdfRenderer.Page,
+        outW: Int,
+        outH: Int,
+        destClip: Rect,
+        transform: Matrix,
+        renderMode: String,
+        outFile: File,
+        quality: Int,
+    ) {
+        val rawBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        var flattened: Bitmap? = null
+        try {
+            // 渲染前铺纯白纸张底色
+            rawBitmap.eraseColor(Color.WHITE)
+
+            // 默认使用 RENDER_MODE_FOR_PRINT，避免 Android 15/16 DISPLAY 模式渲染非打印遮罩层与 OLED 彩边
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                val builder = when (renderMode) {
+                    "display_annot" -> RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY)
+                        .setRenderFlags(
+                            RenderParams.FLAG_RENDER_HIGHLIGHT_ANNOTATIONS or
+                                RenderParams.FLAG_RENDER_TEXT_ANNOTATIONS
+                        )
+                    "display" -> RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY)
+                        .setRenderFlags(0)
+                    else -> RenderParams.Builder(RenderParams.RENDER_MODE_FOR_PRINT)
+                }
+                page.render(rawBitmap, destClip, transform, builder.build())
+            } else {
+                val modeInt = if (renderMode.startsWith("display")) {
+                    PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                } else {
+                    PdfRenderer.Page.RENDER_MODE_FOR_PRINT
+                }
+                page.render(rawBitmap, destClip, transform, modeInt)
+            }
+
+            // 渲染后强制白底二次拍平并 setHasAlpha(false)，阻断 PDFium 脏 Alpha 透传造成灰棕块遮挡
+            flattened = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
+                val canvas = Canvas(this)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(rawBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                setHasAlpha(false)
+            }
+
+            val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
+            FileOutputStream(tmpFile).use { fos ->
+                val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                flattened.compress(format, quality, fos)
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } finally {
+            rawBitmap.recycle()
+            flattened?.recycle()
         }
     }
 
